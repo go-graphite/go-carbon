@@ -112,6 +112,10 @@ func (m *mover) copyWorker(ctx context.Context, job ringplan.WholeCopy, t task, 
 		_ = m.workerRequest(cleanup, job, "/stop", request, nil)
 	}()
 	lastBytes := int64(-1)
+	interval := m.wholePollInterval
+	if interval == 0 {
+		interval = min(m.tick, time.Second)
+	}
 	for {
 		if status.VerifiedBytes != lastBytes {
 			lastBytes = status.VerifiedBytes
@@ -126,7 +130,7 @@ func (m *mover) copyWorker(ctx context.Context, job ringplan.WholeCopy, t task, 
 		if action == "copy" && (status.Phase == "copied" || status.Prepared) || action == "prepare" && status.Prepared {
 			return nil
 		}
-		if err := sleepContext(ctx, min(m.tick, time.Second)); err != nil {
+		if err := sleepContext(ctx, interval); err != nil {
 			return err
 		}
 		if err := m.workerLimits(ctx, job); err != nil {

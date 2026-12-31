@@ -10,6 +10,7 @@ import (
 )
 
 func TestAutoWriteoutKeepsPhasesAfterEarlyWrite(t *testing.T) {
+	t.Parallel()
 	for _, restored := range []bool{false, true} {
 		t.Run(fmt.Sprint(restored), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

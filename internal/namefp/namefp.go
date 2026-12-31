@@ -47,6 +47,9 @@ func Of(hash, route uint64) Fingerprint { return Fingerprint{Hash: hash, Route: 
 // Name fingerprints name bytes directly.
 func Name(name string) Fingerprint { return Of(Hash(name), Route(name)) }
 
+// Bytes fingerprints borrowed name bytes without copying them.
+func Bytes(name []byte) Fingerprint { return Of(HashBytes(name), Route(name)) }
+
 // slot is 16 B with no pointers: key is Hash and val is Route<<32 | local+1.
 // An occupied slot's val is never 0, so val 0 marks an empty slot and all 96
 // fingerprint bits take part in identity.

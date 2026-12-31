@@ -45,7 +45,7 @@ func TestCatalogPageDoesNotReadRevisions(t *testing.T) {
 
 func TestCatalogChangesFollowCommittedMutations(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(t.TempDir(), Options{SyncInterval: time.Hour})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func TestCatalogChangesFollowCommittedMutations(t *testing.T) {
 
 func TestCatalogChangesBoundAndDeduplicate(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(t.TempDir(), Options{SyncInterval: time.Hour})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}

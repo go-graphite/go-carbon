@@ -211,13 +211,24 @@ func (listener *CarbonserverListener) infoHandler(wr http.ResponseWriter, req *h
 	allowPartial := formatCode == protoV3Format && req.FormValue("allowPartial") == "1"
 	var retentionsV2 []*protov2.Retention
 	for i, metric := range metrics {
-		info, err := listener.getMetricInfo(metric)
+		var info metricInfo
+		var err error
+		if listener.nativeArchive != nil {
+			var fromNative bool
+			info, err, fromNative = listener.nativeMetricInfo(ctx, metric)
+			if fromNative && err != nil && !missingMetricInfo(err) {
+				http.Error(wr, err.Error(), nativeReadStatus(err))
+				return
+			}
+		} else {
+			info, err = listener.getMetricInfo(metric)
+		}
 		if listener.rejectClosedStore(wr) {
 			return
 		}
 		if err != nil {
 			atomic.AddUint64(&listener.metrics.NotFound, 1)
-			if allowPartial && (errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist)) {
+			if allowPartial && missingMetricInfo(err) {
 				continue
 			}
 			accessLogger.Error("info served",

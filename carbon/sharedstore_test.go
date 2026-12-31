@@ -1,6 +1,7 @@
 package carbon
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
@@ -20,30 +21,38 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func writeSharedConfig(t *testing.T, path string, cfg *Config) {
+func writeSharedConfig(t testing.TB, path string, cfg *Config) {
 	t.Helper()
-	f, err := os.Create(path)
-	if err != nil {
+	var data bytes.Buffer
+	if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
 		t.Fatal(err)
 	}
-	err = toml.NewEncoder(f).Encode(cfg)
-	closeErr := f.Close()
-	if err != nil {
+	if err := os.WriteFile(path, data.Bytes(), 0600); err != nil {
 		t.Fatal(err)
-	}
-	if closeErr != nil {
-		t.Fatal(closeErr)
 	}
 }
 
 func sharedAppConfig(t *testing.T) (string, *Config) {
 	t.Helper()
+	path, cfg := newSharedAppConfig(t, defaultSharedTestSchema)
+	writeSharedConfig(t, path, cfg)
+	return path, cfg
+}
+
+const defaultSharedTestSchema = "[default]\npattern = .*\nretentions = 1s:2m\n"
+
+func newSharedAppConfig(t *testing.T, schema string) (string, *Config) {
+	t.Helper()
 	root := t.TempDir()
-	path := testConfig(t, root)
-	cfg, err := ReadConfig(path)
+	restoreTestMaxCPU(t)
+	cfg, err := ReadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The fixture writes cache.max-size explicitly when it is serialized.
+	cfg.Cache.autoMaxSize = false
+	setTestListenerPorts(cfg)
+	cfg.Whisper.SchemasFilename = filepath.Join(root, "schemas.conf")
 	cfg.Udp.Enabled, cfg.Tcp.Enabled, cfg.Pickle.Enabled = false, false, false
 	cfg.Grpc.Enabled, cfg.Carbonlink.Enabled = false, false
 	cfg.Pprof.Enabled, cfg.Prometheus.Enabled = false, false
@@ -52,14 +61,13 @@ func sharedAppConfig(t *testing.T) (string, *Config) {
 	cfg.Whisper.DataDir = filepath.Join(root, "unused-file-directory")
 	cfg.Whisper.StoreCacheSize = 1 << 20
 	cfg.Whisper.StoreMemTableSize = 1 << 20
-	cfg.Buckyd.Enabled, cfg.Buckyd.Bind = true, "127.0.0.1:0"
-	cfg.Carbonserver.Enabled, cfg.Carbonserver.Listen = true, "127.0.0.1:0"
+	cfg.Buckyd.Enabled = true
+	cfg.Carbonserver.Enabled = true
 	cfg.Carbonserver.ScanFrequency = &Duration{100 * time.Millisecond}
-	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[default]\npattern = .*\nretentions = 1s:2m\n"), 0600); err != nil {
+	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte(schema), 0600); err != nil {
 		t.Fatal(err)
 	}
-	writeSharedConfig(t, path, cfg)
-	return path, cfg
+	return filepath.Join(root, "go-carbon.conf"), cfg
 }
 
 func TestSharedAppPersistsReloadsAndReopens(t *testing.T) {
@@ -196,6 +204,8 @@ func TestSharedStorageConfigRejectsUnsupportedPolicies(t *testing.T) {
 		{"invalid compaction rate", func(c *Config) { c.Whisper.StoreCompactionRate = -2 }},
 		{"low compaction headroom", func(c *Config) { c.Whisper.StoreCompactionHeadroom = 0.5 }},
 		{"high compaction headroom", func(c *Config) { c.Whisper.StoreCompactionHeadroom = 4.5 }},
+		{"missing proof TTL", func(c *Config) { c.Whisper.MutationProofScopeTTL = nil }},
+		{"negative proof TTL", func(c *Config) { c.Whisper.MutationProofScopeTTL = &Duration{-time.Second} }},
 		{"missing compaction warmup", func(c *Config) { c.Whisper.StoreCompactionWarmup = nil }},
 		{"negative compaction warmup", func(c *Config) { c.Whisper.StoreCompactionWarmup = &Duration{-time.Second} }},
 		{"long compaction warmup", func(c *Config) { c.Whisper.StoreCompactionWarmup = &Duration{25 * time.Hour} }},
@@ -629,7 +639,7 @@ func TestAutomaticCompactionPacingMigration(t *testing.T) {
 		t.Fatalf("idle running migration bypassed for conversion: %+v", st)
 	}
 	m := app.incrementalMigration.Load()
-	incrementalLease(t, cfg, 2, 4)
+	updateIncrementalTestLease(t, app, 4)
 	select {
 	case <-m.done:
 	case <-time.After(10 * time.Second):
@@ -695,5 +705,29 @@ func TestDumpStopFlushesSharedStoreEarly(t *testing.T) {
 	}
 	if stats := db.Stats(); stats.WALBytes > 1<<20 {
 		t.Fatal("successor replays a WAL", stats.WALBytes)
+	}
+}
+
+func TestMutationProofScopeTTLConfig(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", 72 * time.Hour}, {`mutation-proof-scope-ttl = "0s"`, 0}, {`mutation-proof-scope-ttl = "12h"`, 12 * time.Hour},
+	} {
+		cfg := NewConfig()
+		if _, err := toml.Decode("[whisper]\n"+tc.value, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if cfg.Whisper.MutationProofScopeTTL.Value() != tc.want {
+			t.Fatal(cfg.Whisper.MutationProofScopeTTL)
+		}
+		next := NewConfig()
+		next.Whisper.StorageBackend = "pebble-chunk"
+		cfg.Whisper.StorageBackend = "pebble-chunk"
+		next.Whisper.MutationProofScopeTTL = &Duration{tc.want + time.Second}
+		if !storageSettingsChanged(cfg, next) {
+			t.Fatal("TTL change did not require reopen")
+		}
 	}
 }

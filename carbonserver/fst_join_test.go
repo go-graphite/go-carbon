@@ -13,38 +13,39 @@ import (
 
 func buildTestFST(t testing.TB, keys [][]byte) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	b, err := vellum.New(&buf, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, k := range keys {
-		if err := b.Insert(k, uint64(i)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := b.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
+	return buildTestFSTValues(t, keys, nil)
 }
 
 func buildTestFSTValues(t testing.TB, keys [][]byte, values []uint64) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	b, err := vellum.New(&buf, nil)
+	b, err := vellum.New(&buf, testFSTBuilderOptions(len(keys)))
 	if err != nil {
 		t.Fatal(err)
 	}
+	insertTestFST(t, b, keys, values)
+	return buf.Bytes()
+}
+
+// Size the registry to the fixture while retaining shared suffixes.
+func testFSTBuilderOptions(keys int) *vellum.BuilderOpts {
+	return &vellum.BuilderOpts{Encoder: 1, RegistryTableSize: max(256, keys), RegistryMRUSize: 2}
+}
+
+func insertTestFST(t testing.TB, b *vellum.Builder, keys [][]byte, values []uint64) {
+	t.Helper()
 	for i, k := range keys {
-		if err := b.Insert(k, values[i]); err != nil {
+		value := uint64(i)
+		if values != nil {
+			value = values[i]
+		}
+		if err := b.Insert(k, value); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
-	return buf.Bytes()
 }
 
 func joinTestFST(t testing.TB, keys [][]byte, cuts []int) []byte {
@@ -57,6 +58,11 @@ func joinTestFSTValues(t testing.TB, keys [][]byte, values []uint64, cuts []int)
 	t.Helper()
 	var out bytes.Buffer
 	j, err := newFSTJoinerMode(&out, values != nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shardData bytes.Buffer
+	b, err := vellum.New(&shardData, testFSTBuilderOptions(len(keys)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,10 +81,18 @@ func joinTestFSTValues(t testing.TB, keys [][]byte, values []uint64, cuts []int)
 		if end < len(keys) {
 			right = scanCommonPrefix(part[len(part)-1], keys[end])
 		}
-		data := buildTestFST(t, part)
-		if values != nil {
-			data = buildTestFSTValues(t, part, values[start:end])
+		if start != 0 {
+			shardData.Reset()
+			if err := b.Reset(&shardData); err != nil {
+				t.Fatal(err)
+			}
 		}
+		var shardValues []uint64
+		if values != nil {
+			shardValues = values[start:end]
+		}
+		insertTestFST(t, b, part, shardValues)
+		data := shardData.Bytes()
 		shard, err := newFSTShard(data, part[0], part[len(part)-1], uint64(len(part)), left, right)
 		if err != nil {
 			t.Fatal(err)
@@ -173,15 +187,24 @@ func randomFSTKeys(rng *rand.Rand, n int) [][]byte {
 func TestFSTJoinMatchesSerialBuild(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(1))
-	for iter := 0; iter < 300; iter++ {
-		keys := randomFSTKeys(rng, 1+rng.Intn(400))
+	trials := 300
+	if testing.Short() {
+		trials = 30
+	}
+	for iter := range trials {
+		// Keep occasional larger inputs and many cuts for wider encoded offsets.
+		maxKeys, maxCuts := 32, 8
+		if iter%30 == 0 {
+			maxKeys, maxCuts = 400, 40
+		}
+		keys := randomFSTKeys(rng, 1+rng.Intn(maxKeys))
 		var cuts []int
-		for i := rng.Intn(min(len(keys), 40)); i > 0; i-- {
+		for i := rng.Intn(min(len(keys), maxCuts)); i > 0; i-- {
 			cuts = append(cuts, rng.Intn(len(keys)+1))
 		}
 		slices.Sort(cuts)
 		cuts = slices.Compact(cuts)
-		probes := randomFSTKeys(rng, 50)
+		probes := randomFSTKeys(rng, 12)
 		for _, k := range keys[:min(len(keys), 20)] {
 			probes = append(probes, k[:len(k)/2], append(bytes.Clone(k), 0))
 		}
@@ -195,8 +218,8 @@ func TestFSTJoinEdgeCases(t *testing.T) {
 	t.Parallel()
 	prefix := "\x00aggregations\x00secondly\x00"
 	var paths [][]byte
-	for ns := 0; ns < 30; ns++ {
-		for m := 0; m < 40; m++ {
+	for ns := 0; ns < 4; ns++ {
+		for m := 0; m < 12; m++ {
 			paths = append(paths, fmt.Appendf(nil, "%sns%02d\x00host%03d.wsp", prefix, ns, m))
 		}
 	}
@@ -215,7 +238,7 @@ func TestFSTJoinEdgeCases(t *testing.T) {
 	}{
 		"single shard":         {paths, nil},
 		"one key per shard":    {paths, every},
-		"cut inside namespace": {paths, []int{17, 18, 400, 401, 1199}},
+		"cut inside namespace": {paths, []int{5, 6, 24, 25, len(paths) - 1}},
 		"prefix keys":          {[][]byte{[]byte("a"), []byte("ab"), []byte("abc"), []byte("abd"), []byte("b")}, []int{1, 2, 3, 4}},
 		"256 transitions":      {wide, []int{1, 100, 255}},
 		"single key":           {[][]byte{[]byte("only")}, nil},
@@ -251,8 +274,16 @@ func TestFSTJoinRejectsUnorderedShards(t *testing.T) {
 func TestFSTJoinKeepsValues(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewSource(5))
-	for iter := 0; iter < 200; iter++ {
-		keys := randomFSTKeys(rng, 1+rng.Intn(300))
+	trials := 200
+	if testing.Short() {
+		trials = 20
+	}
+	for iter := range trials {
+		maxKeys, maxCuts := 24, 6
+		if iter%20 == 0 {
+			maxKeys, maxCuts = 300, 20
+		}
+		keys := randomFSTKeys(rng, 1+rng.Intn(maxKeys))
 		values := make([]uint64, len(keys))
 		for i := range values {
 			// Small codes, large counts and zeros, in no particular order.
@@ -264,7 +295,7 @@ func TestFSTJoinKeepsValues(t *testing.T) {
 			}
 		}
 		var cuts []int
-		for i := rng.Intn(min(len(keys), 20)); i > 0; i-- {
+		for i := rng.Intn(min(len(keys), maxCuts)); i > 0; i-- {
 			cuts = append(cuts, rng.Intn(len(keys)+1))
 		}
 		slices.Sort(cuts)

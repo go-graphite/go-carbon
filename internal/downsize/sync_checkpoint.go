@@ -175,11 +175,14 @@ func readSyncCheckpoint(f *os.File, identity string, options ...string) (*syncPh
 // Keep large receipt frontiers on disk. The size limit bounds the metadata
 // envelope, never the amount of verification evidence a sync may retain.
 func keepVerificationRow(row syncRow) bool {
+	if row.Kind == "ownership-scope" {
+		return true
+	}
 	if len(row.Resolved) > 0 {
 		return true
 	}
 	switch row.Kind {
-	case "verification-invalidated", "ambiguous-receipt", "receipt-reverified", "receipt-contradiction", "redo", "phase-regression", "phase-scope", "phase-progress", "phase-position", "header", "verified", "verification-retry", "verification-incomplete", "verification-pass", "window-resolved", "window-retry-visited", "window-retry-floor", "window-retry-terminal", "window-policy":
+	case "legacy-round-repair", "legacy-round-adoption", "verification-round-scope", "verification-invalidated", "ambiguous-receipt", "receipt-reverified", "receipt-contradiction", "redo", "phase-regression", "phase-scope", "phase-progress", "phase-position", "header", "verified", "verification-retry", "verification-incomplete", "verification-pass", "window-resolved", "window-retry-visited", "window-retry-floor", "window-retry-terminal", "window-policy":
 		return true
 	case "window-selected":
 		return len(row.Skipped) > 0
@@ -240,7 +243,7 @@ func (j *syncJournal) spillCheckpointRows(cp *syncPhaseCheckpoint, budget int) e
 			return err
 		}
 	}
-	err = errors.Join(writer.Flush(), f.Sync(), f.Close())
+	err = errors.Join(writer.Flush(), syncStateFile(f), f.Close())
 	if err != nil {
 		return err
 	}
@@ -268,9 +271,9 @@ func (j *syncJournal) checkpointVerificationBudget(budget int) error {
 		return nil
 	}
 	cp := *j.checkpoint
-	var err error
 	cp.Rows = verificationCheckpointRows(j.rows)
 	cp.Progress = j.progress
+	var err error
 	cp.Offset, err = j.file.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
@@ -284,7 +287,7 @@ func (j *syncJournal) checkpointVerificationBudget(budget int) error {
 	if err != nil {
 		return err
 	}
-	if err := j.file.Sync(); err != nil {
+	if err := syncStateFile(j.file); err != nil {
 		return err
 	}
 	if err := j.spillCheckpointRows(&cp, budget); err != nil {

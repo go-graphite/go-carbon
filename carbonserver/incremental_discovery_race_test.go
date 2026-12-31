@@ -18,8 +18,10 @@ import (
 // Its points then leave cache after the catalog view was read but before prune.
 // Neither cache emptiness nor absence from that older view proves deletion.
 func TestIncrementalScanKeepsNameCommittedAfterCatalogRead(t *testing.T) {
+	t.Parallel()
 	for _, cacheMode := range []string{"without-cache", "with-cache"} {
 		t.Run(cacheMode, func(t *testing.T) {
+			t.Parallel()
 			cachePath, root, _ := snapshotFixture(t)
 			l := overlayListener(t, cachePath, root)
 			l.SetQuotas(nil)
@@ -35,15 +37,10 @@ func TestIncrementalScanKeepsNameCommittedAfterCatalogRead(t *testing.T) {
 				}
 				l.insertRealtimeMetric(l.CurrentFileIndex().trieIdx, "pending.cache")
 			}
-			destination := t.TempDir()
-			db, err := store.Open(destination, store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: root, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer db.Close()
+			db := openMemoryMetricStore(t, store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, IncrementalSource: root, SyncInterval: time.Hour})
 			l.SetMetricStore(db)
 			l.SetMetricStoreFileIndex(true)
-			l.SetIncrementalIndexScratch(filepath.Join(destination, "index"))
+			l.SetIncrementalIndexScratch(filepath.Join(t.TempDir(), "index"))
 			ctx := context.Background()
 			if _, err := db.Create(ctx, store.MetricConfig{Name: "gone.native", Retentions: []store.Retention{{Step: 1, Count: 60}}, AggregationMethod: store.Average}); err != nil {
 				t.Fatal(err)

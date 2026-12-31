@@ -1,0 +1,35 @@
+{
+  "resourceMetrics": [
+    {
+      "scopeMetrics": [
+        {
+          "metrics": [
+            {
+              "name": "request.duration",
+              "unit": "s",
+              "histogram": {
+                "aggregationTemporality": 1,
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1700000000123456789",
+                    "count": "6",
+                    "sum": 4.5,
+                    "explicitBounds": [
+                      0.5,
+                      1
+                    ],
+                    "bucketCounts": [
+                      "1",
+                      "2",
+                      "3"
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

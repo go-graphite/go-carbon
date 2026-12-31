@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/helper/qa"
@@ -145,10 +146,10 @@ func TestStopEmptyThrottledPersister(t *testing.T) {
 
 func TestBackloggedLiftsUpdateRateLimit(t *testing.T) {
 	for _, backlogged := range []bool{false, true} {
-		qa.Root(t, func(root string) {
+		synctest.Test(t, func(t *testing.T) {
 			ch := make(chan *points.Points, 100)
 			recv, pop := makeRecvPopFromChan(ch)
-			p := NewWhisper(root, nil, nil, recv, pop, nil, nil)
+			p := NewWhisper("", nil, nil, recv, pop, nil, nil)
 			p.SetWorkers(2)
 			p.SetMaxUpdatesPerSecond(1)
 			var lifted atomic.Bool

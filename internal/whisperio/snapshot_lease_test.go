@@ -26,7 +26,7 @@ func TestSnapshotLeaseImportDifferential(t *testing.T) {
 			ctx := context.Background()
 			donorOptions := coldOptions(&ContinuationCodec{})
 			donorOptions.TimeBuckets = buckets
-			donor, err := store.Open(t.TempDir(), donorOptions)
+			donor, err := openMemoryTestStore(t, t.TempDir(), donorOptions)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -41,7 +41,7 @@ func TestSnapshotLeaseImportDifferential(t *testing.T) {
 			for _, codec := range []store.ContinuationCodec{allocatingSnapshotCodec{&ContinuationCodec{keepSnapshotReadAllocations: true}}, &ContinuationCodec{}} {
 				opts := coldOptions(codec)
 				opts.TimeBuckets = buckets
-				db, err := store.Open(t.TempDir(), opts)
+				db, err := openMemoryTestStore(t, t.TempDir(), opts)
 				if err != nil {
 					t.Fatal(err)
 				}

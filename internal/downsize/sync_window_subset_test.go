@@ -206,7 +206,9 @@ func TestSyncWindowSubsetDifferential(t *testing.T) {
 					t.Fatal(err)
 				}
 				if variant == "retentions" {
-					want.Skipped = append(want.Skipped, syncSkip{"c.peerhole", "schema_step_mismatch"})
+					// This is the deliberate behavior change from the frozen verifier:
+					// the fine donors remain comparable; the coarse peer is evidence only.
+					want.DonorSteps = []syncDonorStep{{Name: "c.peerhole", Source: syncP, Window: w.Name, SourceStep: 300, TargetStep: 60, Reason: "coarser_donor_skipped"}}
 				}
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("got %+v; want %+v", got, want)

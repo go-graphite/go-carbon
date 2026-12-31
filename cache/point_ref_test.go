@@ -22,31 +22,46 @@ import (
 // makes sequential oracle calls observe exactly the same arrival times.
 func comparePointRefCaches(t *testing.T, want, got *Cache) {
 	t.Helper()
+	// Stream generations are hints, not cache data. Compare fields by
+	// reference so the input log's atomic state is never copied.
+	semantic := func(it *item) []any {
+		return []any{it.Metric, it.pending, &it.compact, &it.StreamRef, it.spread, it.has(itemSparse), it.has(itemStartup), it.slot, it.firstArrival, it.throttleState(), it.indexGeneration, it.logFirst, it.has(itemLogTracked)}
+	}
+	sameBatch := func(a, b *points.Points) bool {
+		return a == b || reflect.DeepEqual(a, b)
+	}
+	am, bm := map[string]*item{}, map[string]*item{}
 	for i, a := range want.data {
 		b := got.data[i]
-		// Stream generations are hints, not cache data. Compare fields by
-		// reference so the input log's atomic state is never copied.
-		semantic := func(it *item) []any {
-			return []any{it.Metric, it.pending, &it.compact, &it.StreamRef, it.spread, it.has(itemSparse), it.has(itemStartup), it.slot, it.firstArrival, it.throttleState(), it.indexGeneration, it.logFirst, it.has(itemLogTracked)}
-		}
-		am, bm := map[string][]any{}, map[string][]any{}
+		clear(am)
+		clear(bm)
 		for name, it := range a.items.all {
-			am[name] = semantic(it)
+			am[name] = it
 		}
 		for name, it := range b.items.all {
-			bm[name] = semantic(it)
+			bm[name] = it
 		}
-		if !reflect.DeepEqual(am, bm) {
+		if len(am) != len(bm) {
 			t.Fatalf("shard %d queued items differ", i)
 		}
-		if !reflect.DeepEqual(a.notConfirmed, b.notConfirmed) || a.notConfirmedUsed != b.notConfirmedUsed {
+		for name, it := range am {
+			other, exists := bm[name]
+			if !exists || !reflect.DeepEqual(semantic(it), semantic(other)) {
+				t.Fatalf("shard %d queued items differ for %q", i, name)
+			}
+		}
+		if a.notConfirmedUsed != b.notConfirmedUsed || (a.notConfirmed == nil) != (b.notConfirmed == nil) ||
+			!slices.EqualFunc(a.notConfirmed, b.notConfirmed, sameBatch) {
 			t.Fatalf("shard %d in-flight items differ", i)
 		}
 		if a.sizeDelta != b.sizeDelta || a.byteSize != b.byteSize || a.byteDelta != b.byteDelta || a.inFlightBytes != b.inFlightBytes || a.items.bytes != b.items.bytes || a.bytesQuarters != b.bytesQuarters || !reflect.DeepEqual(a.sparseLast, b.sparseLast) || !reflect.DeepEqual(a.adds, b.adds) {
 			t.Fatalf("shard %d accounting/history differ", i)
 		}
 		arrivals := func(sh *Shard) map[string]time.Time {
-			out := map[string]time.Time{}
+			if len(sh.firstArrival) == 0 {
+				return nil
+			}
+			out := make(map[string]time.Time, len(sh.firstArrival))
 			for p, at := range sh.firstArrival {
 				out[p.Metric] = at
 			}
@@ -66,6 +81,9 @@ func comparePointRefCaches(t *testing.T, want, got *Cache) {
 			}
 		}
 		tracked := func(sh *Shard) map[string][]uint64 {
+			if len(sh.items.slots) == 0 && len(sh.log.first) == 0 {
+				return nil
+			}
 			out := map[string][]uint64{}
 			for name, it := range sh.items.all {
 				if it.has(itemLogTracked) {
@@ -74,6 +92,9 @@ func comparePointRefCaches(t *testing.T, want, got *Cache) {
 			}
 			for p, gen := range sh.log.first {
 				out[p.Metric] = append(out[p.Metric], gen)
+			}
+			if len(out) == 0 {
+				return nil
 			}
 			for _, gens := range out {
 				slices.Sort(gens)
@@ -103,6 +124,7 @@ func comparePointRefCaches(t *testing.T, want, got *Cache) {
 func TestPointRefMatchesAddPoint(t *testing.T)     { testPointRefMatchesAddPoint(t, false) }
 func TestStreamSeriesMatchesAddPoint(t *testing.T) { testPointRefMatchesAddPoint(t, true) }
 func testPointRefMatchesAddPoint(t *testing.T, series bool) {
+	t.Parallel()
 	for _, mode := range []string{"plain", "bloom", "throttle", "stateful", "hashed", "recovery", "tags"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -375,6 +397,7 @@ func TestPointRefConcurrentDumpDiversion(t *testing.T) {
 }
 
 func TestPointRefConcurrentPops(t *testing.T) {
+	t.Parallel()
 	c := New()
 	c.SetMaxSize(0)
 	c.EnableInputLog()
@@ -384,21 +407,30 @@ func TestPointRefConcurrentPops(t *testing.T) {
 	c.SetMetricExists(func(string) bool { return true })
 	const writers, perWriter, series = 8, 3000, 16
 	names := make([][]byte, series)
-	for i := range names {
-		names[i] = []byte(fmt.Sprintf("shared.metric.%d", i))
+	keys := make([]string, series)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("shared.metric.%d", i)
+		names[i] = []byte(keys[i])
+	}
+	// Retain the first two batches until writers have added successors for
+	// both names. The first writer also keeps its refs across the pops.
+	firstRefs := make([]PointRef, series)
+	var held [2]*points.Points
+	for i := range held {
+		c.AddPointRef(&firstRefs[i], names[i], 0, int64(i))
+		p, ok := c.PopNotConfirmed(keys[i])
+		if !ok {
+			t.Fatal("missing initial batch", keys[i])
+		}
+		held[i] = p
 	}
 	var counted atomic.Int64
 	var wg sync.WaitGroup
-	done := make(chan struct{})
+	ready := make(chan struct{}, 1)
 	wg.Go(func() {
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			for i, name := range names {
-				p, ok := c.PopNotConfirmed(string(name))
+		for range ready {
+			for i := len(held); i < len(keys); i++ {
+				p, ok := c.PopNotConfirmed(keys[i])
 				if !ok {
 					continue
 				}
@@ -414,18 +446,38 @@ func TestPointRefConcurrentPops(t *testing.T) {
 	var producers sync.WaitGroup
 	for w := range writers {
 		producers.Go(func() {
-			refs := make([]PointRef, series)
-			for i := range perWriter {
+			var first int
+			var refs []PointRef
+			if w == 0 {
+				refs, first = firstRefs, len(held)
+			} else {
+				refs = make([]PointRef, series)
+			}
+			for i := first; i < perWriter; i++ {
 				id := (i + w) % series
 				c.AddPointRef(&refs[id], names[id], float64(w), int64(i))
+				// Each writer visits every series once per pass. Coalesce
+				// their progress without continuously rescanning idle shards.
+				if i%series == series-1 {
+					select {
+					case ready <- struct{}{}:
+					default:
+					}
+				}
 			}
 		})
 	}
 	producers.Wait()
-	close(done)
+	close(ready)
 	wg.Wait()
-	for _, name := range names {
-		if p, ok := c.Pop(string(name)); ok {
+	if counted.Load() == 0 {
+		t.Fatal("no points confirmed by the popper")
+	}
+	c.Requeue(held[0])
+	c.Confirm(held[1])
+	counted.Add(int64(len(held[1].Data)))
+	for _, name := range keys {
+		if p, ok := c.Pop(name); ok {
 			counted.Add(int64(len(p.Data)))
 		}
 	}

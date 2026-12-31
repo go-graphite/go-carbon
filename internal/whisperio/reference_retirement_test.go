@@ -115,9 +115,10 @@ func TestReferenceRetirementMemoBoundaries(t *testing.T) {
 }
 
 func BenchmarkReferenceRetirementMemo(b *testing.B) {
+	seed := newReferencedProbeTemplate(b, true, referencedProbeMetrics, referencedProbeHistory, 60)
 	for _, keep := range []bool{true, false} {
 		b.Run(fmt.Sprintf("memo=%v", !keep), func(b *testing.B) {
-			db, now := openReferencedProbeCodec(b, true, &ContinuationCodec{ReuseBlockKeys: true, keepReferenceRetirementReads: keep})
+			db, now := seed.open(b, true, &ContinuationCodec{ReuseBlockKeys: true, keepReferenceRetirementReads: keep})
 			input := make([]store.Point, 0, 120)
 			before := db.Stats()
 			b.ReportAllocs()
@@ -126,7 +127,7 @@ func BenchmarkReferenceRetirementMemo(b *testing.B) {
 				if i%referencedProbeMetrics == 0 {
 					*now += 1200
 				}
-				if err := db.UpdateMany(context.Background(), referencedProbeName(i%referencedProbeMetrics), referencedProbeInput(input, i, *now)); err != nil {
+				if err := db.UpdateMany(context.Background(), referencedProbeName(i%referencedProbeMetrics), referencedProbeInput(input, i, *now, referencedProbeHistory)); err != nil {
 					b.Fatal(err)
 				}
 			}

@@ -137,6 +137,7 @@ type Service struct {
 	// SetMaxTransfers changes live (SIGHUP) without a restart.
 	transferActive, transferLimit atomic.Int64
 	maintenance                   chan struct{}
+	reclaimMu                     sync.Mutex // serializes job transitions with their authorization checks
 	transferPool                  sync.Pool
 	mu                            sync.Mutex
 	handlers                      sync.WaitGroup
@@ -169,7 +170,11 @@ func New(config Config, metricStore *chunkstore.Store) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(config.TmpDir, 0750); err != nil {
+	if metricStore.ReadOnly() {
+		if config.JWTSecretFile == "" || config.WaitForJWTSecret {
+			return nil, errors.New("read-only source requires an available auth-jwt-secret-file")
+		}
+	} else if err := os.MkdirAll(config.TmpDir, 0750); err != nil {
 		return nil, fmt.Errorf("create buckyd temporary directory: %w", err)
 	}
 	secret, err := readSecret(config.JWTSecretFile)
@@ -309,6 +314,12 @@ func parseNode(raw string) (Node, error) {
 }
 
 func (s *Service) Start() error {
+	return s.StartWithListener(net.Listen)
+}
+
+// StartWithListener starts the service using the supplied TCP listener factory.
+// The service owns the listener after the factory returns it.
+func (s *Service) StartWithListener(listen func(network, address string) (net.Listener, error)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.server != nil {
@@ -318,7 +329,7 @@ func (s *Service) Start() error {
 	if bind == "" {
 		bind = ":4242"
 	}
-	listener, err := net.Listen("tcp", bind)
+	listener, err := listen("tcp", bind)
 	if err != nil {
 		return fmt.Errorf("listen buckyd %s: %w", bind, err)
 	}
@@ -566,8 +577,13 @@ func firstError(current, candidate error) error {
 }
 func (s *Service) Handler() http.Handler {
 	mux := http.NewServeMux()
+	if s.store != nil && s.store.ReadOnly() {
+		mux.HandleFunc("/info/", s.sourceInfo)
+		mux.HandleFunc("/render/", s.sourceFetch)
+	}
 	mux.HandleFunc("/metrics", s.list)
 	mux.HandleFunc("/metrics/", s.metric)
+	mux.HandleFunc(deleteBatchEndpoint, s.deleteBatch)
 	mux.HandleFunc("/hashring", s.hashring)
 	mux.HandleFunc(storecopy.Endpoint, s.copyHandler)
 	mux.HandleFunc(storecopy.Endpoint+"/", s.copyHandler)
@@ -577,6 +593,8 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("/v1/expiration/evidence", s.expirationEvidence)
 	mux.HandleFunc("/v1/maintenance/archive-anchors", s.archiveAnchors)
 	mux.HandleFunc("/v1/maintenance/sidecars", s.sidecars)
+	mux.HandleFunc("/v1/maintenance/reclaim-orphans", s.reclaimOrphans)
+	mux.HandleFunc("/v1/maintenance/mutation-proofs", s.mutationProofs)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		phasecpu.Set(phasecpu.Buckyd)
 		defer phasecpu.Set(phasecpu.Other)
@@ -626,6 +644,16 @@ func (s *Service) Handler() http.Handler {
 				<-cancelDone
 			}
 		}()
+		if s.store != nil && s.store.ReadOnly() {
+			if err := s.allowedRoot("read", r); err != nil {
+				writeError(w, err, http.StatusForbidden)
+				return
+			}
+			if !readOnlySourceRoute(r) {
+				http.Error(w, "read-only source", http.StatusMethodNotAllowed)
+				return
+			}
+		}
 		mux.ServeHTTP(&restartResponse{ResponseWriter: w, ctx: serviceCtx}, r.WithContext(ctx))
 	})
 }
@@ -644,6 +672,11 @@ func (s *Service) allowed(metric, op string, r *http.Request) error {
 	if err != nil {
 		return err
 	}
+	return claims.allows(metric, op)
+}
+
+// allows checks one metric against already verified claims.
+func (claims *ACL) allows(metric, op string) error {
 	ns := false
 	for _, pattern := range claims.Namespaces {
 		match, e := filepath.Match(pattern, metric)

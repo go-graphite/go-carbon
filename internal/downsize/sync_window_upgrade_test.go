@@ -68,7 +68,7 @@ func testSyncWindowUpgradeResumesOrdinaryReceipt(t *testing.T, deferred []string
 	}))
 	defer destination.Close()
 	windows := syncRanges{{From: testMetricNow - 10, Until: testMetricNow}}
-	path := filepath.Join(t.TempDir(), "copy")
+	path := filepath.Join(unsyncedStateDir(t), "copy")
 	raw, _ := json.Marshal([]any{donor.URL, destination.URL, names, windows[0].From, windows[0].Until})
 	hash := sha256.Sum256(raw)
 	id := hex.EncodeToString(hash[:])

@@ -255,7 +255,7 @@ func seedGapfillCatalog(catalog, window syncOptions) error {
 	if err == nil {
 		err = enc.Encode(discovered)
 	}
-	err = errors.Join(err, temp.Sync(), temp.Close())
+	err = errors.Join(err, syncStateFile(temp), temp.Close())
 	if err != nil {
 		return err
 	}

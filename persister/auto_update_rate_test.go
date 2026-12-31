@@ -14,6 +14,7 @@ import (
 	"github.com/go-graphite/go-carbon/cache"
 	"github.com/go-graphite/go-carbon/helper"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/restartcpu"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/prometheus/client_golang/prometheus"
@@ -298,11 +299,14 @@ func TestAutoUpdateMetricsReload(t *testing.T) {
 // Scaling population and cap together keeps this inexpensive under -race.
 func TestAutoUpdateSimulation(t *testing.T) {
 	t.Parallel()
-	const metrics = 3_000
+	// Keep six batching periods, the input-rate step and one-second
+	// credits. A shorter batching period still spans four smoothing periods.
+	const metrics = 480
 	const referenceMetrics = 1_000_000
-	const delay = 960 * time.Second
-	const horizon = 12 * delay
-	const measureFrom = 8 * delay
+	const delay = 4 * time.Minute
+	const fixedRate = int(23000 * metrics * 960 / (referenceMetrics * int64(delay/time.Second)))
+	const horizon = 6 * delay
+	const measureFrom = 4 * delay
 	type result struct {
 		cv, equilibrium float64
 		age             time.Duration
@@ -346,7 +350,7 @@ func TestAutoUpdateSimulation(t *testing.T) {
 			pending := false
 			var bins []float64
 			minute, samples, cacheSum := 0, 0, int64(0)
-			rate := 23000 * metrics / referenceMetrics
+			rate := fixedRate
 			for second := 0; time.Since(started) < horizon; second++ {
 				arrivals := names[second%60]
 				if step && time.Since(started) < 3*delay {
@@ -406,6 +410,9 @@ func TestAutoUpdateSimulation(t *testing.T) {
 				sum += bin
 				squares += bin * bin
 			}
+			if len(bins) == 0 || sum == 0 {
+				t.Fatal("simulation produced no writeout in the measurement window")
+			}
 			mean := sum / float64(len(bins))
 			r.cv = math.Sqrt(max(0, squares/float64(len(bins))-mean*mean)) / mean
 			r.equilibrium = float64(cacheSum) / float64(samples) * referenceMetrics / metrics
@@ -413,7 +420,7 @@ func TestAutoUpdateSimulation(t *testing.T) {
 		return
 	}
 	fixed, auto := run(false, false), run(true, false)
-	t.Logf("1M metric equivalent, 1 point/min, delay=960s spread=.25 fixed=23000: cv=%.4f cache=%.0f max_age=%s; auto: cv=%.4f cache=%.0f max_age=%s", fixed.cv, fixed.equilibrium, fixed.age, auto.cv, auto.equilibrium, auto.age)
+	t.Logf("%d metrics, 1 point/min, delay=%s spread=.25 fixed=%d/s: cv=%.4f normalized cache=%.0f max_age=%s; auto: cv=%.4f normalized cache=%.0f max_age=%s", metrics, delay, fixedRate, fixed.cv, fixed.equilibrium, fixed.age, auto.cv, auto.equilibrium, auto.age)
 	if auto.cv > .15 {
 		t.Fatalf("automatic writeout remains bursty: cv=%.4f", auto.cv)
 	}
@@ -473,24 +480,40 @@ func TestAutoUpdateExpiredRestartLimiter(t *testing.T) {
 // Set AUTO_CAP_SIM_METRICS=1000000 for the full restart experiment.
 func TestAutoUpdateRestartSimulation(t *testing.T) {
 	t.Parallel()
-	metrics := 1200
+	// Match the original write demand with a smaller resident population.
+	// The last window starts at the 30-minute restart admission release.
+	metrics, delay, minutes, windowMinutes := 360, 288*time.Second, 40, 10
+	// Spend the existing rate credit on the controller's sampling cadence.
+	// The cache still receives the same one-second arrivals.
+	writeInterval := autoUpdateInterval
 	if v := os.Getenv("AUTO_CAP_SIM_METRICS"); v != "" {
+		delay, minutes, windowMinutes, writeInterval = 16*time.Minute, 75, 15, time.Second
 		var err error
 		metrics, err = strconv.Atoi(v)
 		if err != nil || metrics < 1000 {
 			t.Fatal("invalid AUTO_CAP_SIM_METRICS")
 		}
 	}
-	const delay = 960 * time.Second
+	writeEvery := int(writeInterval / time.Second)
+	// Keep the original cap-to-demand ratios in either fixture geometry.
+	capacityScale := float64(metrics) * (16 * time.Minute).Seconds() / (11_500_000 * delay.Seconds())
 	type result struct {
 		drain time.Duration
 		cv    float64
 	}
-	results := map[string]result{}
-	for _, mode := range []string{"fixed", "auto", "auto_floor_before", "auto_floor"} {
-		auto := mode != "fixed"
-		floorCase := mode == "auto_floor" || mode == "auto_floor_before"
+	const (
+		fixed = iota
+		automatic
+		beforeFloor
+		withFloor
+	)
+	modes := [...]string{fixed: "fixed", automatic: "auto", beforeFloor: "auto_floor_before", withFloor: "auto_floor"}
+	var results [len(modes)]result
+	for i, mode := range modes {
+		auto := i != fixed
+		floorCase := i == beforeFloor || i == withFloor
 		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				c := cache.New()
 				c.SetMaxSize(0)
@@ -538,25 +561,23 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 				controller := autoUpdateController{}
 				p := &Whisper{}
 				p.SetMaxUpdatesPerSecond(-1)
-				ceiling := int(math.Ceil(26500 * float64(metrics) / 11500000))
+				ceiling := int(math.Ceil(26500 * capacityScale))
 				p.SetAutoUpdateRate(c.WriteoutState, 1, ceiling)
-				if mode == "auto_floor" {
+				if i == withFloor {
 					budget := restartcpu.NewWithCPU(2, func() float64 { return 0 })
-					budget.SetSteadyRate(37900 * float64(metrics) / 11500000)
+					budget.SetSteadyRate(37900 * capacityScale)
 					budget.Warmed()
 					p.SetRestartBudget(budget, nil)
 				}
 				defer p.stopAutoUpdateRate()
 				pending := false
-				var bins [120]float64
-				var eligible [120]int64
+				bins := make([]float64, minutes)
+				var logDrain simulationLogDrain
 				var maxAge time.Duration
 				rate := int(math.Ceil(1.6 * float64(metrics) / delay.Seconds()))
-				for second := 0; second < 7200; second++ {
+				for second := 0; second < minutes*60; second++ {
 					if second%60 == 0 {
-						for shard := range cache.ShardCount {
-							c.TakeLogEntries(shard, uint64(second+1), nil)
-						}
+						logDrain.drain(c, uint64(second+1))
 					}
 					for _, name := range names[second%60] {
 						c.AddPoint(name, 1, time.Now().Unix())
@@ -566,81 +587,85 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 							p.sampleAutoUpdateRate()
 							rate = p.autoUpdate.applied
 						} else {
-							rate = controller.step(time.Now(), c.WriteoutState(), 1, int(math.Ceil(23000*float64(metrics)/11500000)))
+							rate = controller.step(time.Now(), c.WriteoutState(), 1, int(math.Ceil(23000*capacityScale)))
 						}
 					}
-					if !pending {
-						request <- struct{}{}
-						pending = true
-					}
-					synctest.Wait()
-					write := func(name string) {
-						p, ok := c.PopNotConfirmed(name)
-						if !ok {
-							t.Fatal("queued absent metric")
+					if second%writeEvery == 0 {
+						if !pending {
+							request <- struct{}{}
+							pending = true
 						}
-						for _, point := range p.Data {
-							maxAge = max(maxAge, time.Since(time.Unix(point.Timestamp, 0)))
-						}
-						c.Confirm(p)
-						delete(remaining, name)
-						if len(remaining) == 0 && drain == 0 {
-							drain = time.Since(start)
-						}
-						bins[second/60]++
-					}
-					select {
-					case name := <-next:
-						pending = false
-						write(name)
-						for i := 1; i < rate; i++ {
-							name := c.WriteoutQueue().TryGet()
-							if name == "" {
-								break
+						synctest.Wait()
+						write := func(name string) {
+							p, ok := c.PopNotConfirmed(name)
+							if !ok {
+								t.Fatal("queued absent metric")
 							}
-							write(name)
+							for _, point := range p.Data {
+								maxAge = max(maxAge, time.Since(time.Unix(point.Timestamp, 0)))
+							}
+							c.Confirm(p)
+							delete(remaining, name)
+							if len(remaining) == 0 && drain == 0 {
+								drain = time.Since(start)
+							}
+							bins[second/60]++
 						}
-					default:
-					}
-					if second%60 == 59 {
-						eligible[second/60] = c.WriteoutState().Eligible
+						select {
+						case name := <-next:
+							pending = false
+							write(name)
+							for i := 1; i < rate*writeEvery; i++ {
+								name := c.WriteoutQueue().TryGet()
+								if name == "" {
+									break
+								}
+								write(name)
+							}
+						default:
+						}
 					}
 					time.Sleep(time.Second)
 				}
 				maxAge = max(maxAge, c.WriteoutState().OldestAge)
-				var cvs, means [8]float64
+				cvs := make([]float64, minutes/windowMinutes)
+				means := make([]float64, len(cvs))
+				windowSize := float64(windowMinutes)
 				for window := range cvs {
 					var sum, squares float64
-					for _, n := range bins[window*15 : (window+1)*15] {
+					for _, n := range bins[window*windowMinutes : (window+1)*windowMinutes] {
 						sum += n
 						squares += n * n
 					}
-					mean := sum / 15
+					if sum == 0 {
+						t.Fatalf("no restart writeout in window %d-%d min", window*windowMinutes, (window+1)*windowMinutes)
+					}
+					mean := sum / windowSize
 					means[window] = mean / 60
-					cvs[window] = math.Sqrt(max(0, squares/15-mean*mean)) / mean
+					cvs[window] = math.Sqrt(max(0, squares/windowSize-mean*mean)) / mean
 				}
-				results[mode] = result{drain: drain, cv: cvs[7]}
+				results[i] = result{drain: drain, cv: cvs[len(cvs)-1]}
 				t.Logf("restored drain=%s", drain)
-				t.Logf("metrics=%d cv_15m=%0.4f mean_updates_per_second=%0.2f max_point_age=%s", metrics, cvs, means, maxAge)
+				t.Logf("metrics=%d cv_%dm=%0.4f mean_updates_per_second=%0.2f max_point_age=%s", metrics, windowMinutes, cvs, means, maxAge)
 				trough := 30
 				for i := 31; i < len(bins); i++ {
 					if bins[i] < bins[trough] {
 						trough = i
 					}
 				}
-				t.Logf("lowest minute after 30m: minute=%d updates=%.0f eligible_at_end=%d", trough, bins[trough], eligible[trough])
+				t.Logf("lowest minute after 30m: minute=%d updates=%.0f", trough, bins[trough])
 				if auto && os.Getenv("AUTO_CAP_SIM_BASELINE") == "" {
 					for w, cv := range cvs {
 						need := float64(metrics) / delay.Seconds()
 						// A finite urgent prefix can leave an extra live batch for one
 						// full phase after its last write. Wall-clock phases need not
-						// align with these 15-minute reporting buckets.
-						steady := time.Duration(w)*15*time.Minute >= drain+delay+autoUpdateSlack(delay)
+						// align with reporting buckets.
+						steady := time.Duration(w*windowMinutes)*time.Minute >= drain+delay+autoUpdateSlack(delay)
 						if steady && (means[w] < need*.95 || means[w] > need*1.10) {
-							t.Errorf("window %d-%d min rate=%g need=%g", w*15, (w+1)*15, means[w], need)
+							t.Errorf("window %d-%d min rate=%g need=%g", w*windowMinutes, (w+1)*windowMinutes, means[w], need)
 						}
 						if steady && cv > .15 {
-							t.Errorf("window %d-%d min cv=%g exceeds .15", w*15, (w+1)*15, cv)
+							t.Errorf("window %d-%d min cv=%g exceeds .15", w*windowMinutes, (w+1)*windowMinutes, cv)
 						}
 					}
 					if maxAge > delay+autoUpdateSlack(delay) {
@@ -650,15 +675,30 @@ func TestAutoUpdateRestartSimulation(t *testing.T) {
 			})
 		})
 	}
-	before, after := results["auto_floor_before"], results["auto_floor"]
-	t.Logf("automatic ceiling below floor: drain %s -> %s; steady cv %.4f -> %.4f", before.drain, after.drain, before.cv, after.cv)
-	if after.drain == 0 || after.drain >= before.drain*85/100 {
-		t.Fatal("restart floor did not shorten drain", before, after)
-	}
-	if math.Abs(before.cv-after.cv) > .02 {
-		t.Fatal("temporary floor changed steady variability", before, after)
-	}
+	t.Cleanup(func() {
+		if t.Failed() {
+			return
+		}
+		before, after := results[beforeFloor], results[withFloor]
+		t.Logf("automatic ceiling below floor: drain %s -> %s; steady cv %.4f -> %.4f", before.drain, after.drain, before.cv, after.cv)
+		if after.drain == 0 || after.drain >= before.drain*85/100 {
+			t.Error("restart floor did not shorten drain", before, after)
+		}
+		if math.Abs(before.cv-after.cv) > .02 {
+			t.Error("temporary floor changed steady variability", before, after)
+		}
+	})
+}
 
+// Drain staging as the journal writer does. The simulations check writeout
+// rates and do not need to expand the journal batches into individual rows.
+type simulationLogDrain [cache.ShardCount]inputlog.Batch
+
+func (d *simulationLogDrain) drain(c *cache.Cache, generation uint64) {
+	for shard := range d {
+		d[shard] = c.TakeLogBatch(shard, generation, d[shard])
+		d[shard].Recycle()
+	}
 }
 
 func TestAutoUpdateRecoveryLimiter(t *testing.T) {

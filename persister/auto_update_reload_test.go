@@ -19,6 +19,7 @@ import (
 // must not stop every writer behind one warm-first queue reader. Reproduce the
 // contention after replacing a fixed persister and retiring restart ordering.
 func TestAutoUpdateReloadRestartEndContendedShard(t *testing.T) {
+	t.Parallel()
 	core := cache.New()
 	defer core.Stop()
 	core.SetMaxSize(0)
@@ -170,6 +171,7 @@ func (s *autoReloadStore) UpdateBatch(_ context.Context, updates []store.MetricU
 // against the same restart CPU budget. Keep queue supply unlimited here so a
 // shortfall can only come from admission, not eligibility or storage latency.
 func TestAutoUpdateLiveReload(t *testing.T) {
+	t.Parallel()
 	// Preserve CPU per simulated second and admission ratios with fewer writes.
 	const scale = 10
 	for _, tc := range []struct {
@@ -283,6 +285,7 @@ func TestAutoUpdateLiveReload(t *testing.T) {
 // The same persister must keep its automatic admission when the shared budget
 // ends, including when that persister replaced a fixed-rate one during restart.
 func TestAutoUpdateReloadThroughRestartEnd(t *testing.T) {
+	t.Parallel()
 	// Keep the high-rate token path (>1000/s), worker counts and all ratios.
 	const scale = 10
 	for _, tc := range []struct{ initial, workers int }{{50000 / scale, 1}, {50000 / scale, 96}, {-1, 1}, {-1, 96}} {
@@ -372,17 +375,29 @@ func TestAutoUpdateReloadThroughRestartEnd(t *testing.T) {
 }
 
 // Keep the real cache queue, eligibility phases and warm-first pump across a
-// reload and restart end. Scale the population and admission rates together;
-// round integer caps up so the smaller trace does not lose writeout capacity.
+// reload and restart end. Keep the write demand steady across the shortened
+// batching cycles so the sparse-spread floor is tested at the original rate.
 func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 	t.Parallel()
 	for _, initial := range []int{25, -1} {
 		t.Run(strconv.Itoa(initial), func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				const scale = 2
-				const metrics = 29700 / scale
-				const delay = 1800 * time.Second
+				// Keep the number of writes per minute stable so a smaller
+				// cache does not make the sparse spread comparison noisier.
+				const delayMinutes = 2
+				const delay = delayMinutes * time.Minute
+				const writesPerMinute = 495
+				const metrics = writesPerMinute * delayMinutes
+				const restartEndMinute = 2 * delayMinutes
+				budget := restartcpu.NewWithCPU(20.46, func() float64 { return 0 })
+				budget.SetSteadyRate(15.575)
+				budget.Warmed()
+				var drained atomic.Bool
+				budget.SetDrain(drained.Load)
+				// Advance the fixed startup timer with no work. The drain
+				// gate keeps restart pacing active throughout the preload.
+				time.Sleep(31 * time.Minute)
 				core := cache.New()
 				defer core.Stop()
 				core.SetMaxSize(0)
@@ -399,11 +414,6 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 				if err := core.SetWriteStrategy("noop"); err != nil {
 					t.Fatal(err)
 				}
-				budget := restartcpu.NewWithCPU(20.46, func() float64 { return 0 })
-				budget.SetSteadyRate(31.15 / scale)
-				budget.Warmed()
-				var drained atomic.Bool
-				budget.SetDrain(drained.Load)
 				db := new(autoReloadWarmStore)
 				core.SetRestartOrder(budget.Active)
 				core.SetRestartWarmFirst(db.MetadataCached, budget.WaitPrefetch, budget.EndPrefetch)
@@ -435,7 +445,7 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 					p.SetWriteoutReady(core.WriteoutReady)
 					p.SetMetricStore(db)
 					p.SetMaxUpdatesPerSecond(mode)
-					p.SetAutoUpdateRate(core.WriteoutState, 1, (27+scale-1)/scale)
+					p.SetAutoUpdateRate(core.WriteoutState, 1, 14)
 					p.SetWorkers(4)
 					p.SetRestartBudget(budget, func() float64 { return float64(core.Len()) / delay.Seconds() })
 					p.SetWarmFirst(true)
@@ -444,34 +454,42 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 					}
 				}
 				start(initial)
-				var bins [90]uint64
-				for second := range 90 * 60 {
-					if second == 13*60 && initial != -1 {
+				var bins [restartEndMinute + delayMinutes]uint64
+				var logDrain simulationLogDrain
+				previousWrites := db.written.Load()
+				for second := range len(bins) * 60 {
+					if second == delayMinutes*60 && initial != -1 {
 						start(-1)
 					}
-					if second == 45*60 {
+					if second == restartEndMinute*60 {
+						if !budget.Active() {
+							t.Fatal("restart ended while the drain gate was closed")
+						}
 						drained.Store(true)
 					}
 					if second%60 == 0 {
-						for shard := range cache.ShardCount {
-							core.TakeLogEntries(shard, uint64(second+1), nil)
-						}
+						logDrain.drain(core, uint64(second+1))
 					}
 					for _, name := range names[second%60] {
 						core.AddPoint(name, 1, time.Now().Unix())
 					}
-					before := db.written.Load()
 					time.Sleep(time.Second)
-					synctest.Wait()
-					bins[second/60] += db.written.Load() - before
+					if (second+1)%60 == 0 {
+						// Check the full cumulative minute. The real workers
+						// run continuously between those observations.
+						synctest.Wait()
+						written := db.written.Load()
+						bins[second/60] = written - previousWrites
+						previousWrites = written
+					}
 				}
 				t.Logf("minute writes: %v", bins)
 				if budget.Active() {
 					t.Fatal("restart did not end")
 				}
-				for minute := 45; minute < len(bins); minute++ {
-					if bins[minute] < uint64(metrics/30)*9/10 {
-						t.Errorf("minute %d: %d writes, need %d", minute, bins[minute], metrics/30)
+				for minute := restartEndMinute; minute < len(bins); minute++ {
+					if bins[minute] < writesPerMinute*9/10 {
+						t.Errorf("minute %d: %d writes, need at least %d", minute, bins[minute], writesPerMinute*9/10)
 					}
 				}
 			})

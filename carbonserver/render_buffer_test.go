@@ -5,13 +5,13 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/go-graphite/go-carbon/cache"
+	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-whisper"
 	"go.uber.org/zap"
 )
@@ -63,10 +63,8 @@ func TestRenderResponseBufferPreservesStream(t *testing.T) {
 func renderBufferFixture(t *testing.T) (*CarbonserverListener, timeRange, map[string]globs) {
 	t.Helper()
 	root := t.TempDir()
-	retentions, err := whisper.ParseRetentionDefs("1s:1h")
-	if err != nil {
-		t.Fatal(err)
-	}
+	config := fixedConfigRetriever(t, "1s:1h", whisper.Last, 0)
+	retentions, _ := config.MetricRetentions("metric")
 	w, err := whisper.Create(filepath.Join(root, "metric.wsp"), retentions, whisper.Last, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -77,19 +75,32 @@ func renderBufferFixture(t *testing.T) (*CarbonserverListener, timeRange, map[st
 		}
 	}()
 	now := int(time.Now().Unix())
-	if err := w.UpdateMany([]*whisper.TimeSeriesPoint{{Time: now - 5, Value: math.Copysign(0, -1)}, {Time: now - 3, Value: 42.5}}); err != nil {
+	samples := []points.Point{
+		{Timestamp: int64(now - 5), Value: math.Copysign(0, -1)},
+		{Timestamp: int64(now - 3), Value: 42.5},
+	}
+	if err := w.UpdateMany([]*whisper.TimeSeriesPoint{
+		{Time: int(samples[0].Timestamp), Value: samples[0].Value},
+		{Time: int(samples[1].Timestamp), Value: samples[1].Value},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	wide := globs{}
 	for i := range 1001 {
 		name := fmt.Sprintf("wide%d", i)
-		if err := os.Link(filepath.Join(root, "metric.wsp"), filepath.Join(root, name+".wsp")); err != nil {
-			t.Fatal(err)
-		}
 		wide.Files = append(wide.Files, name)
 		wide.Leafs = append(wide.Leafs, true)
 	}
-	listener := NewCarbonserverListener(cache.New().Get)
+	// Keep the wide expansion distinct and above the queue limit using
+	// cache-only series. The other cases still exercise Whisper reads.
+	listener := NewCarbonserverListener(func(name string) []points.Point {
+		if strings.HasPrefix(name, "wide") {
+			return samples
+		}
+		return nil
+	})
+	listener.SetConfigRetriever(config)
+	listener.SetCacheGetMetricsFunc(func() []map[string]struct{} { return nil })
 	listener.logger, listener.accessLogger = zap.NewNop(), zap.NewNop()
 	listener.SetWhisperData(root)
 	listener.SetMaxMetricsRendered(2000)

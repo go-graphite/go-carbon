@@ -13,7 +13,18 @@ var errSyncWindowIncompleteProof = errors.New("window verification checkpoint ha
 // catalog, then replay exact sparse membership. Never treat First/Last alone as
 // proof that an omitted name participated in a later sparse verification batch.
 func (s *syncer) windowResumeSet() ([]string, bool, error) {
-	if !s.windowOnly() || s.verificationBase == 0 {
+	if s.verificationBase == 0 {
+		return nil, false, nil
+	}
+	if !s.windowOnly() {
+		if !s.o.rescanAll {
+			for i := len(s.j.rows) - 1; i >= 0; i-- {
+				row := s.j.rows[i]
+				if row.Kind == "verification-retry" && row.Round == s.verificationBase && row.SelectionComplete {
+					return append([]string(nil), row.Selected...), true, nil
+				}
+			}
+		}
 		return nil, false, nil
 	}
 	dirty := map[string]bool{}
@@ -146,6 +157,12 @@ func (s *syncer) windowResumeSet() ([]string, bool, error) {
 		if i <= proofBoundary {
 			continue
 		}
+		if s.resume.Phase == "fill" && s.resume.Round > s.verificationBase &&
+			row.Kind == "verification-round-scope" && row.Round == s.verificationBase+1 {
+			// Observations made after the generation began cannot enlarge
+			// its initial selection while replaying an entered fill.
+			break
+		}
 		if row.Kind == "verified" && row.Round > s.verificationBase {
 			// Older clients may already have begun a broad retry. Its new
 			// hole evidence remains dirty even though that pass never finished.
@@ -186,6 +203,12 @@ func (s *syncer) windowResumeSet() ([]string, bool, error) {
 // observation of that name or restart an entire data pass.
 func (s *syncer) prepareWindowRepairVerification() error {
 	if !s.windowOnly() {
+		return nil
+	}
+	// An entered fill already has its verification input and import identities.
+	// Replay that observation in the old generation. Only a terminal verdict
+	// or an independent repair should schedule verification before more copying.
+	if s.resume.Phase == "fill" && s.resume.Round > s.verificationBase {
 		return nil
 	}
 	boundary, retryBoundary := -1, -1

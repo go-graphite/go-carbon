@@ -38,6 +38,9 @@ type nativeCombinePiece struct {
 	Deferred bool
 	Skipped  *NativeSkip `json:",omitempty"`
 	InPlace  bool        `json:",omitempty"`
+	// Retired records that Old was retired before the final receipt, by an
+	// abandoned or retained oversized combine. Retiring it again is a no-op.
+	Retired bool `json:",omitempty"`
 }
 
 type nativeCombinePrepared struct {
@@ -334,6 +337,7 @@ func (s *Store) reserveNativeCombineIDs(intent *nativeCombineIntent, count int) 
 		return 0, ErrFormat
 	}
 	first := high + 1
+	s.protectUnpublishedIDs(first)
 	intent.Receipt.ReservedIDs += count
 	if intent.Receipt.FirstID == 0 {
 		intent.Receipt.FirstID = first
@@ -545,7 +549,7 @@ func (s *Store) ingestNativeCombineTables(ctx context.Context, intent *nativeCom
 	}
 	if len(tables.paths) != 0 {
 		began := time.Now()
-		err := s.ingestNativeFiles(ctx, tables.paths)
+		err := tables.stage(ctx)
 		s.nativeCounters.ingest.Add(uint64(time.Since(began)))
 		if err != nil {
 			return err

@@ -1,0 +1,5 @@
+name: release-recording
+interval: 100ms
+rules:
+  - record: release_smoke_double
+    expr: release_smoke_input * 2

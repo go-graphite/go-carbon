@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/points"
@@ -26,16 +26,32 @@ func finiteFixture(t *testing.T) (*store.Store, store.Snapshot, store.FinitePatc
 }
 func finiteFixtureCodec(t *testing.T, codec store.ContinuationCodec) (*store.Store, store.Snapshot, store.FinitePatch) {
 	t.Helper()
+	return finiteFixtureOn(t, codec, vfs.NewMem(), "/db")
+}
+
+func finiteDiskFixture(t *testing.T) (*store.Store, store.Snapshot, store.FinitePatch) {
+	t.Helper()
+	return finiteFixtureOn(t, &ContinuationCodec{}, vfs.Default, t.TempDir())
+}
+
+func finiteFixtureOn(t *testing.T, codec store.ContinuationCodec, fs vfs.FS, dir string) (*store.Store, store.Snapshot, store.FinitePatch) {
+	t.Helper()
 	ctx := context.Background()
 	opts := coldOptions(codec)
 	opts.Now = func() time.Time { return time.Unix(1793976840, 0) }
-	dir := t.TempDir()
-	// The real survivors have the v12 store marker with flattened classic
-	// main-file continuation images. Exercise that same reader/writer format.
-	if err := os.WriteFile(filepath.Join(dir, "CHUNKSTORE"), []byte("go-carbon-chunks-v12\n"), 0600); err != nil {
+	// Exercise the v12 store marker with flattened classic continuation images.
+	if err := fs.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(dir, opts)
+	marker, err := fs.Create(filepath.Join(dir, "CHUNKSTORE"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = marker.Write([]byte("go-carbon-chunks-v12\n"))
+	if err := errors.Join(err, marker.Close()); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(dir, opts.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +146,8 @@ func TestFiniteExistingPathsCannotQualify(t *testing.T) {
 }
 
 func TestFinitePatchOnlyOnePointAndDurable(t *testing.T) {
-	db, before, p := finiteFixture(t)
+	t.Parallel()
+	db, before, p := finiteDiskFixture(t)
 	ctx := context.Background()
 	core := cache.New()
 	r, err := db.PatchFinite(ctx, p, core.FenceEmptyMetric)

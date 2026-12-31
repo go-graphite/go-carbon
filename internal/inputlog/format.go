@@ -12,19 +12,22 @@ import (
 // A segment starts with a fixed header, followed by frames up to its
 // preallocated size, or a little past it when a cycle's frames do not fit:
 //
-//	segment header  magic "GCINLOG1", seq, salt, created, crc32c
+//	segment header  versioned magic "GCINLOG1" or "GCINLOG2", seq, salt, created, crc32c
 //	frame header    magic, codec, partition, salt, payload and raw length,
 //	                points, replay-from position, payload crc32c, crc32c
 //	frame payload   zstd of the frame's rows, see codecStream; frames of
 //	                codecRecords hold legacy binary records
 //	                (points.AppendBinary) and are still replayed
+//	                version 2 stream frames end with sparse arrival deltas
 //
 // Segments are recycled, so the space after the last valid frame can hold
 // frames of an earlier use. Every frame repeats its segment's random salt; a
 // scan stops at the first frame that does not match, which also ends a frame
 // torn by a crash before its sync.
 const (
-	segmentMagic      = "GCINLOG1"
+	segmentMagic      = "GCINLOG"
+	segmentV1         = '1'
+	segmentV2         = '2'
 	segmentHeaderSize = 64
 	frameMagic        = 0x4c494347 // "GCIL"
 	frameHeaderSize   = 52
@@ -44,6 +47,7 @@ func (p position) less(o position) bool {
 }
 
 type segmentHeader struct {
+	version byte
 	seq     uint64
 	salt    uint64
 	created int64
@@ -52,6 +56,7 @@ type segmentHeader struct {
 func (h segmentHeader) append(dst []byte) []byte {
 	start := len(dst)
 	dst = append(dst, segmentMagic...)
+	dst = append(dst, h.version)
 	dst = binary.LittleEndian.AppendUint64(dst, h.seq)
 	dst = binary.LittleEndian.AppendUint64(dst, h.salt)
 	dst = binary.LittleEndian.AppendUint64(dst, uint64(h.created))
@@ -60,15 +65,22 @@ func (h segmentHeader) append(dst []byte) []byte {
 }
 
 func parseSegmentHeader(b []byte) (segmentHeader, bool) {
-	if len(b) < 36 || string(b[:8]) != segmentMagic ||
+	if len(b) < 36 || string(b[:7]) != segmentMagic ||
 		binary.LittleEndian.Uint32(b[32:]) != crc32.Checksum(b[:32], castagnoli) {
 		return segmentHeader{}, false
 	}
 	return segmentHeader{
+		version: b[7],
 		seq:     binary.LittleEndian.Uint64(b[8:]),
 		salt:    binary.LittleEndian.Uint64(b[16:]),
 		created: int64(binary.LittleEndian.Uint64(b[24:])),
 	}, true
+}
+
+var errSegmentVersion = errors.New("unsupported input log segment version")
+
+func (h segmentHeader) supported() bool {
+	return h.version == segmentV1 || h.version == segmentV2
 }
 
 type frameHeader struct {

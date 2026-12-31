@@ -41,7 +41,9 @@ func (s *Store) publishProofFile(name string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	n, err := f.Write(data)
+	// vfs.File.Write may modify its input, and callers publish the same bytes
+	// twice (process receipt, then lineage head), so write a private copy.
+	n, err := f.Write(append([]byte(nil), data...))
 	if err == nil && n != len(data) {
 		err = io.ErrShortWrite
 	}

@@ -350,6 +350,7 @@ func BenchmarkBatchingCacheCycle(b *testing.B) {
 }
 
 func TestBacklogged(t *testing.T) {
+	t.Parallel()
 	c := New()
 	c.SetMaxSize(100)
 	if c.Backlogged() {

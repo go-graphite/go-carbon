@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
+
+	"github.com/go-graphite/go-carbon/internal/filesync"
 )
 
 type APIError struct {
@@ -272,14 +274,14 @@ func (c *Client) Pull(ctx context.Context, dest, id string, opts PullOptions) er
 		return err
 	}
 	_, err = guard.WriteString(m.ID + "\nwhole-store copy must be prepared before serving\n")
-	if err = errors.Join(err, guard.Sync(), guard.Close()); err != nil {
+	if err = errors.Join(err, filesync.File(guard), guard.Close()); err != nil {
 		return err
 	}
 	dir, err := root.Open("store")
 	if err != nil {
 		return err
 	}
-	if err = errors.Join(dir.Sync(), dir.Close()); err != nil {
+	if err = errors.Join(filesync.File(dir), dir.Close()); err != nil {
 		return err
 	}
 	// Create each file once before disjoint ranges write concurrently. In
@@ -430,7 +432,7 @@ func saveProgress(root *os.Root, state *Progress) error {
 		return err
 	}
 	err = json.NewEncoder(f).Encode(state)
-	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
+	if err = errors.Join(err, filesync.File(f), f.Close()); err != nil {
 		return err
 	}
 	if err := root.Rename("copy-state.json.next", "copy-state.json"); err != nil {
@@ -440,7 +442,7 @@ func saveProgress(root *os.Root, state *Progress) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return errors.Join(filesync.File(d), d.Close())
 }
 
 func mustJSON(value any) []byte { b, _ := json.MarshalIndent(value, "", "  "); return b }
@@ -521,7 +523,7 @@ func syncFiles(root *os.Root, files []File) error {
 			for file := range jobs {
 				f, err := root.OpenFile(file.Name, os.O_RDWR, 0600)
 				if err == nil {
-					err = errors.Join(f.Sync(), f.Close())
+					err = errors.Join(filesync.File(f), f.Close())
 				}
 				if err != nil {
 					mu.Lock()

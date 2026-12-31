@@ -29,12 +29,16 @@ import (
 	"github.com/go-graphite/go-carbon/internal/handoff"
 	"github.com/go-graphite/go-carbon/internal/hostcapacity"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
+	"github.com/go-graphite/go-carbon/internal/nativearchive/v2daemon"
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
+	"github.com/go-graphite/go-carbon/internal/recovery"
 	"github.com/go-graphite/go-carbon/internal/restartcpu"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/persister"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/receiver"
+	promreceiver "github.com/go-graphite/go-carbon/receiver/prometheus"
 	"github.com/go-graphite/go-carbon/receiver/socketstats"
 	"github.com/go-graphite/go-carbon/tags"
 	whisper "github.com/go-graphite/go-whisper"
@@ -81,7 +85,18 @@ type App struct {
 	// maintenance) in tests; nil uses wall time.
 	v2Now func() time.Time
 	// v2Stage observes v2 core stages in tests (e.g. holds owner hydration).
-	v2Stage func(string)
+	v2Stage           func(string)
+	promWriteOwner    *v2daemon.PrometheusStore
+	promBlockUpload   *promBlockUpload
+	promWriteReceiver *promreceiver.Receiver
+	promWriteMetrics  *prommetrics.Owner
+	promReadMemory    *promReadMemoryMetrics
+	promSelectMemory  *promSelectMemoryMetrics
+
+	// inputCleanupNotice is how long DumpStop waits for input cleanup before
+	// it logs that reads stay available; zero means five seconds.
+	inputCleanupNotice time.Duration
+
 	sync.RWMutex
 	ConfigFilename         string
 	Config                 *Config
@@ -93,6 +108,9 @@ type App struct {
 	Persister              *persister.Whisper
 	Carbonserver           *carbonserver.CarbonserverListener
 	MetricStore            *store.Store
+	v2Graphite             *v2GraphiteRead
+	v2Metrics              *v2Metrics
+	v2Mirror               *shadowMirror
 	mirrorState            *persister.MirrorState
 	migrationLifecycle     sync.Mutex
 	migrationCollectorOnce sync.Once
@@ -107,6 +125,7 @@ type App struct {
 	PromRegisterer         prometheus.Registerer
 	PromRegistry           *prometheus.Registry
 	configUnknownKeys      prometheus.Gauge
+	internalStatsDropped   prometheus.Counter
 	mallocCollector        *malloc.Collector
 	mallocTrimmer          *malloc.Trimmer
 	mallocTrimEvery        time.Duration
@@ -139,6 +158,10 @@ type App struct {
 	// over, if it offers input (see startReceivers).
 	inputClaim        *handoff.Claim
 	pendingInputReady chan struct{}
+	// Input tails loaded before the receiver gate opens may include metrics
+	// absent from the checkpoint. Their confirmations gate its retirement.
+	pendingInputTails      []string
+	pendingInputTailSource *cache.RecoverySource
 	// checkpointOpen opens the pending checkpoint while the start opens
 	// storage; restoreWithPendingReads takes it.
 	checkpointOpen        *checkpointOpen
@@ -226,7 +249,19 @@ func (app *App) configure() error {
 	if err := validatePhaseCPU(cfg); err != nil {
 		return err
 	}
-	if app.Cache != nil && app.Config.V2 != cfg.V2 {
+	if app.Cache != nil && cfg.PrometheusWritable() {
+		return errors.New("writable Prometheus startup requires a restart")
+	}
+	if app.Cache != nil && cfg.PrometheusReadOnly() {
+		return errors.New("prom-read-only startup requires a restart")
+	}
+	if app.Cache != nil && app.Config.graphiteReadConfig() != cfg.graphiteReadConfig() {
+		return errors.New("native Graphite read configuration requires a restart")
+	}
+	if app.Cache != nil && app.Config.mirrorPath() != cfg.mirrorPath() {
+		return errors.New("native Graphite mirror configuration requires a restart")
+	}
+	if app.Cache != nil && (cfg.GraphiteV2Enabled() || graphiteV2Path(app.Config) != graphiteV2Path(cfg)) {
 		return errors.New("v2 configuration changes require restart")
 	}
 	if app.Cache != nil && storageSettingsChanged(app.Config, cfg) {
@@ -465,10 +500,16 @@ func (app *App) ReloadConfig() error {
 	app.stopLiveStoreMigration()
 	app.Lock()
 	defer app.Unlock()
-	if app.Config.V2.Enabled {
+	if app.Config.GraphiteV2Enabled() {
 		return errors.New("v2 configuration is restart-only")
 	}
 	defer app.startLiveStoreMigration()
+	if app.Config.PrometheusWritable() {
+		return app.reloadV2PromWriteLimits()
+	}
+	if app.Config.PrometheusReadOnly() {
+		return errors.New("prom-read-only configuration requires a restart")
+	}
 	if app.copyInputSealed || app.Buckyd != nil && app.Buckyd.StoreCopyActive() {
 		return errors.New("configuration reload is fenced by whole-store copy; sealed input requires a restart")
 	}
@@ -674,7 +715,9 @@ func (app *App) stopReadListeners() <-chan struct{} {
 		carbonserver := app.Carbonserver
 		go func() {
 			defer close(readsStopped)
-			carbonserver.Stop()
+			if err := carbonserver.Stop(); err != nil {
+				logger.Error("stop carbonserver", zap.Error(err))
+			}
 			logger.Debug("carbonserver stopped")
 		}()
 		app.Carbonserver = nil
@@ -685,6 +728,15 @@ func (app *App) stopReadListeners() <-chan struct{} {
 }
 
 func (app *App) stopAll() {
+	if app.promReadMemory != nil {
+		app.PromRegisterer.Unregister(app.promReadMemory)
+		app.promReadMemory = nil
+	}
+	if app.promSelectMemory != nil {
+		app.PromRegisterer.Unregister(app.promSelectMemory)
+		app.promSelectMemory = nil
+	}
+	app.stopV2PromWritable()
 	if app.restartBudgetStop != nil {
 		app.restartBudgetStop()
 		app.restartBudgetStop = nil
@@ -717,6 +769,13 @@ func (app *App) stopAll() {
 	<-app.stopListeners()
 	if err := app.closeV2(); err != nil {
 		zapwriter.Logger("v2").Error("v2 store shutdown failed", zap.Error(err))
+	}
+	app.stopV2Metrics()
+	if app.v2Graphite != nil {
+		if err := app.v2Graphite.close(); err != nil {
+			zapwriter.Logger("app").Error("close native Graphite archive", zap.Error(err))
+		}
+		app.v2Graphite = nil
 	}
 	if app.startupInput != nil {
 		if err := app.startupInput.close(); err != nil {
@@ -756,6 +815,9 @@ func (app *App) stopAll() {
 		app.Collector.Stop()
 		app.Collector = nil
 		logger.Debug("collector stopped")
+	}
+	if app.v2Mirror != nil {
+		app.stopV2Mirror()
 	}
 	if app.MetricStore != nil {
 		if err := app.closeMetricStore(); err != nil {
@@ -917,8 +979,13 @@ func (app *App) startPersister() error {
 	return nil
 }
 
-// Start starts
-func (app *App) Start() (err error) {
+// Start starts the application.
+func (app *App) Start() error {
+	return app.StartContext(context.Background())
+}
+
+// StartContext starts the application with a cancellable Prometheus owner open.
+func (app *App) StartContext(ctx context.Context) (err error) {
 	app.migrationLifecycle.Lock()
 	defer app.migrationLifecycle.Unlock()
 	app.Lock()
@@ -931,10 +998,13 @@ func (app *App) Start() (err error) {
 	}()
 
 	conf := app.Config
-	if conf.V2.Enabled {
+	if err = validateV2Config(conf); err != nil {
+		return err
+	}
+	if conf.GraphiteV2Enabled() {
 		return app.startV2()
 	}
-	if conf.V2.Path != "" {
+	if graphiteV2Path(conf) != "" {
 		entries, e := os.ReadDir(conf.V2.Path)
 		if e != nil && !os.IsNotExist(e) {
 			return e
@@ -968,8 +1038,33 @@ func (app *App) Start() (err error) {
 
 	runtime.GOMAXPROCS(conf.Common.MaxCPU)
 	conf.applyMemoryBudget()
+	app.startPromReadMemoryBudget()
 	app.applyRuntimeProfiling()
 	app.applyMallocTrim()
+	if conf.PrometheusWritable() {
+		return app.startV2PromWritable(ctx)
+	}
+	if conf.PrometheusReadOnly() {
+		return app.startV2PromReadOnly()
+	}
+	if native := conf.graphiteReadConfig(); native.GraphiteRead {
+		app.v2Graphite, err = openV2GraphiteRead(native.GraphitePath)
+		if err != nil {
+			return err
+		}
+		if err = app.startV2Metrics(app.v2Graphite.owner.Observation().Snapshot, app.v2Graphite.reader); err != nil {
+			return err
+		}
+	}
+	if conf.Dump.Enabled && conf.Dump.Path != "" {
+		storeRoot := ""
+		if conf.Whisper.Enabled && conf.Whisper.StorageBackend == "pebble-chunk" {
+			storeRoot = sharedStorePath(conf)
+		}
+		if err = recovery.FinishRetirement(conf.Dump.Path, storeRoot); err != nil {
+			return fmt.Errorf("finish checkpoint retirement: %w", err)
+		}
+	}
 	app.beginRestart()
 	app.inputTailOffsets = nil
 	app.startupCapturedPoints = 0
@@ -1050,6 +1145,11 @@ func (app *App) Start() (err error) {
 		}
 	}
 	lap("receivers")
+	if app.v2Graphite != nil {
+		if err = app.v2Graphite.listen(conf.V2.GraphiteListen); err != nil {
+			return err
+		}
+	}
 	// Early inherited input can update the validated cache while Pebble opens.
 	// Background checkpoint persistence must wait for the ordinary persister.
 	if app.pendingInputReady != nil {
@@ -1155,6 +1255,21 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 		}
 	}
 	core = cache.New()
+	if path := conf.mirrorPath(); path != "" {
+		mirror := newShadowMirror()
+		if err := app.startV2Metrics(mirror.observation, nil); err != nil {
+			return nil, err
+		}
+		if app.PromRegisterer != nil {
+			if err := app.PromRegisterer.Register(mirror); err != nil {
+				return nil, fmt.Errorf("register native Graphite shadow metrics: %w", err)
+			}
+			mirror.registered = true
+		}
+		core.SetAdmissionObserver(mirror.offer)
+		app.v2Mirror = mirror
+		go mirror.run(path)
+	}
 	app.resolveCacheLimit(conf, nil)
 	app.registerCacheLimitMetrics()
 	core.SetMaxSize(conf.Cache.MaxSize)
@@ -1200,6 +1315,7 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 			continuation = &whisperio.ContinuationCodec{ReuseBlockKeys: conf.Whisper.StoreReuseBlockKeys, DirectLateWrites: conf.Whisper.StoreOOODirectWrites, RangeReadsEnabled: func() bool { return app.readPolicyConfig.Load().Whisper.StoreRangeReads }, Reanchor: app.reanchorPacer}
 		}
 		compactionWarmup := conf.Whisper.StoreCompactionWarmup.Value()
+		proofTTL := conf.Whisper.MutationProofScopeTTL.Value()
 		app.MetricStore, err = app.openStoreWithHandoff(core, store.Options{
 			NativeExportConcurrency:   conf.nativeExportConcurrency(availableMemory),
 			NativeImportConcurrency:   conf.Whisper.StoreNativeImportConcurrency,
@@ -1223,6 +1339,7 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 			IngestParallel:            conf.Whisper.StoreMigrationIngestParallel,
 			CacheSize:                 conf.Whisper.StoreCacheSize, MemTableSize: conf.Whisper.StoreMemTableSize,
 
+			MutationProofScopeTTL:       &proofTTL,
 			SyncInterval:                conf.Whisper.StoreSyncInterval.Value(),
 			BlockLoadConcurrency:        conf.Whisper.StoreBlockLoadConcurrency,
 			ReadConcurrency:             conf.Whisper.StoreReadConcurrency,
@@ -1297,7 +1414,9 @@ func (app *App) startStorage() (core *cache.Cache, err error) {
 				return nil, err
 			}
 		}
+		app.storeInfoMu.Lock()
 		app.expirationStats = &expirationStats{}
+		app.storeInfoMu.Unlock()
 	}
 
 	app.storeInfoMu.Lock()
@@ -1454,6 +1573,14 @@ func (app *App) configureCarbonserver(core *cache.Cache) (newMetricsQueue *helpe
 
 	carbonserver.RegisterInternalInfoHandler("cache", core.GetInfo)
 	carbonserver.RegisterInternalInfoHandler("config", app.configInfo)
+	carbonserver.RegisterInternalInfoHandler("quotaTrim", func() map[string]interface{} {
+		app.storeInfoMu.RLock()
+		defer app.storeInfoMu.RUnlock()
+		if app.expirationStats == nil {
+			return nil
+		}
+		return app.expirationStats.trim.Info()
+	})
 	if conf.Whisper.StorageBackend == "pebble-chunk" {
 		// Configure this callback before early handoff reads start. Its storage
 		// lease is installed only after Open validates the destination, and is
@@ -1479,6 +1606,9 @@ func (app *App) configureCarbonserver(core *cache.Cache) (newMetricsQueue *helpe
 		})
 	}
 
+	if app.v2Graphite != nil {
+		carbonserver.SetNativeGraphiteReader(app.v2Graphite.reader)
+	}
 	app.Carbonserver = carbonserver
 	return newMetricsQueue, nil
 }
@@ -1507,7 +1637,7 @@ func (app *App) carbonserverRateLimiters() (map[string]*carbonserver.ApiPerPathR
 
 func (app *App) configureCarbonserverQuotas(listener *carbonserver.CarbonserverListener) error {
 	// v2 owns one catalog + pending admission authority.
-	if app.Config.V2.Enabled {
+	if app.Config.GraphiteV2Enabled() {
 		return nil
 	}
 	conf := app.Config
@@ -1599,7 +1729,18 @@ func (app *App) restoreBeforeReceivers(core *cache.Cache) {
 	// Its per-metric recovery sources retain journal-before-capture order;
 	// persistence need not close the read/copy listeners for hours.
 	if app.startupInput == nil || !app.startupInput.journalOnly {
+		diagnosticAt := time.Now().Add(5 * time.Second)
 		for !core.IsEmpty() {
+			if !diagnosticAt.IsZero() && time.Now().After(diagnosticAt) {
+				// An empty queue can still have unconfirmed writes holding the drain.
+				pebbleWrites, whisperWrites := app.Persister.WriteStats()
+				logger.Warn("waiting for dump replay drain",
+					zap.Int64("cache-points", core.Size()), zap.Int32("unconfirmed", core.NotConfirmedLength()),
+					zap.Any("writeout", core.WriteoutState()), zap.String("queue", core.WriteoutQueue().DebugState()),
+					zap.Any("pebble-writes", pebbleWrites), zap.Any("whisper-writes", whisperWrites),
+					zap.Uint64("committed-points", app.Persister.CommittedPoints()))
+				diagnosticAt = time.Time{}
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
@@ -1622,6 +1763,7 @@ func (app *App) listenCarbonserver(core *cache.Cache, newMetricsQueue *helper.Me
 		// Start the filesystem scan only after restored files have been written.
 		if app.Config.Whisper.Quotas != nil {
 			core.SetThrottleWithHash(cs.ShouldThrottleMetricWithHash)
+			core.SetCreationThrottle(cs.ShouldThrottleCreation)
 		}
 		if conf.Carbonserver.CacheScan {
 			core.InitCacheScanAdds()
@@ -1629,6 +1771,9 @@ func (app *App) listenCarbonserver(core *cache.Cache, newMetricsQueue *helper.Me
 		core.SetNewMetricsQueue(newMetricsQueue)
 		core.SetMetricExists(cs.MetricExists)
 		if err = cs.Listen(conf.Carbonserver.Listen); err != nil {
+			return
+		}
+		if err = cs.WaitForQuotaIndex(); err != nil {
 			return
 		}
 		if conf.Carbonserver.Grpc.Enabled {

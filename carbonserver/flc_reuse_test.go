@@ -85,38 +85,39 @@ func TestFileListCacheV2RejectsIncompleteRecord(t *testing.T) {
 	record.WriteString("a.wsp")
 	record.Write(make([]byte, 32))
 	record.WriteByte('\n')
+	path := filepath.Join(t.TempDir(), "invalid.gz")
+	var compressed bytes.Buffer
+	z := gzip.NewWriter(&compressed)
+	assertInvalid := func(record []byte) {
+		t.Helper()
+		compressed.Reset()
+		z.Reset(&compressed)
+		_, _ = z.Write([]byte(version2MagicString))
+		_, _ = z.Write(record)
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, compressed.Bytes(), 0600); err != nil {
+			t.Fatal(err)
+		}
+		reader, err := NewFileListCache(path, FLCVersion2, 'r')
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		if _, err := reader.Read(); err == nil || errors.Is(err, io.EOF) {
+			t.Fatalf("record of %d bytes accepted as complete/clean EOF: %v", len(record), err)
+		}
+	}
 	for cut := 1; cut < record.Len(); cut++ {
-		assertInvalidFLCRecord(t, record.Bytes()[:cut])
+		assertInvalid(record.Bytes()[:cut])
 	}
 	badSeparator := append([]byte(nil), record.Bytes()...)
 	badSeparator[len(badSeparator)-1] = 0
-	assertInvalidFLCRecord(t, badSeparator)
+	assertInvalid(badSeparator)
 	for _, length := range []uint64{8193, 1 << 63, ^uint64(0)} {
 		var header [8]byte
 		binary.BigEndian.PutUint64(header[:], length)
-		assertInvalidFLCRecord(t, header[:])
-	}
-}
-
-func assertInvalidFLCRecord(t *testing.T, record []byte) {
-	t.Helper()
-	var compressed bytes.Buffer
-	z := gzip.NewWriter(&compressed)
-	_, _ = z.Write([]byte(version2MagicString))
-	_, _ = z.Write(record)
-	if err := z.Close(); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "invalid.gz")
-	if err := os.WriteFile(path, compressed.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	reader, err := NewFileListCache(path, FLCVersion2, 'r')
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	if _, err := reader.Read(); err == nil || errors.Is(err, io.EOF) {
-		t.Fatalf("record of %d bytes accepted as complete/clean EOF: %v", len(record), err)
+		assertInvalid(header[:])
 	}
 }

@@ -102,11 +102,11 @@ func TestParallelAbsentProofsBoundAcrossBatchesAndIndependentSources(t *testing.
 	}
 }
 
-func parallelAbsentFixture(t *testing.T, handler http.HandlerFunc) (*mover, *httptest.Server) {
+func parallelAbsentFixture(t *testing.T, stateDir string, handler http.HandlerFunc) (*mover, *httptest.Server) {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	j, err := openJournal(filepath.Join(t.TempDir(), "state.jsonl"), "same-plan")
+	j, err := openJournal(filepath.Join(stateDir, "state.jsonl"), "same-plan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func parallelAbsentFixture(t *testing.T, handler http.HandlerFunc) (*mover, *htt
 
 func TestParallelAbsentProofsPreserveOrderedDurableNamesAndFreshPairing(t *testing.T) {
 	var heads sync.Map
-	m, server := parallelAbsentFixture(t, func(w http.ResponseWriter, r *http.Request) {
+	m, server := parallelAbsentFixture(t, t.TempDir(), func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
 			name := strings.TrimPrefix(r.URL.Path, "/metrics/")
 			if strings.HasPrefix(name, "gone.") {
@@ -164,7 +164,7 @@ func TestParallelAbsentProofsPreserveOrderedDurableNamesAndFreshPairing(t *testi
 func TestParallelAbsentProofsErrorsDoNotJournalPartialProofs(t *testing.T) {
 	for _, mode := range []string{"head503", "catalog503", "still listed", "malformed", "wrong prefix", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
-			m, server := parallelAbsentFixture(t, func(w http.ResponseWriter, r *http.Request) {
+			m, server := parallelAbsentFixture(t, unsyncedStateDir(t), func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodHead {
 					switch mode {
 					case "head503":
@@ -203,7 +203,7 @@ func TestParallelAbsentProofsErrorsDoNotJournalPartialProofs(t *testing.T) {
 
 func TestParallelAbsentProofsFirstOrdinalErrorAndCancellation(t *testing.T) {
 	var calls atomic.Int32
-	m, server := parallelAbsentFixture(t, func(w http.ResponseWriter, r *http.Request) {
+	m, server := parallelAbsentFixture(t, unsyncedStateDir(t), func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		name := strings.TrimPrefix(r.URL.Path, "/metrics/")
 		if name == "metric.0" {
@@ -237,7 +237,7 @@ func TestParallelAbsentProofsFirstOrdinalErrorAndCancellation(t *testing.T) {
 func TestParallelAbsentProofsCancelInflightReleasesAllSourceSlots(t *testing.T) {
 	entered := make(chan struct{}, 8)
 	var healthy atomic.Bool
-	m, server := parallelAbsentFixture(t, func(w http.ResponseWriter, r *http.Request) {
+	m, server := parallelAbsentFixture(t, unsyncedStateDir(t), func(w http.ResponseWriter, r *http.Request) {
 		if healthy.Load() {
 			return
 		}

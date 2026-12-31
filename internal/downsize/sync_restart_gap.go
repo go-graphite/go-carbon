@@ -59,6 +59,7 @@ func seedReadyRecoveryCatalog(ctx context.Context, original, recovery syncOption
 	var catalogBytes int64
 	var catalogNames int
 	fixedInventory, header := false, false
+scanCatalog:
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -74,20 +75,22 @@ func seedReadyRecoveryCatalog(ctx context.Context, original, recovery syncOption
 		if !header && row.Kind != "header" {
 			return errors.New("restart catalog journal has no header")
 		}
-		switch {
-		case row.Kind == "header":
+		switch row.Kind {
+		case "header":
 			header = true
 			if row.Identity != identity {
 				return errors.New("restart catalog scope changed")
 			}
-		case row.Kind == "discover_checkpoint":
+		case "discover_checkpoint":
 			fixedInventory = row.Discovery != nil && row.Discovery.Cursors != nil && (row.Discovery.Cursors["@names"] != "" || row.Discovery.Names == 0)
 			if row.Discovery != nil {
 				catalogBytes, catalogNames = row.Discovery.UnionBytes, row.Discovery.Names
 			}
-		case row.Kind == "discovered":
+		case "discovered":
 			discovered = row
-		case row.Kind != "phase-position" && row.Kind != "phase-progress":
+			break scanCatalog
+		case "phase-position", "phase-progress":
+		default:
 			return errors.New("restart catalog journal has no discovery boundary")
 		}
 		if row.Kind == "discovered" {
@@ -126,7 +129,7 @@ func seedReadyRecoveryCatalog(ctx context.Context, original, recovery syncOption
 	if err == nil && st.Size() != 0 {
 		err = errors.New("restart catalog has unexpected missing-name work")
 	}
-	err = errors.Join(err, missing.Sync(), missing.Close())
+	err = errors.Join(err, syncStateFile(missing), missing.Close())
 	if err != nil {
 		return err
 	}
@@ -148,7 +151,7 @@ func seedReadyRecoveryCatalog(ctx context.Context, original, recovery syncOption
 	if err == nil {
 		err = encode.Encode(discovered)
 	}
-	err = errors.Join(err, tmp.Sync(), tmp.Close())
+	err = errors.Join(err, syncStateFile(tmp), tmp.Close())
 	if err != nil {
 		return err
 	}

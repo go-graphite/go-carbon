@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -50,20 +51,23 @@ func (f *readyFixture) Readback(ctx context.Context, _, name string, from, until
 	}
 	return v, e
 }
+
 func newReadyFixture(t *testing.T, n int) (*readyFixture, syncOptions, syncReadyOptions) {
 	t.Helper()
 	f := &readyFixture{fakeSync: newFakeSync(), starts: map[string]float64{}}
 	// Keep discovery pages distinct from the 50-name verification batches,
 	// without repeating tiny-page journal coverage for every readiness gate.
 	f.listPageSize = 37
-	schema := []syncArchive{{Step: 3600, Points: 24 * 10}}
+	// Eight days cover the day and week readbacks, including their
+	// one-hour lag and the clocks used by restart cases.
+	schema := []syncArchive{{Step: 3600, Points: 24 * 8}}
 	for _, host := range []string{syncT, syncD1, syncD2, syncP} {
 		f.starts[host] = float64(syncTestNow - 86400)
 		for i := 0; i < n; i++ {
 			f.put(host, fmt.Sprintf("metric.%03d", i), schema)
 		}
 	}
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: t.TempDir(), streams: 2, batch: 50, fullHistory: true, sampleEvery: 1, maxRounds: 4, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: unsyncedStateDir(t), streams: 2, batch: 50, fullHistory: true, sampleEvery: 1, maxRounds: 4, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	r := syncReadyOptions{carbonAPI: "http://read.example", metricsPort: 7007, period: syncRanges{{"period", syncTestNow - 86400, syncTestNow - 3600}}, gapsComplete: true}
 	return f, o, r
 }
@@ -145,6 +149,7 @@ func TestReadyGates(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			f, o, r := newReadyFixture(t, 100)
 			tt.change(f, &o, &r)
 			err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) })
@@ -162,70 +167,74 @@ func TestReadyGates(t *testing.T) {
 }
 func TestReadyRestartDuringRunFillsAndAccepts(t *testing.T) {
 	t.Parallel()
-	f, o, r := newReadyFixture(t, 100)
-	// Model a target restart in the initial sync: new input points are absent on
-	// target even though the pre-restart journal says verification is complete.
-	timestamp := syncTestNow - 3600
-	clock := syncTestNow - 7200
-	o.now = func() time.Time { return time.Unix(clock, 0) }
-	r.period[0].Until = syncTestNow - 10800
-	err := runSyncReady(context.Background(), &o, r, f, func() error {
-		if err := runSync(context.Background(), o, f); err != nil {
-			return err
+	synctest.Test(t, func(t *testing.T) {
+		f, o, r := newReadyFixture(t, 100)
+		// Model a target restart in the initial sync: new input points are absent on
+		// target even though the pre-restart journal says verification is complete.
+		timestamp := syncTestNow - 3600
+		clock := syncTestNow - 7200
+		o.now = func() time.Time { return time.Unix(clock, 0) }
+		r.period[0].Until = syncTestNow - 10800
+		err := runSyncReady(context.Background(), &o, r, f, func() error {
+			if err := runSync(context.Background(), o, f); err != nil {
+				return err
+			}
+			clock = syncTestNow
+			f.starts[syncT]++
+			delete(f.store(syncT).points["metric.001"][3600], timestamp)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		clock = syncTestNow
-		f.starts[syncT]++
-		delete(f.store(syncT).points["metric.001"][3600], timestamp)
-		return nil
+		report := readReadyReport(t, o.state)
+		if report.Restarts[0].From > timestamp || report.Restarts[0].Until <= timestamp {
+			t.Fatal("restart input gap was not covered", report.Restarts)
+		}
+		if report.Verdict != "READY" || len(report.Restarts) != 1 || len(f.copies) == 0 {
+			t.Fatalf("missing recovery: %+v copies=%v", report, f.copies)
+		}
+		if _, ok := f.store(syncT).points["metric.001"][3600][timestamp]; !ok {
+			t.Fatal("restart hole not filled")
+		}
+		paths, _ := filepath.Glob(filepath.Join(o.state, "ready-recovery-*", "sync.jsonl"))
+		if len(paths) != 1 {
+			t.Fatal("no fresh recovery journal", paths)
+		}
+		data, err := os.ReadFile(paths[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var header syncRow
+		if err := json.Unmarshal([]byte(strings.SplitN(string(data), "\n", 2)[0]), &header); err != nil {
+			t.Fatal(err)
+		}
+		var scope map[string]any
+		if err := json.Unmarshal([]byte(header.Identity), &scope); err != nil {
+			t.Fatal(err)
+		}
+		if scope["full_history"] == true || scope["windows"] != report.Restarts.String() {
+			t.Fatalf("bound restart repeated original full-history proof: %s", header.Identity)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report := readReadyReport(t, o.state)
-	if report.Restarts[0].From > timestamp || report.Restarts[0].Until <= timestamp {
-		t.Fatal("restart input gap was not covered", report.Restarts)
-	}
-	if report.Verdict != "READY" || len(report.Restarts) != 1 || len(f.copies) == 0 {
-		t.Fatalf("missing recovery: %+v copies=%v", report, f.copies)
-	}
-	if _, ok := f.store(syncT).points["metric.001"][3600][timestamp]; !ok {
-		t.Fatal("restart hole not filled")
-	}
-	paths, _ := filepath.Glob(filepath.Join(o.state, "ready-recovery-*", "sync.jsonl"))
-	if len(paths) != 1 {
-		t.Fatal("no fresh recovery journal", paths)
-	}
-	data, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var header syncRow
-	if err := json.Unmarshal([]byte(strings.SplitN(string(data), "\n", 2)[0]), &header); err != nil {
-		t.Fatal(err)
-	}
-	var scope map[string]any
-	if err := json.Unmarshal([]byte(header.Identity), &scope); err != nil {
-		t.Fatal(err)
-	}
-	if scope["full_history"] == true || scope["windows"] != report.Restarts.String() {
-		t.Fatalf("bound restart repeated original full-history proof: %s", header.Identity)
-	}
 }
 func TestReadyRestartSourceAndResumedProof(t *testing.T) {
 	t.Parallel()
-	f, o, r := newReadyFixture(t, 100)
-	if err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) }); err != nil {
-		t.Fatal(err)
-	}
-	f.starts[syncP]++
-	ts := syncTestNow - 7200
-	delete(f.store(syncT).points["metric.001"][3600], ts)
-	if err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) }); err != nil {
-		t.Fatal(err)
-	}
-	if len(readReadyReport(t, o.state).Restarts) != 1 {
-		t.Fatal("source restart missed")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		f, o, r := newReadyFixture(t, 100)
+		if err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) }); err != nil {
+			t.Fatal(err)
+		}
+		f.starts[syncP]++
+		ts := syncTestNow - 7200
+		delete(f.store(syncT).points["metric.001"][3600], ts)
+		if err := runSyncReady(context.Background(), &o, r, f, func() error { return runSync(context.Background(), o, f) }); err != nil {
+			t.Fatal(err)
+		}
+		if len(readReadyReport(t, o.state).Restarts) != 1 {
+			t.Fatal("source restart missed")
+		}
+	})
 }
 func TestReadyNoReadyAndFailureInvalidate(t *testing.T) {
 	t.Parallel()
@@ -273,12 +282,12 @@ func TestReadyProcessAndReadbackHTTP(t *testing.T) {
 }
 func TestSyncBlockExpandsScope(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "block.json")
+	path := filepath.Join(unsyncedStateDir(t), "block.json")
 	data := `{"target":"http://target:4242","donors":["http://donor:4242"],"peers":["http://peer:4242"],"state":"state","period":{"from":100,"until":200},"gaps":[{"name":"gap","from":110,"until":120}],"carbonapi_url":"https://read.example","gap_ledger_complete":true}`
 	if e := os.WriteFile(path, []byte(data), 0600); e != nil {
 		t.Fatal(e)
 	}
-	c, e := parseSyncCommand([]string{"--block", path, "--streams", "2"})
+	c, e := parseSyncCommand([]string{"--block", path, "--streams", "2", "--ready"})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -490,15 +499,15 @@ func TestSyncReadyBlockResumeWithoutOriginalDescriptor(t *testing.T) {
 	t.Parallel()
 	for _, noReady := range []bool{false, true} {
 		t.Run(fmt.Sprint(noReady), func(t *testing.T) {
-			root := t.TempDir()
+			root := unsyncedStateDir(t)
 			state, block := filepath.Join(root, "state"), filepath.Join(root, "block.json")
 			data := fmt.Sprintf(`{"target":%q,"donors":[%q],"peers":[%q],"state":%q,"period":{"from":100,"until":200},"gaps":[{"name":"gap","from":110,"until":120}],"carbonapi_url":"https://read.example","gap_ledger_complete":true}`, syncT, syncD1, syncP, state)
 			if err := os.WriteFile(block, []byte(data), 0600); err != nil {
 				t.Fatal(err)
 			}
 			args := []string{"--block", block, "--process-metrics-port", "7123"}
-			if noReady {
-				args = append(args, "--no-ready")
+			if !noReady {
+				args = append(args, "--ready")
 			}
 			c, err := parseSyncCommand(args)
 			if err != nil {

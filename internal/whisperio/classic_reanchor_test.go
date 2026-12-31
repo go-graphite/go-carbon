@@ -269,6 +269,7 @@ func (c *classicFaultCodec) Update(ctx context.Context, kv store.ContinuationIO,
 }
 
 func TestClassicReanchorFailedPublicationRollsBack(t *testing.T) {
+	t.Parallel()
 	for _, cacheSize := range []int64{0, 1 << 20} {
 		t.Run(fmt.Sprint(cacheSize), func(t *testing.T) {
 			codec := &classicFaultCodec{ContinuationCodec: &ContinuationCodec{}, fault: func() {}}
@@ -328,8 +329,10 @@ func TestClassicReanchorCrashAtomicity(t *testing.T) {
 		}
 		os.Exit(0) // Deliberately bypass Close and its sync.
 	}
+	t.Parallel()
 	for _, phase := range []string{"reanchored", "staging", "acknowledged"} {
 		t.Run(phase, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			opts := coldOptions(&ContinuationCodec{})
 			opts.Now = classicTestClock

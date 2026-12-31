@@ -24,6 +24,7 @@ func (emptyInput) RelogBefore(uint64, int) int { return 0 }
 func (emptyInput) LogDropped() uint64          { return 0 }
 
 func TestSourceDiskGuardReleasesRetentionWithoutDeletingMetrics(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	directory := filepath.Join(root, "store")
 	store, err := chunkstore.Open(directory, chunkstore.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})

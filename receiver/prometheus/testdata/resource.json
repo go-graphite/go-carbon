@@ -1,0 +1,121 @@
+{
+  "resourceMetrics": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "checkout"
+            }
+          },
+          {
+            "key": "service.namespace",
+            "value": {
+              "stringValue": "shop"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "pod/1"
+            }
+          },
+          {
+            "key": "host.name",
+            "value": {
+              "stringValue": "node-1"
+            }
+          },
+          {
+            "key": "cloud.region",
+            "value": {
+              "stringValue": "eu-west"
+            }
+          },
+          {
+            "key": "other.attr",
+            "value": {
+              "stringValue": "target-only"
+            }
+          }
+        ]
+      },
+      "scopeMetrics": [
+        {
+          "scope": {
+            "name": "test-scope",
+            "version": "1.0",
+            "attributes": [
+              {
+                "key": "scope.attr",
+                "value": {
+                  "stringValue": "scope-value"
+                }
+              }
+            ]
+          },
+          "schemaUrl": "https://example.test/schema",
+          "metrics": [
+            {
+              "name": "odd.metric-名",
+              "unit": "s",
+              "gauge": {
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1700000000123456789",
+                    "asInt": "2",
+                    "attributes": [
+                      {
+                        "key": "_private",
+                        "value": {
+                          "stringValue": "yes"
+                        }
+                      },
+                      {
+                        "key": "label___multi",
+                        "value": {
+                          "stringValue": "ok"
+                        }
+                      },
+                      {
+                        "key": "a.b",
+                        "value": {
+                          "stringValue": "dot"
+                        }
+                      },
+                      {
+                        "key": "a-b",
+                        "value": {
+                          "stringValue": "dash"
+                        }
+                      },
+                      {
+                        "key": "host.name",
+                        "value": {
+                          "stringValue": "point-wins"
+                        }
+                      },
+                      {
+                        "key": "job",
+                        "value": {
+                          "stringValue": "point-loses"
+                        }
+                      },
+                      {
+                        "key": "instance",
+                        "value": {
+                          "stringValue": "point-loses"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

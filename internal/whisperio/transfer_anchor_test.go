@@ -82,7 +82,7 @@ func TestRestoreAnchorFromColdRepresentations(t *testing.T) {
 		t.Run(map[bool]string{false: "v9", true: "v11"}[floating], func(t *testing.T) {
 			ctx := context.Background()
 			options := coldOptions(&ContinuationCodec{})
-			source, err := store.Open(t.TempDir(), options)
+			source, err := openMemoryTestStore(t, t.TempDir(), options)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,7 +129,7 @@ func TestRestoreAnchorFromColdRepresentations(t *testing.T) {
 				if !cached {
 					targetOptions.MetadataCacheSize = 0
 				}
-				target, err := store.Open(t.TempDir(), targetOptions)
+				target, err := openMemoryTestStore(t, t.TempDir(), targetOptions)
 				if err != nil {
 					t.Fatal(err)
 				}

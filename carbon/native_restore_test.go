@@ -44,6 +44,7 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 	cfg.Whisper.StorageBackend, cfg.Whisper.StoreDir = "pebble-chunk", t.TempDir()
 	cfg.Whisper.StoreEncoding = "exact"
 	cfg.Whisper.StoreCacheSize, cfg.Whisper.StoreMemTableSize = 1<<20, 1<<20
+	cfg.Carbonserver.ScanFrequency = &Duration{time.Hour}
 	cfg.Buckyd.Enabled, cfg.Buckyd.Bind = true, "127.0.0.1:0"
 	cfg.Cache.MaxSize = 2_000_000
 	first := New(path)
@@ -54,12 +55,18 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 	t.Cleanup(first.Stop)
 	stamp := time.Now().Unix() - 1100
 	first.Cache.Add(points.OnePoint("anchor", 1, stamp))
-	waitExpiration(t, func() bool { return first.Cache.IsEmpty() && first.Carbonserver.HasMappedIndex() })
+	waitExpiration(t, first.Cache.IsEmpty)
+	first.Carbonserver.WaitForWarmup()
+	if !first.Carbonserver.HasMappedIndex() {
+		first.Carbonserver.RequestFileScan()
+		waitExpiration(t, first.Carbonserver.HasMappedIndex)
+	}
 	first.Persister.Stop()
 	first.Persister = nil
 	// Admission and readiness depend on pending names, not points per name.
-	// Keep 128 names and cycle every special value bit pattern repeatedly.
-	const metrics, perMetric = 128, 16
+	// Keep three full transfer groups, plus an absent name in a separate
+	// bitmap byte, and cycle every special value bit pattern repeatedly.
+	const metrics, perMetric = 24, 16
 	names := make([]string, metrics+1)
 	valueBits := []uint64{0x8000000000000000, 0x3ff0000000000001, 0x7ff8000000000012, 1, 0x7ff0000000000000}
 	saved := make([]points.Point, perMetric)
@@ -163,12 +170,16 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 	default:
 	}
 	ctx := context.Background()
-	donor, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	// Only the target has to survive a real App dump and restart. Keep the
+	// donor and oracle's actual Pebble stores in memory, with the same
+	// snapshot, export and import operations as the target.
+	fixtureOptions := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
+	donor, err := store.Open("/donor", fixtureOptions.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer donor.Close()
-	reference, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	reference, err := store.Open("/reference", fixtureOptions.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,6 +194,9 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 		if err := donor.UpdateMany(ctx, name, []store.Point{{Timestamp: stamp - 1, Value: 42}, {Timestamp: stamp, Value: 99}}); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := donor.Sync(); err != nil {
+		t.Fatal(err)
 	}
 	// Source sessions, candidates and imports all share the readiness fence.
 	pin, err := next.MetricStore.PinNativeSource()
@@ -255,6 +269,9 @@ func testNativeCopyAfterRestoreBeforeSavedWriteout(t *testing.T, liveClaims bool
 				t.Fatal(err)
 			}
 		}
+	}
+	if err := reference.Sync(); err != nil {
+		t.Fatal(err)
 	}
 	for _, name := range names {
 		want, err := reference.Snapshot(ctx, name)

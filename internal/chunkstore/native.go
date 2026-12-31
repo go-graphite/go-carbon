@@ -135,6 +135,10 @@ type nativeIntent struct {
 }
 
 func (s *Store) nativeDiskCheck() error {
+	// A stopped read-only source never builds SSTs or allocates store files.
+	if s.readOnly {
+		return nil
+	}
 	usage, err := s.fs.GetDiskUsage(s.dir)
 	if errors.Is(err, vfs.ErrUnsupported) {
 		return nil
@@ -489,10 +493,9 @@ func (s *Store) NativeImport(ctx context.Context, request NativeRange, input io.
 				return receipt, err
 			}
 		}
-		if err := s.ingestNativeFiles(ctx, tables.paths); err != nil {
+		if err := tables.stage(ctx); err != nil {
 			return receipt, err
 		}
-		s.ingestStats.entries.Add(uint64(len(metas)))
 	}
 	s.nativeCounters.ingest.Add(uint64(time.Since(ingestBegan)))
 	if err := s.nativeStep("ingested"); err != nil {
@@ -537,6 +540,7 @@ func (s *Store) reserveNativeIDs(identity string, count int) (nativeIntent, erro
 		return nativeIntent{}, errors.New("native metric IDs exhausted")
 	}
 	intent := nativeIntent{First: high + 1, Count: count, Directory: s.fs.PathJoin(s.dir, nativeDirectory(identity, high+1))}
+	s.protectUnpublishedIDs(intent.First)
 	data, err := json.Marshal(intent)
 	if err != nil {
 		return intent, err

@@ -208,7 +208,7 @@ func TestV2FallbackCostFixture(t *testing.T) {
 	setV2Mode(a, mode)
 	a.Config.Carbonserver.ScanFrequency = &Duration{time.Hour}
 	if mode == "classic" {
-		a.Config.V2 = v2Config{}
+		a.Config.V2 = nil
 	}
 	a.Config.Common.MaxCPU = 2
 	a.Config.Common.MetricInterval = &Duration{time.Hour}

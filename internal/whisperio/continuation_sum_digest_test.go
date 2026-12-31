@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand"
 	"reflect"
@@ -76,24 +77,34 @@ func sumOracle(tb testing.TB, kv store.ContinuationIO, m store.Metadata, now, fr
 }
 
 func TestSumDigestDifferential(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for _, direct := range []bool{false, true} {
 		t.Run(fmt.Sprint(direct), func(t *testing.T) {
+			t.Parallel()
 			now := 1700000000
 			clock := func() time.Time { return time.Unix(int64(now), 0) }
 			codec := &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: direct}
 			kv := &sumTestIO{mapContinuationIO: mapContinuationIO{}}
-			m := store.Metadata{MetricConfig: store.MetricConfig{Name: "sum", Retentions: []store.Retention{{Step: 1, Count: 200000}, {Step: 60, Count: 12000}}, AggregationMethod: store.Average, XFilesFactor: .5}}
+			// The oldest input remains within 68,000 seconds even
+			// after all five revisions. Keep both archives and their
+			// full-bound digests without sweeping extra empty slots.
+			m := store.Metadata{MetricConfig: store.MetricConfig{Name: "sum", Retentions: []store.Retention{{Step: 1, Count: 72000}, {Step: 60, Count: 1440}}, AggregationMethod: store.Average, XFilesFactor: .5}}
 			if e := codec.Create(ctx, kv, m, clock); e != nil {
 				t.Fatal(e)
 			}
 			rng := rand.New(rand.NewSource(8144))
 			hits := 0
+			// Five buckets are enough for the sparse head, aligned dense
+			// interior buckets and partial edges, including at the shifted phase.
+			const width = 5 * sumBucketSlots
 			for cycle := 0; cycle < 5; cycle++ {
-				input := make([]store.Point, 0, 4000)
-				for i := 0; i < 100000; i++ {
-					ts := now - 120000 + i
-					if i < 8192 && rng.Intn(9) == 0 {
+				start := now - 60000
+				firstBucket := start / sumBucketSlots * sumBucketSlots
+				input := make([]store.Point, 0, width+2)
+				for i := 0; i < width; i++ {
+					ts := start + i
+					if i < sumBucketSlots && rng.Intn(9) == 0 {
 						continue
 					}
 					v := float64(rng.Intn(2000)) / 7
@@ -108,7 +119,7 @@ func TestSumDigestDifferential(t *testing.T) {
 					t.Fatal(e)
 				}
 				m.Revision++
-				for _, window := range [][2]int{{0, 0}, {now - 18000, now - 600}, {now - 1701, now - 97}, {now - 80000, now - 79000}, {(now-120000)/sumBucketSlots*sumBucketSlots + sumBucketSlots, (now-120000)/sumBucketSlots*sumBucketSlots + 4*sumBucketSlots}} {
+				for _, window := range [][2]int{{0, 0}, {now - 18000, now - 600}, {now - 1701, now - 97}, {now - 42000, now - 41000}, {firstBucket + sumBucketSlots, firstBucket + 4*sumBucketSlots}} {
 					want, sha := sumOracle(t, kv, m, now, window[0], window[1])
 					for warm := 0; warm < 2; warm++ {
 						got, e := codec.SumDigest(ctx, kv, m, window[0], window[1], clock)
@@ -119,10 +130,9 @@ func TestSumDigestDifferential(t *testing.T) {
 							t.Fatalf("cycle %d window %v warm %d\ngot %+v\nwant %+v", cycle, window, warm, got, want)
 						}
 					}
-					copyKV := &sumTestIO{mapContinuationIO: mapContinuationIO{}}
-					for k, v := range kv.mapContinuationIO {
-						copyKV.mapContinuationIO[k] = append([]byte(nil), v...)
-					}
+					// The fixture replaces values on writes. Each copy
+					// owns its map and shares immutable value bytes.
+					copyKV := &sumTestIO{mapContinuationIO: maps.Clone(kv.mapContinuationIO)}
 					other, e := codec.SumDigest(ctx, copyKV, m, window[0], window[1], clock)
 					if e != nil {
 						t.Fatal(e)
@@ -144,7 +154,8 @@ func TestSumDigestDifferential(t *testing.T) {
 }
 
 func TestSumDigestColdPack(t *testing.T) {
-	db, _, now := rangeFetchFixture(t)
+	t.Parallel()
+	db, _, now := buildRangeFetchFixture(t, nil, false, 10)
 	ctx := context.Background()
 	before, e := db.SumDigest(ctx, "range.metric", 0, 0)
 	if e != nil {
@@ -183,6 +194,7 @@ func TestSumDigestColdPack(t *testing.T) {
 // Independently ingested replicas have different physical headers/block layouts.
 // Check both equal and unequal verdicts against the existing ordered SHA recipe.
 func TestSumDigestReplicaVerdicts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	now := 1700000000
 	clock := func() time.Time { return time.Unix(int64(now), 0) }
@@ -242,7 +254,7 @@ func TestSumDigestReplicaVerdicts(t *testing.T) {
 	if reflect.DeepEqual(left.blocks, right.blocks) {
 		t.Fatal("replica fixture has identical physical block layouts")
 	}
-	compare := func() bool {
+	compare := func() (bool, [][]store.SumArchive) {
 		t.Helper()
 		sums := make([][]store.SumArchive, 2)
 		hashes := make([][][32]byte, 2)
@@ -264,33 +276,33 @@ func TestSumDigestReplicaVerdicts(t *testing.T) {
 		if equal != reflect.DeepEqual(hashes[0], hashes[1]) {
 			t.Fatal("sum/SHA verdict disagreement")
 		}
-		return equal
+		return equal, sums
 	}
-	if !compare() {
+	equal, previous := compare()
+	if !equal {
 		t.Fatal("different block layouts changed equality")
 	}
 	for _, value := range []float64{math.Copysign(0, -1), 0, math.NaN(), math.Inf(1), math.SmallestNonzeroFloat64, 71} {
 		ts := int64(start + 3*sumBucketSlots + 101)
 		for ri, kv := range replicas {
-			old, _ := sumOracle(t, kv, revisions[ri], now, 0, 0)
 			input := []store.Point{{Timestamp: ts, Value: value}, {Timestamp: ts, Value: value}}
 			if err := codec.Update(ctx, kv, revisions[ri], input, -1, clock, nil); err != nil {
 				t.Fatal(err)
 			}
 			revisions[ri].Revision++
-			equal := compare()
-			updated, _ := sumOracle(t, kv, revisions[ri], now, 0, 0)
-			if ri == 0 && equal && !reflect.DeepEqual(old, updated) {
+			equal, updated := compare()
+			if ri == 0 && equal && !reflect.DeepEqual(previous[ri], updated[ri]) {
 				t.Fatal("missed overwrite")
 			}
 			if ri == 1 && !equal {
 				t.Fatal("matching overwrite did not restore equality")
 			}
+			previous = updated
 		}
 	}
 	// Cache entries do not include partially expired buckets as time advances.
 	now = start + 200000 + 103
-	if !compare() {
+	if equal, _ := compare(); !equal {
 		t.Fatal("retention edge changed equality")
 	}
 	for _, kv := range replicas {
@@ -369,7 +381,7 @@ func TestSumDigestStoreReopenAndWrites(t *testing.T) {
 	codec := &ContinuationCodec{DirectLateWrites: true}
 	dir := t.TempDir()
 	options := store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: codec, Now: clock, CacheSize: 2 << 20, MetadataCacheSize: 2 << 20, MemTableSize: 1 << 20}
-	db, err := store.Open(dir, options)
+	db, err := openMemoryTestStore(t, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +430,7 @@ func TestSumDigestStoreReopenAndWrites(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = nil
-	db, err = store.Open(dir, options)
+	db, err = openMemoryTestStore(t, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}

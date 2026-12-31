@@ -1,10 +1,12 @@
 package carbon
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
 	"runtime"
+	"strings"
 	"time"
 
 	"go.uber.org/zap"
@@ -12,9 +14,13 @@ import (
 	"github.com/go-graphite/go-carbon/helper"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/lomik/zapwriter"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
-type statFunc func()
+// A report may wait for the sender, but never holds up ingestion.
+const statReportSendTimeout = 5 * time.Second
+
+type statFunc func(context.Context, <-chan bool)
 
 type statModule interface {
 	Stat(send helper.StatCallback)
@@ -27,7 +33,11 @@ type Collector struct {
 	endpoint       string
 	data           chan *points.Points
 	stats          []statFunc
-	logger         *zap.Logger //nolint:unused
+	logger         *zap.Logger
+	dropped        prometheus.Counter
+	// reportTimeout bounds the queue wait shared by one report; zero means
+	// statReportSendTimeout.
+	reportTimeout time.Duration
 }
 
 func RuntimeStat(send helper.StatCallback) {
@@ -38,6 +48,17 @@ func RuntimeStat(send helper.StatCallback) {
 
 func NewCollector(app *App) *Collector {
 	// app locked by caller
+	// The collector is recreated on reload; keep the counter on App so it
+	// remains cumulative and does not register twice. Scraping bypasses data.
+	if app.internalStatsDropped == nil {
+		app.internalStatsDropped = prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "internal_stats_dropped_total",
+			Help: "Internal stat points dropped because the collector send queue is full.",
+		})
+		if app.PromRegisterer != nil {
+			app.PromRegisterer.MustRegister(app.internalStatsDropped)
+		}
+	}
 
 	c := &Collector{
 		graphPrefix:    app.Config.Common.GraphPrefix,
@@ -45,6 +66,7 @@ func NewCollector(app *App) *Collector {
 		data:           make(chan *points.Points, 4096),
 		endpoint:       app.Config.Common.MetricEndpoint,
 		stats:          make([]statFunc, 0),
+		dropped:        app.internalStatsDropped,
 	}
 
 	c.Start()
@@ -73,22 +95,22 @@ func NewCollector(app *App) *Collector {
 		}
 	}
 	logger = logger.With(zap.String("endpoint", c.endpoint))
+	c.logger = logger
 
-	c.startSender(app.Cache.Add, endpoint, logger)
-
-	sendCallback := func(moduleName string) func(metric string, value float64) {
-		return func(metric string, value float64) {
-			key := fmt.Sprintf("%s.%s.%s", c.graphPrefix, moduleName, metric)
-			logger.Info("collect", zap.String("metric", key), zap.Float64("value", value))
-			select {
-			case c.data <- points.NowPoint(key, value):
-				// pass
-			default:
-				logger.Warn("send queue is full. metric dropped",
-					zap.String("key", key), zap.Float64("value", value))
+	store := app.Cache.Add
+	if app.v2Mirror != nil {
+		prefix := c.graphPrefix + "." + v2MetricsModule + "."
+		store = func(p *points.Points) {
+			if strings.HasPrefix(p.Metric, prefix) {
+				app.Cache.AddInternal(p)
+				return
 			}
+			app.Cache.Add(p)
 		}
 	}
+	c.startSender(store, endpoint, logger)
+
+	sendCallback := c.statCallback
 
 	// Modules may have counted input throughout a long startup (or reload).
 	// Establish their baseline without publishing that unbounded window as one
@@ -96,13 +118,13 @@ func NewCollector(app *App) *Collector {
 	discardStat := func(string, float64) {}
 	moduleCallback := func(moduleName string, moduleObj statModule) statFunc {
 		moduleObj.Stat(discardStat)
-		return func() {
-			moduleObj.Stat(sendCallback(moduleName))
+		return func(ctx context.Context, exit <-chan bool) {
+			moduleObj.Stat(sendCallback(ctx, exit, moduleName))
 		}
 	}
 
-	c.stats = append(c.stats, func() {
-		RuntimeStat(sendCallback("runtime"))
+	c.stats = append(c.stats, func(ctx context.Context, exit <-chan bool) {
+		RuntimeStat(sendCallback(ctx, exit, "runtime"))
 	})
 
 	if app.v2 != nil && app.v2.moves != nil {
@@ -120,6 +142,10 @@ func NewCollector(app *App) *Collector {
 	}
 	if l := app.inputLog.Load(); l != nil {
 		c.stats = append(c.stats, moduleCallback("inputLog", inputLogStats{l}))
+	}
+
+	if app.v2Metrics != nil {
+		c.stats = append(c.stats, moduleCallback(v2MetricsModule, app.v2Metrics))
 	}
 
 	if app.Carbonserver != nil {
@@ -140,6 +166,7 @@ func NewCollector(app *App) *Collector {
 	}
 	if app.expirationStats != nil {
 		c.stats = append(c.stats, moduleCallback("storage.expiration", app.expirationStats))
+		c.stats = append(c.stats, moduleCallback("quota.trim", &app.expirationStats.trim))
 	}
 
 	if app.Api != nil {
@@ -156,9 +183,40 @@ func NewCollector(app *App) *Collector {
 	return c
 }
 
-func (c *Collector) collect() {
+func (c *Collector) statCallback(ctx context.Context, exit <-chan bool, moduleName string) helper.StatCallback {
+	return func(metric string, value float64) {
+		key := fmt.Sprintf("%s.%s.%s", c.graphPrefix, moduleName, metric)
+		c.logger.Info("collect", zap.String("metric", key), zap.Float64("value", value))
+		p := points.NowPoint(key, value)
+		select {
+		case c.data <- p:
+			return
+		default:
+		}
+		// Share one deadline across the entire report, rather than waiting
+		// once per metric. A healthy sender can drain arbitrarily large quota
+		// bursts through the fixed-size queue. Shutdown cancels the wait.
+		select {
+		case c.data <- p:
+			return
+		case <-ctx.Done():
+		case <-exit:
+		}
+		c.dropped.Inc()
+		c.logger.Warn("send queue is full. metric dropped",
+			zap.String("key", key), zap.Float64("value", value))
+	}
+}
+
+func (c *Collector) collect(exit <-chan bool) {
+	timeout := c.reportTimeout
+	if timeout <= 0 {
+		timeout = statReportSendTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 	for _, stat := range c.stats {
-		stat()
+		stat(ctx, exit)
 	}
 }
 
@@ -254,7 +312,7 @@ func (c *Collector) run(exit chan bool) {
 		case <-exit:
 			return
 		case <-ticker.C:
-			c.collect()
+			c.collect(exit)
 		}
 	}
 }

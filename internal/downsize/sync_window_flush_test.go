@@ -35,7 +35,7 @@ func TestWindowRetryFlushesOnlySavedPendingNames(t *testing.T) {
 	})
 	donor := httptest.NewServer(service.Handler())
 	defer donor.Close()
-	path := t.TempDir()
+	path := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(path, "sync.jsonl"), "pending-flush")
 	if err != nil {
 		t.Fatal(err)

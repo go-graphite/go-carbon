@@ -71,9 +71,9 @@ func TestRelayoutParallelResume(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			codec := &controlledRelayoutCodec{}
-			opts := Options{ExactBlocks: true, Continuation: codec, TimeBuckets: true, RelayoutWorkers: 3,
+			opts := Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: codec, TimeBuckets: true, RelayoutWorkers: 3,
 				CacheSize: 8 << 20, MemTableSize: 4 << 20, SyncInterval: time.Hour}
-			dir := t.TempDir()
+			const dir = "/store"
 			s, _ := openTestStore(t, dir, opts)
 			const metrics = 49 // K=3 gives two candidates per chunk, then one.
 			chunkSize := relayoutChunkSize(metrics, 3)
@@ -283,13 +283,13 @@ func TestRelayoutParallelSharesRate(t *testing.T) {
 
 func TestRelayoutWorkerOptions(t *testing.T) {
 	for _, workers := range []int{-1, 33} {
-		if s, err := Open(t.TempDir(), Options{RelayoutWorkers: workers}); err == nil {
+		if s, err := Open("/store", Options{fs: vfs.NewMem(), RelayoutWorkers: workers}); err == nil {
 			s.Close()
 			t.Fatalf("accepted %d relayout workers", workers)
 		}
 	}
 	for _, workers := range []int{0, 1, 32} {
-		s, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, Continuation: relayoutCodec{}, TimeBuckets: true, RelayoutWorkers: workers})
+		s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: relayoutCodec{}, TimeBuckets: true, RelayoutWorkers: workers})
 		// Empty catalogs and K greater than the candidate count must complete.
 		if err := s.RelayoutContinuation(context.Background(), 0); err != nil || !s.RelayoutStats().Done {
 			t.Fatalf("empty run with %d workers: %+v %v", workers, s.RelayoutStats(), err)

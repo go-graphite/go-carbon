@@ -71,8 +71,8 @@ store-memtable-size = 67108864
 # smaller of host RAM and Linux cgroup memory limit. Detection failure rejects
 # an increase. For example, 8 workers need at least 8589934592 bytes (8 GiB).
 # Four imports with 8 workers each need at least 34359738368 bytes (32 GiB).
-# Native export admission is independent: 0..8 streams per store. Zero (default)
-# selects GOMAXPROCS/8, bounded to 1..8, reduced to fit the RAM scratch budget.
+# Native export admission is independent: 0..16 streams per store. Zero (default)
+# selects GOMAXPROCS/8, bounded to 1..16, reduced to fit the RAM scratch budget.
 # Unknown or small RAM keeps one stream; explicit 1 restores serial export.
 # Queued exports allocate no history until admitted. Per-name history and range
 # limits remain fixed. Increases reserve a conservative 17 GiB per export plus
@@ -177,12 +177,10 @@ store-l0-compaction-concurrency = 0
 # old location at the next start. Empty keeps them in the store directory.
 # Requires restart.
 # store-wal-dir = ""
-# Block cache shards; zero chooses the count from CPU and cache capacity.
-# Raise a small explicit count when readers queue behind cache eviction. Keep
-# each shard large enough for the largest SST index block: oversized blocks
-# miss on every read. For example, a 90 GiB cache with 256 shards leaves over
-# 350 MiB per data/index shard after the separate range-deletion cache.
-# The total cache budget stays unchanged. Requires restart.
+# Primary block cache shards; zero chooses up to four per execution thread,
+# with at least four shards and a target of 4 MiB per shard (256 MiB when the primary
+# cache is at least 1 GiB). More shards reduce lock contention but reject
+# blocks larger than one shard, including large SST indexes. Requires restart.
 # store-cache-shards = 0
 # Table cache shards; zero keeps Pebble's one per CPU. Requires restart.
 # store-table-cache-shards = 0
@@ -406,6 +404,10 @@ store-max-open-files = 0
 # since the last successful sync; sync delays can extend the interval.
 # Requires restart. Ignored by the files backend.
 store-sync-interval = "1s"
+
+# Proof scopes idle longer than this expire on the next write. Repeated proof-v2
+# requests renew them. 0s disables expiry; changing this requires restart.
+mutation-proof-scope-ttl = "72h"
 # Ready metrics to combine in a shared-store commit (1..8). One retains the
 # normal path. Eight amortizes synchronous WAL commits; benchmark interval-
 # synced workloads before enabling it, as per-key work still dominates.
@@ -539,6 +541,16 @@ store-encoding = "legacy"
 # store-cold-pack-min-free-bytes = 1073741824 # plus 8 MiB headroom per worker
 # store-cold-pack-max-compaction-debt = 67108864 # pause above this Pebble debt
 
+
+# Opt-in quota cleanup for pebble-chunk namespaces with
+# over-quota = delete-newest in storage-quotas.conf. Requires concurrent realtime
+# trie quotas, completed file migration and no rollback mirror. Uses the
+# expiration scheduling, worker,
+# scan/delete rate, pass limit and pressure settings below; TTL may remain 0s.
+# Dry-run defaults true and is independent of store-expiration-dry-run.
+# See doc/quotas.md for ordering limits, monitoring, reload and rollback.
+quota-trim-enabled = false
+quota-trim-dry-run = true
 
 # Automatically remove idle metrics from pebble-chunk storage. "0s" disables
 # the global policy. Matching entries in store-expiration-file override this
@@ -1418,6 +1430,19 @@ format = "legacy"
 # Restart only: SIGHUP refuses a configuration that changes this section, or
 # that raises cache.writeout-max-delay to the running log's max-age.
 enabled = false
+# Store arrivals as deltas in v2 segments of the continuous log. The default
+# writes v1. Both settings replay both formats. Startup capture writes v1.
+# Rollback to a binary that only reads v1 takes three steps.
+#   1. Set compact-arrival = false and restart with this binary and the same
+#      enabled input log and path.
+#   2. Wait for replay and for this instance to report write version 1 and
+#      zero v2 segments. Replayed v2 points must persist and pass truncate-lag
+#      before their segments are recycled and the downgrade guard is removed.
+#      Prometheus reports input_log_write_version and input_log_v2_segments.
+#      Graphite reports inputLog.writeVersion and inputLog.v2Segments.
+#   3. Remove compact-arrival from the config, switch the unit to the previous
+#      binary, then restart it with the same input-log path.
+compact-arrival = false
 # Directory of the log segments. It must not be dump.path; a subdirectory is
 # fine. Disk use is the log's write rate times the age of the oldest
 # unpersisted point (up to cache.writeout-max-delay) plus truncate-lag. Metrics
@@ -1484,6 +1509,22 @@ block-profile-rate = 0
 #bar = "baz"
 
 # Default logger
+# Optional sealed Prometheus reader settings. See tool/prom-blockimport/README.md
+# for a complete read-only configuration. Cache layout is set when the reader opens.
+# [v2]
+# graphite-read = false
+# graphite-path = "" # Absolute path of the bootstrapped packed Graphite root.
+# graphite-listen = "" # Optional durable Graphite TCP intake address.
+# Restart to change these settings. The native dictionary owns overlapping names.
+# Classic storage still serves names outside that dictionary.
+# prom-select-workers = 0
+# 0 or 1 keeps one LRU per local cache. 2–16 requests sharding, capped
+# by each cache's budget at 2 MiB per shard. S3 uses one LRU per cache.
+# For high concurrency, 16 shards was tested with four Select workers and
+# frontend admission capped at 8 active evaluations and 48 queued requests.
+# Without frontend admission, sharding increased tail latency.
+# prom-cache-shards = 0
+
 [[logging]]
 # logger name
 # available loggers:
@@ -1557,3 +1598,77 @@ read-budget-bytes = 268435456
 # (<path>/<core>/dict) instead of the metric name, by default. Set false to
 # write name-keyed seals; existing name-keyed parts remain readable.
 id-keys = true
+
+# Optional Mimir block uploads for the writable Prometheus owner. Omitting
+# this table leaves the upload endpoint disabled. Bind behind a trusted
+# authenticating proxy and allow only tenants that may publish blocks.
+# [v2.prometheus.block-upload]
+# listen = "127.0.0.1:2005"
+# tenants = ["example"]
+# retention = "2160h"
+#
+# Optional S3 publication for a writable Prometheus owner. Set
+# prom-block-upload = true in [v2] to publish local seals and any enabled
+# HTTP uploads. Use the same bucket and prefix on a separate read-only
+# instance to discover committed inventories. The process requires
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, with AWS_SESSION_TOKEN
+# for temporary credentials.
+# [v2.prom-parts-s3]
+# bucket = "metrics"
+# region = "us-east-1"
+# block-uploads-prefix = "owner-a"
+# concurrent-puts = 4           # Writable owner only. Range 1 to 16.
+# refresh-interval = "1m"       # Read-only discovery. Defaults to one minute.
+# managed-retention-catalog-prefix = "owner-a"  # Optional read-only catalog.
+# Keep block-uploads-prefix for loose seals and uploaded blocks. A reader
+# mounting a compact-only copy can use the catalog prefix by itself.
+#
+# On a writable owner, remote-write and OTLP share a per-receiver limit.
+# Set a positive request count. Omission uses 32.
+# [v2.prometheus]
+# max-inflight-requests = 32
+# Aggregate body bytes held through the reply. Counts wire and decompressed
+# bytes (uncompressed OTLP is counted once). Omit or set to 0 to disable.
+# max-inflight-request-bytes = 0
+#
+# With an S3 journal and block publication configured for the same destination,
+# enable portable intake checkpoints on a writable owner:
+# [v2.prometheus]
+# intake-checkpoint-prefix = "owner-a"
+# intake-checkpoint-write-version = 1  # Default. Both formats can be read.
+# writer-seal-cache-bytes = 0  # Zero disables eviction of published seal payloads.
+#
+# Upgrade every replacement owner before setting the write version to 2.
+# Version 2 preserves the existing base and writes compact, authenticated
+# changes at subsequent seals. Returning to 1 stops incremental writes.
+# Keep the upgraded readers while the checkpoint chain contains increments.
+#
+# [v2.prometheus.remote-retention]
+# mode = "off"  # Use "observe" for read-only retirement plans and metrics.
+# Observe requires portable intake checkpoints. Legacy checkpoint and seal
+# readers still need their existing roots, so they have no retirement candidates.
+# catalog-prefix = "owner-a"  # Optional in observe mode and required in reclaim mode.
+# retention-window = "720h"  # Unset or 0s disables catalog expiry.
+# With a window, "observe" reports the next batch of whole expired catalog
+# generations and bytes. "reclaim" commits an irreversible, forward-only
+# cutoff based on the S3 clock. Readers need the managed catalog. Use a
+# dedicated, never-versioned bucket with conditional DELETE support.
+# Expired generations leave the query catalog before their objects are
+# removed. Reader leases, recovery roots, rollback and pending-copy holds
+# delay deletion, which also waits for server-timed grace. Configure all
+# readers and replacement owners for managed catalogs before enabling reclaim.
+#
+# compact-catalog-prefix = "owner-a-archives"  # Optional in off or observe mode.
+# Requires archive-interval, intake-checkpoint-prefix, and S3 block upload.
+# Use a separate catalog prefix. Publication covers verified local archives
+# from owner genesis. Existing unpublished archives are backfilled from
+# their committed seals and verified against the local archive.
+# The archive files stay pinned until publication is confirmed. With the writer
+# seal cache, the merge downloads and verifies up to eight committed input
+# seals at a time. Allow temporary disk space for that batch in addition to
+# the writer seal cache budget and local archives.
+# The writer pins the compact catalog in a full checkpoint. Configure the
+# same prefix on replacement writers to recover the archives and loose tail.
+# Mount this prefix with managed-retention-catalog-prefix on read-only nodes.
+# With local archiving, the writer seal cache requires this prefix. Managed
+# compact enrollment can use the cache and retires covered loose payloads.

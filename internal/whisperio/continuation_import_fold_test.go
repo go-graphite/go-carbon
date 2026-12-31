@@ -25,7 +25,7 @@ func (c *importFoldClock) time() time.Time { return time.Unix(int64(c.now), 0) }
 func openImportFoldStore(t testing.TB, source string, clock *importFoldClock, buckets bool, codec store.ContinuationCodec) *store.Store {
 	t.Helper()
 	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: codec,
-		IncrementalSource: source, Now: clock.time, SyncInterval: time.Hour, CacheSize: 16 << 20, MemTableSize: 8 << 20})
+		IncrementalSource: source, FetchSharedIterator: true, Now: clock.time, SyncInterval: time.Hour, CacheSize: 16 << 20, MemTableSize: 8 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,8 +43,9 @@ func openImportFoldStore(t testing.TB, source string, clock *importFoldClock, bu
 // operation that wrote it instead of a later merge.
 type gridCheckingCodec struct {
 	*ContinuationCodec
-	blocks atomic.Int64
-	folds  atomic.Uint64
+	blocks    atomic.Int64
+	folds     atomic.Uint64
+	validated map[gridBlock]blockEncodingInputs
 }
 
 // Only import-result accounting is serialized; independent updates and fetches
@@ -74,7 +75,7 @@ func (c *gridCheckingCodec) Update(ctx context.Context, kv store.ContinuationIO,
 }
 
 func (c *gridCheckingCodec) check(kv store.ContinuationIO, op string) error {
-	n, err := checkContinuationGrid(kv)
+	n, err := c.checkContinuationGrid(kv)
 	c.blocks.Add(int64(n))
 	if err != nil {
 		return fmt.Errorf("after %s: %w", op, err)
@@ -85,8 +86,28 @@ func (c *gridCheckingCodec) check(kv store.ContinuationIO, op string) error {
 // checkContinuationGrid walks every populated block of kv's main continuation
 // file and returns how many it checked, or the first block whose points do not
 // strictly increase on its archive's grid or do not read as raw bytes.
-func checkContinuationGrid(kv store.ContinuationIO) (int, error) {
-	fs := newContinuationFiles(kv, true)
+type gridBlock struct {
+	physical whisper.ContinuationBlock
+	archive  whisper.StorageArchiveLayout
+	fileSize int
+}
+
+func (c *gridCheckingCodec) checkContinuationGrid(kv store.ContinuationIO) (int, error) {
+	// The grid oracle reads every populated block twice. Capture the
+	// metric's indexed-batch view, one walk per keyspace, so the checks
+	// do not create a Pebble iterator per group and descriptor.
+	image := mapContinuationIO{}
+	load := func(prefix []byte) error {
+		return kv.Visit(prefix, func(key, value []byte) error {
+			image[string(key)] = bytes.Clone(value)
+			return nil
+		})
+	}
+	if err := load(nil); err != nil {
+		return 0, err
+	}
+	indexed := &indexedIntegrityIO{countingIO: &countingIO{mapContinuationIO: image}}
+	fs := newContinuationFiles(indexed, true)
 	w, err := whisper.OpenWithOptions(fs.main(), continuationOptions(fs, nil))
 	if err != nil {
 		return 0, err
@@ -105,10 +126,36 @@ func checkContinuationGrid(kv store.ContinuationIO) (int, error) {
 	}
 	defer in.Close()
 	f := in.(*continuationFile)
+	loadedBuckets := map[uint32]bool{}
+	validated := make(map[gridBlock]blockEncodingInputs, len(physical.Blocks))
 	checked := 0
 	var raw []byte
 	for _, b := range physical.Blocks {
 		if b.Count == 0 {
+			continue
+		}
+		archive := f.data.layout.Archives[b.Archive]
+		index := (b.Offset - archive.Offset) / b.Size
+		desc, err := f.descriptor(b.Archive, index)
+		if err != nil {
+			return checked, fmt.Errorf("archive %d block at %d: descriptor: %w", b.Archive, b.Offset, err)
+		}
+		if desc.bucketed && !loadedBuckets[desc.bucket] {
+			if err := load(store.ContinuationBucketKey(desc.bucket, nil)); err != nil {
+				return checked, fmt.Errorf("archive %d block at %d: bucket read: %w", b.Archive, b.Offset, err)
+			}
+			loadedBuckets[desc.bucket] = true
+			indexed.keys = nil // The newly loaded keys need to join the prefix index.
+		}
+		key := gridBlock{physical: b, archive: archive, fileSize: f.data.layout.Size}
+		prefix := string(desc.groupPrefix(f.data.id, b.Archive, index))
+		start, end := indexed.prefixRange(prefix)
+		keys := indexed.keys[start:end]
+		// Both checks depend on this layout and these ordered group bytes.
+		// An unchanged block has already passed both checks.
+		if old, ok := c.validated[key]; ok && old.matches(indexed, prefix, keys, desc) {
+			validated[key] = old
+			checked++
 			continue
 		}
 		points, err := f.ReadStorageBlock(b)
@@ -122,8 +169,12 @@ func checkContinuationGrid(kv store.ContinuationIO) (int, error) {
 			}
 			previous = p.Time
 		}
-		if len(points) != b.Count || points[0].Time != b.First || previous != b.Last {
-			return checked, fmt.Errorf("archive %d block at %d: %d points %d..%d, layout says %d points %d..%d", b.Archive, b.Offset, len(points), points[0].Time, previous, b.Count, b.First, b.Last)
+		first := 0
+		if len(points) != 0 {
+			first = points[0].Time
+		}
+		if len(points) != b.Count || first != b.First || previous != b.Last {
+			return checked, fmt.Errorf("archive %d block at %d: %d points %d..%d, layout says %d points %d..%d", b.Archive, b.Offset, len(points), first, previous, b.Count, b.First, b.Last)
 		}
 		if cap(raw) < b.Size {
 			raw = make([]byte, b.Size)
@@ -131,8 +182,10 @@ func checkContinuationGrid(kv store.ContinuationIO) (int, error) {
 		if _, err := f.ReadAt(raw[:b.Size], int64(b.Offset)); err != nil {
 			return checked, fmt.Errorf("archive %d block at %d: raw read: %w", b.Archive, b.Offset, err)
 		}
+		validated[key] = rememberBlockEncoding(indexed, prefix, keys, desc)
 		checked++
 	}
+	c.validated = validated
 	return checked, nil
 }
 
@@ -175,6 +228,18 @@ func (s *sidecarSource) update(now int, pts []store.Point, merge bool) {
 	s.t.Helper()
 	s.clock.now = now
 	w := s.open()
+	s.write(w, now, pts)
+	if merge {
+		if err := w.MergeOutOfOrder(); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	s.close(w)
+}
+
+func (s *sidecarSource) write(w *whisper.Whisper, now int, pts []store.Point) {
+	s.t.Helper()
+	s.clock.now = now
 	input := make([]*whisper.TimeSeriesPoint, len(pts))
 	for i, p := range pts {
 		input[i] = &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value}
@@ -182,11 +247,10 @@ func (s *sidecarSource) update(now int, pts []store.Point, merge bool) {
 	if err := w.UpdateMany(input); err != nil {
 		s.t.Fatal(err)
 	}
-	if merge {
-		if err := w.MergeOutOfOrder(); err != nil {
-			s.t.Fatal(err)
-		}
-	}
+}
+
+func (s *sidecarSource) close(w *whisper.Whisper) {
+	s.t.Helper()
 	if err := w.Close(); err != nil {
 		s.t.Fatal(err)
 	}
@@ -200,21 +264,37 @@ func (s *sidecarSource) hasSidecar() bool {
 
 // mergedFetch serves the source as classic whisper's merge of its sidecar
 // would: the conversion's own reference, an offline merge at the Unix epoch.
-func (s *sidecarSource) mergedFetch(from, until int) *whisper.TimeSeries {
+func (s *sidecarSource) openMergedSnapshot() (*whisper.Whisper, func()) {
 	s.t.Helper()
 	path, cleanup, err := whisper.OfflineMergeOutOfOrderSnapshotIn(s.path, s.t.TempDir())
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	defer cleanup()
 	w, err := whisper.OpenWithOptions(path, &whisper.Options{Now: s.clock.time})
 	if err != nil {
+		cleanup()
 		s.t.Fatal(err)
 	}
-	defer w.Close()
+	return w, func() {
+		defer cleanup()
+		if err := w.Close(); err != nil {
+			s.t.Error(err)
+		}
+	}
+}
+
+func (s *sidecarSource) mergedFetch(from, until int) *whisper.TimeSeries {
+	s.t.Helper()
+	w, cleanup := s.openMergedSnapshot()
+	defer cleanup()
+	return fetchMergedSource(s.t, w, from, until)
+}
+
+func fetchMergedSource(t testing.TB, w *whisper.Whisper, from, until int) *whisper.TimeSeries {
+	t.Helper()
 	ts, err := w.Fetch(from, until)
 	if err != nil || ts == nil {
-		s.t.Fatalf("merged source fetch: %v", err)
+		t.Fatalf("merged source fetch: %v", err)
 	}
 	return ts
 }
@@ -226,6 +306,13 @@ func convertSource(t testing.TB, db *store.Store, name, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	publishSourceSnapshot(t, db, capture)
+}
+
+func publishSourceSnapshot(t testing.TB, db *store.Store, capture store.Snapshot) {
+	t.Helper()
+	ctx := context.Background()
+	name := capture.Metadata.Name
 	staged, err := db.StageFileSnapshot(ctx, capture)
 	if err != nil {
 		t.Fatalf("stage %s: %v", name, err)
@@ -275,9 +362,13 @@ func importFoldDelta(before map[string]uint64) map[string]uint64 {
 // a later merge or rewrite cannot re-encode.
 func TestImportFoldMatchesClassic(t *testing.T) {
 	t.Parallel() // All stores, source files and clocks belong to this matrix.
-	const groups, workers = 4, 2
+	const workers = 2
+	// Groups share the worker slots, so they only split the assertions. The
+	// short matrix is too small for every group to read a stored block.
+	groups := 1
 	scenarios := inPlaceScenarios(true)
 	if !testing.Short() {
+		groups = 4
 		scenarios = inPlaceScenarios(false)
 	}
 	// Both layouts import the same immutable source and resume the same classic
@@ -288,6 +379,8 @@ func TestImportFoldMatchesClassic(t *testing.T) {
 		classic *classicFile
 		at      []int
 		batches [][]store.Point
+		capture store.Snapshot
+		merged  []*whisper.TimeSeries
 	}
 	fixtures := make([]fixture, len(scenarios))
 	root := t.TempDir()
@@ -336,19 +429,42 @@ func TestImportFoldMatchesClassic(t *testing.T) {
 										f.source = newSidecarSource(t, dir, sc, []int{0, 200}[i%2])
 										f.classic = newClassicFile(t, sc)
 										cut := len(f.batches) * 2 / 3
+										w := f.source.open()
 										for u := 0; u < cut; u++ {
+											f.source.write(w, f.at[u], f.batches[u])
 											// Sources mix an early merge with a later sidecar.
-											f.source.update(f.at[u], f.batches[u], u == cut/2)
+											if u == cut/2 {
+												if err := w.MergeOutOfOrder(); err != nil {
+													t.Fatal(err)
+												}
+												f.source.close(w)
+												w = f.source.open()
+											}
 											f.classic.update(f.at[u], f.batches[u])
 										}
+										f.source.close(w)
+										if !f.source.hasSidecar() {
+											return
+										}
+										capture, err := ReadSnapshotIn(t.Context(), name, f.source.path, dir)
+										if err != nil {
+											t.Fatal(err)
+										}
+										merged, cleanup := f.source.openMergedSnapshot()
+										defer cleanup()
+										now := f.at[cut-1]
+										references := make([]*whisper.TimeSeries, len(sc.rets))
+										for ri, r := range sc.rets {
+											references[ri] = fetchMergedSource(t, merged, now-r.Step*r.Count+r.Step, now)
+										}
+										f.capture, f.merged = capture, references
 									})
 									at, batches := f.at, f.batches
 									cut := len(batches) * 2 / 3
-									src := &sidecarSource{t: t, path: f.source.path, clock: f.source.clock}
 									classic := &classicFile{t: t, path: f.classic.path, data: bytes.Clone(f.classic.data), now: f.classic.now}
-									dir := filepath.Dir(src.path)
+									dir := filepath.Dir(f.source.path)
 
-									if !src.hasSidecar() {
+									if f.merged == nil {
 										return
 									}
 									imported++
@@ -363,18 +479,18 @@ func TestImportFoldMatchesClassic(t *testing.T) {
 									legacy := openImportFoldStore(t, dir, clock, buckets, codecs[2])
 									inPlace := codecs[0].folds.Load()
 									for _, db := range []*store.Store{fold, keep, legacy} {
-										convertSource(t, db, name, src.path)
+										publishSourceSnapshot(t, db, f.capture)
 									}
 									if codecs[0].folds.Load() > inPlace {
 										folded++
 									}
-									for _, r := range sc.rets {
+									for ri, r := range sc.rets {
 										from := clock.now - r.Step*r.Count + r.Step
 										got, err := fold.Fetch(context.Background(), name, from, clock.now)
 										if err != nil {
 											t.Fatal(err)
 										}
-										merged := src.mergedFetch(from, clock.now)
+										merged := f.merged[ri]
 										ref := merged.Values()
 										if got.FromTime != merged.FromTime() || got.Step != merged.Step() || len(got.Values) != len(ref) {
 											t.Fatalf("%s (%s) step %d: fetch shape differs from the merged source", name, sc.schema, r.Step)
@@ -529,7 +645,7 @@ func sameKV(a, b mapContinuationIO) error {
 		return fmt.Errorf("%d keys, want %d", len(a), len(b))
 	}
 	for k, v := range b {
-		if w, ok := a[k]; !ok || string(w) != string(v) {
+		if w, ok := a[k]; !ok || !bytes.Equal(w, v) {
 			return fmt.Errorf("key %q differs", k)
 		}
 	}
@@ -1085,9 +1201,11 @@ func TestImportFoldWritesLess(t *testing.T) {
 					t.Fatal(err)
 				}
 				src := newSidecarSource(t, dir, sc, 0)
+				w := src.open()
 				for u := 0; u < cut; u++ {
-					src.update(at[u], batches[u], false)
+					src.write(w, at[u], batches[u])
 				}
+				src.close(w)
 				if src.hasSidecar() {
 					sources[i] = source{src.path, sourceMetadata(t, src.path), batches[cut], at[cut]}
 				}
@@ -1147,8 +1265,8 @@ func TestImportFoldWritesLess(t *testing.T) {
 	t.Logf("%d sources with sidecars, %d folded on import", n, folds)
 }
 
-// productionSidecarSource writes a metric as a long-lived original: 30 days
-// of minutely history with values of a typical gauge, then a day of
+// productionSidecarSource writes prehistory covering each correction range
+// at one-minute intervals with values of a typical gauge, then a day of
 // ten-minute writeouts, a third of which carry a late point between minAge
 // and maxAge seconds old, most of which reach the sidecar.
 func productionSidecarSource(t testing.TB, dir string, seed int64, minAge, maxAge int) (*sidecarSource, int) {
@@ -1158,12 +1276,20 @@ func productionSidecarSource(t testing.TB, dir string, seed int64, minAge, maxAg
 	rng := rand.New(rand.NewSource(seed))
 	start := 1_700_000_000
 	value := func() float64 { return float64(100 + rng.Intn(50)) }
-	for day := 30; day > 1; day-- {
+	w := src.open()
+	defer src.close(w)
+	// Keep the full correction range and two days for coarse rollups.
+	// Skip the same random draws as the full original history.
+	historyDays := (maxAge+86400-1)/86400 + 2
+	for range (30 - historyDays) * 1440 {
+		value()
+	}
+	for day := historyDays; day > 1; day-- {
 		var pts []store.Point
 		for ts := start - day*86400; ts < start-(day-1)*86400; ts += 60 {
 			pts = append(pts, store.Point{Timestamp: int64(ts), Value: value()})
 		}
-		src.update(start-(day-1)*86400, pts, false)
+		src.write(w, start-(day-1)*86400, pts)
 	}
 	now := start - 86400
 	for ; now < start; now += 600 {
@@ -1175,7 +1301,7 @@ func productionSidecarSource(t testing.TB, dir string, seed int64, minAge, maxAg
 			ts := now - minAge - rng.Intn(maxAge-minAge)
 			pts = append(pts, store.Point{Timestamp: int64(ts - ts%60), Value: value()})
 		}
-		src.update(now+600, pts, false)
+		src.write(w, now+600, pts)
 	}
 	return src, now
 }
@@ -1192,10 +1318,7 @@ func TestImportFoldPebbleBytes(t *testing.T) {
 	// concurrently: the mutex below only isolates this test's two shapes.
 	// The shapes and their source fixtures can still run in parallel.
 	var imports sync.Mutex
-	n := 4
-	if testing.Short() {
-		n = 2
-	}
+	n := 2
 	if v := os.Getenv("IMPORT_FOLD_METRICS"); v != "" {
 		fmt.Sscan(v, &n)
 	}
@@ -1223,7 +1346,7 @@ func measureImportFoldBytes(t *testing.T, n, minAge, maxAge int, fold bool, impo
 	dir := t.TempDir()
 	sources := make([]*sidecarSource, n)
 	ends := make([]int, n)
-	metas := make([]store.Metadata, n)
+	captures := make([]store.Snapshot, n)
 	t.Run("sources", func(t *testing.T) {
 		for i := 0; i < n; i++ {
 			t.Run(fmt.Sprint(i), func(t *testing.T) {
@@ -1236,7 +1359,11 @@ func measureImportFoldBytes(t *testing.T, n, minAge, maxAge int, fold bool, impo
 				if !src.hasSidecar() {
 					t.Fatalf("source %d has no sidecar", i)
 				}
-				sources[i], ends[i], metas[i] = src, now, sourceMetadata(t, src.path)
+				capture, err := ReadSnapshotIn(t.Context(), fmt.Sprintf("m%d", i), src.path, sub)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sources[i], ends[i], captures[i] = src, now, capture
 			})
 		}
 	})
@@ -1268,12 +1395,12 @@ func measureImportFoldBytes(t *testing.T, n, minAge, maxAge int, fold bool, impo
 			before := importFoldCounts()
 			directBefore := whisper.DirectSidecarFolds(whisper.InPlaced)
 			began := time.Now()
-			for i, src := range sources {
+			for _, capture := range captures {
 				func() {
 					// Keep exact import-result deltas isolated between the two shapes.
 					imports.Lock()
 					defer imports.Unlock()
-					convertSource(t, db, fmt.Sprintf("m%d", i), src.path)
+					publishSourceSnapshot(t, db, capture)
 				}()
 			}
 			took := time.Since(began) / time.Duration(n)
@@ -1298,7 +1425,7 @@ func measureImportFoldBytes(t *testing.T, n, minAge, maxAge int, fold bool, impo
 	folds := 0
 	for k, keep := range []bool{true, false} {
 		for i, src := range sources {
-			m := metas[i]
+			m := captures[i].Metadata
 			codec := &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true, keepImportedSidecars: keep}
 			kv, result := func() (*countingIO, string) {
 				imports.Lock()

@@ -1,0 +1,32 @@
+{
+  "resourceMetrics": [
+    {
+      "scopeMetrics": [
+        {
+          "metrics": [
+            {
+              "name": "native",
+              "exponentialHistogram": {
+                "aggregationTemporality": 2,
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1700000000123456789",
+                    "count": "2",
+                    "sum": 1.5,
+                    "scale": 0,
+                    "positive": {
+                      "offset": 0,
+                      "bucketCounts": [
+                        "2"
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

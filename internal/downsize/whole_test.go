@@ -23,6 +23,7 @@ import (
 	hashing "github.com/go-graphite/go-carbon/internal/downsize/buckyhash"
 	"github.com/go-graphite/go-carbon/internal/downsize/ringplan"
 	"github.com/go-graphite/go-carbon/internal/storecopy"
+	"github.com/go-graphite/go-carbon/receiver/tcp"
 )
 
 func replacementConfig(t *testing.T) (string, *carbon.Config) {
@@ -80,18 +81,18 @@ func replacementStart(t *testing.T, path string, cfg *carbon.Config) *carbon.App
 	t.Cleanup(app.Stop)
 	return app
 }
-func TestWholeReplacementResumeReplayAndLostResponses(t *testing.T) { replacementHandoff(t, false) }
-func TestMixedResizeUsesSameEngine(t *testing.T)                    { replacementHandoff(t, true) }
+func TestWholeReplacementResumeReplayAndLostResponses(t *testing.T) {
+	runInTestProcess(t, func() { replacementHandoff(t, false) })
+}
+func TestMixedResizeUsesSameEngine(t *testing.T) {
+	runInTestProcess(t, func() { replacementHandoff(t, true) })
+}
+
 func replacementHandoff(t *testing.T, mixed bool) {
 	t.Setenv("RESIZE_TEST_CONTROL", "test-secret")
 	sourcePath, cfg := replacementConfig(t)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg.Tcp.Enabled = true
-	cfg.Tcp.Listen = listener.Addr().String()
-	listener.Close()
+	cfg.Tcp.Listen = "127.0.0.1:0"
 	source := replacementStart(t, sourcePath, cfg)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -138,7 +139,7 @@ func replacementHandoff(t *testing.T, mixed bool) {
 	}
 	now := time.Now().Unix()
 	ret := store.Retention{Step: 1, Count: 3600}
-	_, err = source.MetricStore.CreateFromSnapshot(ctx, store.Snapshot{Metadata: store.Metadata{MetricConfig: store.MetricConfig{Name: name, AggregationMethod: store.Average, Retentions: []store.Retention{ret}}}, Archives: []store.Archive{{Retention: ret, Points: []store.Point{{Timestamp: now - 20, Value: 1}}}}})
+	_, err := source.MetricStore.CreateFromSnapshot(ctx, store.Snapshot{Metadata: store.Metadata{MetricConfig: store.MetricConfig{Name: name, AggregationMethod: store.Average, Retentions: []store.Retention{ret}}}, Archives: []store.Archive{{Retention: ret, Points: []store.Point{{Timestamp: now - 20, Value: 1}}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -184,6 +185,9 @@ func replacementHandoff(t *testing.T, mixed bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if mixed {
+		registerUnsyncedStateDir(t, root)
+	}
 	stage := filepath.Join(root, "clone")
 	wo := workerOptions{Directory: stage, Target: "new", ControlEnv: "RESIZE_TEST_CONTROL", LocalLab: true}
 	workerOne, err := newWorker(wo)
@@ -221,7 +225,9 @@ func replacementHandoff(t *testing.T, mixed bool) {
 	if len(planned.Whole) != 1 || (!mixed && len(planned.Streams) != 0) || (mixed && len(planned.Streams) == 0) {
 		t.Fatal("replacement should not inventory metrics", planned)
 	}
-	o := options{plan: planPath, state: filepath.Join(root, "state.jsonl"), apply: true, localLab: true, streams: 2, batch: 32, maxBytes: 1 << 20, deleteRate: 1000, tick: time.Second, mbps: 1000, read: defaultReadPolicy(), controlTokenEnv: "RESIZE_TEST_CONTROL"}
+	// Give the tiny checkpoint enough parallel file slots to avoid the
+	// saturated-admission backoff. Each status poll also syncs a new lease.
+	o := options{plan: planPath, state: filepath.Join(root, "state.jsonl"), apply: true, localLab: true, streams: 8, batch: 32, maxBytes: 1 << 20, deleteRate: 1000, tick: time.Second, mbps: 1000, read: defaultReadPolicy(), controlTokenEnv: "RESIZE_TEST_CONTROL", wholePollInterval: 100 * time.Millisecond}
 	if err := run(ctx, o); err == nil || errors.Is(err, errInputFence) {
 		t.Fatal("lost begin response must stop before worker", err)
 	}
@@ -234,7 +240,7 @@ func replacementHandoff(t *testing.T, mixed bool) {
 	}
 	// The real receiver appends this point after the baseline checkpoint. It must
 	// be recovered from the captured input log, whether or not persister ran.
-	conn, err := net.Dial("tcp", cfg.Tcp.Listen)
+	conn, err := net.Dial("tcp", source.Receivers[0].Receiver.(*tcp.TCP).Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}

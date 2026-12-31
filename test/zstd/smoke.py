@@ -15,12 +15,6 @@ import time
 import urllib.request
 
 
-def address():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return f'127.0.0.1:{sock.getsockname()[1]}'
-
-
 def wait(predicate, seconds=30):
     until = time.monotonic() + seconds
     while time.monotonic() < until:
@@ -34,11 +28,6 @@ def wait(predicate, seconds=30):
     raise RuntimeError('timed out waiting for local processes')
 
 
-def listening(addr):
-    with socket.create_connection(tuple([addr.split(':')[0], int(addr.split(':')[1])]), timeout=0.2):
-        return True
-
-
 def run(args, root, connections):
     processes = []
     logs = []
@@ -46,11 +35,18 @@ def run(args, root, connections):
     stop_writer = threading.Event()
     failures = []
     try:
-        def launch(binary, config, name):
+        def launch(binary, config, name, listener=None):
             log = open(root / (name + '.log'), 'ab')
             logs.append(log)
-            process = subprocess.Popen([binary, '-config', str(config)], stdout=log, stderr=log,
-                                       start_new_session=True)
+            command = [binary, '-config', str(config)]
+            options = {}
+            if listener is not None:
+                # Nanotube's gracenet expects its first inherited socket at fd 3.
+                fd = listener.fileno()
+                command = ['bash', '-c', 'exec 3<&"$1"; shift; exec "$@"', 'inherit', str(fd), *command]
+                options = dict(pass_fds=(fd,), env=dict(os.environ, LISTEN_FDS='1'))
+            process = subprocess.Popen(command, stdout=log, stderr=log,
+                                       start_new_session=True, **options)
             processes.append(process)
             return process
 
@@ -60,7 +56,6 @@ def run(args, root, connections):
             (path / 'data').mkdir()
             (path / 'dump').mkdir()
             (path / 'schemas.conf').write_text('[all]\npattern = .*\nretentions = 1s:1h\n')
-            tcp, http = address(), address()
             config = path / 'config.toml'
             config.write_text(f'''[common]
 user = {json.dumps(getpass.getuser())}
@@ -76,7 +71,7 @@ compressed = true
 out-of-order = true
 [tcp]
 enabled = true
-listen = "{tcp}"
+listen = "127.0.0.1:0"
 [udp]
 enabled = false
 [pickle]
@@ -87,7 +82,7 @@ enabled = false
 enabled = false
 [carbonserver]
 enabled = true
-listen = "{http}"
+listen = "127.0.0.1:0"
 trie-index = true
 concurrent-index = true
 realtime-index = 100
@@ -110,17 +105,25 @@ encoding = "json"
 ''')
             process = launch(args.carbon, config, name)
             def ready():
+                log = (root / (name + '.log')).read_text()
                 if process.poll() is not None:
-                    raise RuntimeError((root / (name + '.log')).read_text())
-                return listening(tcp)
-            wait(ready)
-            wait(lambda: listening(http))
-            return process, config, tcp, http
+                    raise RuntimeError(log)
+                for line in log.splitlines(keepends=True):
+                    if line.startswith('{') and line.endswith('\n'):
+                        entry = json.loads(line)
+                        if entry.get('message') == 'started':
+                            return entry
+            bound = wait(ready)
+            return process, config, bound['tcp_addr'], bound['carbonserver_addr']
 
         old, compressed_config, compressed_tcp, compressed_http = store('compressed')
         _, _, plaintext_tcp, plaintext_http = store('plaintext')
-        relay_tcp = address()
-        (root / 'clusters.toml').write_text(f'''[[cluster]]
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen()
+            relay_tcp = f'127.0.0.1:{listener.getsockname()[1]}'
+
+            (root / 'clusters.toml').write_text(f'''[[cluster]]
 name = "example"
 type = "toall"
 [[cluster.hosts]]
@@ -132,15 +135,16 @@ name = "127.0.0.1"
 port = {plaintext_tcp.split(':')[1]}
 compression = "none"
 ''')
-        (root / 'rules.toml').write_text('[[rule]]\nprefixes=["example."]\nclusters=["example"]\n')
-        relay_config = root / 'relay.toml'
-        relay_config.write_text(f'''ClustersConfig = {json.dumps(str(root / 'clusters.toml'))}
+            (root / 'rules.toml').write_text('[[rule]]\nprefixes=["example."]\nclusters=["example"]\n')
+            relay_config = root / 'relay.toml'
+            relay_config.write_text(f'''ClustersConfig = {json.dumps(str(root / 'clusters.toml'))}
 RulesConfig = {json.dumps(str(root / 'rules.toml'))}
 ListenTCP = "{relay_tcp}"
 ListenUDP = ""
 ListenGRPC = ""
 PprofPort = -1
 PromPort = 0
+PromLocal = true
 TCPOutCompression = "zstd"
 TCPOutBufFlushPeriodSec = 1
 TCPOutConnectionRefreshPeriodSec = 1
@@ -148,8 +152,7 @@ TCPInitialConnCheck = false
 WorkerPoolSize = 1
 MainQueueBatchSize = 1
 ''')
-        relay = launch(args.nanotube, relay_config, 'relay')
-        wait(lambda: listening(relay_tcp))
+            relay = launch(args.nanotube, relay_config, 'relay', listener)
         count = 900
         base = int(time.time()) - count - 10
 
@@ -181,6 +184,11 @@ MainQueueBatchSize = 1
         writer = threading.Thread(target=send)
         writer.start()
         wait(lambda: len(series(compressed_http)) >= 100)
+        # Request the exact endpoints that the old process transfers.
+        config = compressed_config.read_text()
+        config = config.replace('listen = "127.0.0.1:0"', f'listen = "{compressed_tcp}"', 1)
+        config = config.replace('listen = "127.0.0.1:0"', f'listen = "{compressed_http}"', 1)
+        compressed_config.write_text(config)
         old.send_signal(signal.SIGUSR2)
         if old.wait(timeout=15) != 0:
             raise RuntimeError('predecessor failed')

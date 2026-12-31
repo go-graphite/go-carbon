@@ -22,7 +22,6 @@ const (
 	nativeMetricPoints        = 32 << 20
 	nativeTableBytes          = 8 << 20
 	nativeTableWriters        = 8
-	nativeIngestFiles         = 8
 	nativeCombineBatch        = 32
 	nativeCombineMemory       = 2 << 30
 	nativeCombineWorkerMemory = 1 << 30
@@ -31,6 +30,7 @@ const (
 const (
 	DefaultNativeImportConcurrency = 1
 	DefaultNativeExportConcurrency = 0
+	MaxNativeExportConcurrency     = 16
 	// Conservative planning charge for decoded points, source/output buffers,
 	// range metadata and iterators at the existing per-name limits. This is
 	// additional to import scratch and the store/cache baseline, not an RSS cap.
@@ -41,16 +41,16 @@ const (
 
 // ValidateNativeExportConcurrency bounds independent export scratch allocations.
 func ValidateNativeExportConcurrency(exports int) error {
-	if exports < 0 || exports > 8 {
-		return fmt.Errorf("native export concurrency must be 0..8")
+	if exports < 0 || exports > MaxNativeExportConcurrency {
+		return fmt.Errorf("native export concurrency must be 0..16")
 	}
 	return nil
 }
 
 // AutoNativeExportConcurrency scales independent export work with CPU capacity.
-// Keep the existing maximum scratch bound; the application also budgets RAM.
+// The application additionally clamps the total scratch charge against RAM.
 func AutoNativeExportConcurrency() int {
-	return min(8, max(1, runtime.GOMAXPROCS(0)/8))
+	return min(MaxNativeExportConcurrency, max(1, runtime.GOMAXPROCS(0)/8))
 }
 
 // NativeExportConcurrency is fixed at Open. Waiting exporters are admitted
@@ -359,32 +359,6 @@ type nativeRetireIO struct {
 }
 
 func (io *nativeRetireIO) DeletePrefix(prefix []byte) error { return io.remove(prefix) }
-
-// Pebble ingestion is synchronous and has no context API. Check cancellation
-// between bounded groups; never detach an ingest goroutine on cancellation.
-func (s *Store) ingestNativeFiles(ctx context.Context, paths []string) error {
-	for len(paths) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		n := min(nativeIngestFiles, len(paths))
-		stats, err := s.db.IngestWithStats(paths[:n])
-		if err != nil {
-			s.nativeWriteFailed(err)
-			return err
-		}
-		s.nativeCounters.sst.Add(stats.Bytes)
-		s.ingestStats.tables.Add(uint64(n))
-		s.ingestStats.bytes.Add(stats.Bytes)
-		s.ingestStats.l0Bytes.Add(stats.ApproxIngestedIntoL0Bytes)
-		s.ingestStats.memtableOverlaps.Add(uint64(stats.MemtableOverlappingFiles))
-		if err := s.nativeStep("native-ingest-batch"); err != nil {
-			return err
-		}
-		paths = paths[n:]
-	}
-	return ctx.Err()
-}
 
 func validateNativeSkipRecord(r TransferMetric) error {
 	n := r.NativeSkip

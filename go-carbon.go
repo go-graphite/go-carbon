@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"expvar"
 	"flag"
 	"fmt"
@@ -63,15 +64,15 @@ func buildRevision(info *debug.BuildInfo) string {
 	return revision
 }
 
-func httpServe(addr string) (func(), error) {
+func httpServe(addr string) (func(), net.Addr, error) {
 	tcpAddr, err := net.ResolveTCPAddr("tcp", addr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	listener, err := net.ListenTCP("tcp", tcpAddr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	server := &http.Server{
@@ -79,7 +80,15 @@ func httpServe(addr string) (func(), error) {
 	}
 
 	go server.Serve(listener)
-	return func() { listener.Close() }, nil
+	return func() { listener.Close() }, listener.Addr(), nil
+}
+
+// boundAddrField reports the endpoint when the OS selected its port.
+func boundAddrField(configured, name string, addr net.Addr) zap.Field {
+	if _, port, err := net.SplitHostPort(configured); err == nil && port == "0" && addr != nil {
+		return zap.String(name, addr.String())
+	}
+	return zap.Skip()
 }
 
 func main() {
@@ -257,8 +266,9 @@ func main() {
 
 	// pprof
 	httpStop := func() {}
+	var adminAddr net.Addr
 	if cfg.Pprof.Enabled || cfg.Prometheus.Enabled {
-		httpStop, err = httpServe(cfg.Pprof.Listen)
+		httpStop, adminAddr, err = httpServe(cfg.Pprof.Listen)
 		if err != nil {
 			mainLogger.Fatal(err.Error())
 		}
@@ -294,13 +304,12 @@ func main() {
 			collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 		http.Handle(cfg.Prometheus.Endpoint, promhttp.HandlerFor(app.PromRegistry, promhttp.HandlerOpts{}))
 	}
-	// Register before startup: restore/index warmup can take minutes. A HUP or
-	// USR2 received then must wait for startup instead of taking the default
-	// action and terminating the process in the middle of replay.
+	// Queue reload and graceful stop signals during startup so they can be
+	// handled after restore and index warmup.
 	stopSignals := make(chan os.Signal, 1)
 	reloadSignals := make(chan os.Signal, 1)
 	signal.Notify(stopSignals, syscall.SIGUSR2)
-	if cfg.V2.Enabled {
+	if cfg.GraphiteV2Enabled() || cfg.PrometheusWritable() || cfg.PrometheusReadOnly() {
 		signal.Notify(stopSignals, syscall.SIGTERM)
 	}
 	signal.Notify(reloadSignals, syscall.SIGHUP)
@@ -314,10 +323,40 @@ func main() {
 			mainLogger.Fatal("shared storage preparation failed", zap.Error(err))
 		}
 	}
-	if err = app.Start(); err != nil {
+	startupCtx := context.Background()
+	stopStartup := func() {}
+	if cfg.PrometheusWritable() {
+		// Keep stopSignals subscribed so a stop racing with readiness
+		// still reaches the regular shutdown handler.
+		startupCtx, stopStartup = signal.NotifyContext(startupCtx, syscall.SIGTERM, syscall.SIGUSR2)
+	}
+	err = app.StartContext(startupCtx)
+	stopping := startupCtx.Err() != nil && errors.Is(err, context.Canceled)
+	stopStartup()
+	if stopping {
+		httpStop()
+		return
+	}
+	if err != nil {
 		mainLogger.Fatal(err.Error())
 	} else {
-		mainLogger.Info("started")
+		var inputAddr, readAddr net.Addr
+		for _, named := range app.Receivers {
+			if named.Name == "tcp" {
+				if r, ok := named.Receiver.(interface{ Addr() net.Addr }); ok {
+					inputAddr = r.Addr()
+				}
+				break
+			}
+		}
+		if app.Carbonserver != nil && app.Carbonserver.HTTPListener() != nil {
+			readAddr = app.Carbonserver.HTTPListener().Addr()
+		}
+		mainLogger.Info("started",
+			boundAddrField(cfg.Tcp.Listen, "tcp_addr", inputAddr),
+			boundAddrField(cfg.Carbonserver.Listen, "carbonserver_addr", readAddr),
+			boundAddrField(cfg.Pprof.Listen, "admin_addr", adminAddr),
+		)
 	}
 
 	// A supervisor may let the next instance start once this one holds no
@@ -343,7 +382,7 @@ func main() {
 		for {
 			<-stopSignals
 			err := app.DumpStop()
-			if err != nil && cfg.V2.Enabled {
+			if err != nil && cfg.GraphiteV2Enabled() {
 				mainLogger.Error("v2 shutdown failed", zap.Error(err))
 				os.Exit(1)
 			}

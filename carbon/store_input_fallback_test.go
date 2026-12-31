@@ -16,7 +16,6 @@ import (
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/handoff"
-	"github.com/go-graphite/go-carbon/persister"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/lomik/zapwriter"
 )
@@ -346,25 +345,27 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 		// bridged is whether the aggregator's buffer must bridge the gap.
 		bridged bool
 	}{
-		{"store input handoff", "handoff", true, false, true},
-		{"rollback to a release without store input handoff", "old", true, false, true},
 		{"rollback seen in the service manager", "old", true, true, true},
+		{"rollback to a release without store input handoff", "old", true, false, true},
 		{"release without store input handoff", "old", false, false, true},
+		{"store input handoff", "handoff", true, false, true},
 		{"capable successor never asks", "silent", true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if isolatedTestProcessSerial(t) {
+			if tc.successor == "old" {
+				// Legacy successors must reopen input within the sender's
+				// bounded outage window. Keep other storage starts out of it.
+				if isolatedExclusiveLifecycleCase(t) {
+					return
+				}
+			} else if isolatedFallbackTestProcess(t) {
 				return
 			}
 			defer zapwriter.Test()()
 			saved := inputHandoffTimeout
-			// Keep the slow flush beyond the fallback no-request window.
-			inputHandoffTimeout = 2 * time.Second
-			// The capable case checks uninterrupted ownership transfer, not
-			// the duration of opening a real store on a busy test machine.
-			// Only fallback cases need the short no-request deadline. Keep
-			// their slow-flush regression independent of that startup budget.
-			const slowFlush = 2500 * time.Millisecond
+			const fallbackTimeout = 150 * time.Millisecond
+			inputHandoffTimeout = fallbackTimeout
+			// A capable successor needs time to open a real store.
 			if tc.successor == "handoff" {
 				inputHandoffTimeout = time.Minute
 			}
@@ -373,57 +374,41 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			accepted.install(t)
 
 			root := t.TempDir()
-			cfg := handoffTestConfig(t, root)
 			// Every second the clients write stays within retention and in
 			// the past, however long the restart takes.
-			if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte("[all]\npattern = .*\nretentions = 1s:6h\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			schemas, err := persister.ReadWhisperSchemas(cfg.Whisper.SchemasFilename)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.Whisper.Schemas = schemas
-			cfg.Whisper.StorageBackend = "pebble-chunk"
-			cfg.Whisper.StoreEncoding = "exact"
-			cfg.Whisper.StoreIncrementalMigration = true
-			cfg.Whisper.FLock = true
-			cfg.Whisper.StoreDir = t.TempDir()
-			cfg.Whisper.StoreCacheSize = 8 << 20
-			cfg.Whisper.StoreMemTableSize = 8 << 20
-			cfg.Whisper.StoreMigrationWorkers = 1
-			cfg.Whisper.StoreMigrationMinFreeBytes = 0
-			cfg.Whisper.StoreMigrationBytesInFlight = 8 << 20
-			cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, "migration-control.json")
-			cfg.Buckyd.Enabled = false
-			if err := os.MkdirAll(cfg.Whisper.DataDir, 0750); err != nil {
-				t.Fatal(err)
-			}
-			incrementalLease(t, cfg, 1, 0)
+			cfg := incrementalHandoffTestConfig(t, root, "1s:6h")
 			cfg.Dump.StoreInputHandoff = true
 
 			first := New(filepath.Join(root, "go-carbon.conf"))
 			first.Config = cfg
 			cfg = startHandoffTestApp(t, first)
 			defer first.Stop()
-			deadline := time.Now().Add(5 * time.Second)
-			// Completed conversion uses the catalog index; input-only handoff
-			// does not require a memory-mapped filesystem snapshot.
-			for first.Carbonserver.CurrentFileIndex() == nil {
-				if time.Now().After(deadline) {
-					t.Fatal("initial index did not complete")
-				}
-				time.Sleep(10 * time.Millisecond)
+			awaitHandoffSnapshot(t, first)
+			// Keep a real flush pending when the checkpoint starts. The silent
+			// successor also covers a flush longer than its no-request budget.
+			flusher := &slowFlusher{db: first.MetricStore, release: make(chan struct{})}
+			if tc.successor == "silent" {
+				flusher.delay = fallbackTimeout + 50*time.Millisecond
 			}
-			// The flush exceeds the fallback no-request deadline. A capable
-			// successor has a separate startup budget and must keep input live.
-			flusher := &slowFlusher{db: first.MetricStore, delay: slowFlush}
-			savedFlush := stopFlushStore
+			releaseFlush := sync.OnceFunc(func() { close(flusher.release) })
+			defer releaseFlush()
+			savedFlush, savedDumpHook := stopFlushStore, checkpointDumpHook
 			stopFlushStore = func(*store.Store) stopFlusher { return flusher }
-			t.Cleanup(func() { stopFlushStore = savedFlush })
+			checkpointDumpHook = func() {
+				if flusher.pending() == 0 {
+					t.Error("checkpoint started without a pending flush")
+				}
+				releaseFlush()
+			}
+			t.Cleanup(func() {
+				stopFlushStore, checkpointDumpHook = savedFlush, savedDumpHook
+			})
 
 			next := New(filepath.Join(root, "go-carbon.conf"))
 			nextConfig := *cfg
+			// Shared-store handoff transfers input only. Give the new read
+			// listener its own port so another socket cannot claim the old one.
+			nextConfig.Carbonserver.Listen = "127.0.0.1:0"
 			// Capacity is not under test here. Leave room for the conservative
 			// shard slack bound so every tail point uses the O(1) capacity check.
 			nextConfig.Cache.MaxSize = handoffRecoveryCacheSize
@@ -495,7 +480,7 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 			// Two clients with two metrics cover independent connections and
 			// corrections without making receiver throughput the restart gate.
 			// Each client buffers 2.5 s of its output.
-			const connections, perConnection, lag = 2, 2, 40
+			const connections, perConnection, lag = 2, 2, 16
 			const interval = 2 * time.Millisecond
 			base := time.Now().Unix() - 5*3600
 			var clients []*aggregatorClient
@@ -525,8 +510,6 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 				if err != nil {
 					t.Fatal("next start", err, zapwriter.TestString())
 				}
-			// Under the race detector a successor replays a 3 s tail
-			// (185k points) in about 40 s.
 			case <-time.After(120 * time.Second):
 				t.Fatal("next did not start", zapwriter.TestString())
 			}
@@ -542,19 +525,35 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 					t.Fatal("client", err)
 				}
 			}
+			capture := next.startupCaptureState.Load()
+			if capture != nil && capture.replayStarted.Load() {
+				// Start can return while the predecessor's tail is still
+				// replaying. Its final count is logged before legacyDone.
+				select {
+				case <-capture.legacyDone:
+				case <-time.After(5 * time.Second):
+					t.Fatal("tail replay did not complete", zapwriter.TestString())
+				}
+			}
 			logs := zapwriter.TestString()
+			settled := strings.Index(logs, "shared store flushed with input active")
+			tailStarted := strings.Index(logs, "input tail started")
+			if settled < 0 || (tailStarted >= 0 && tailStarted < settled) {
+				t.Error("shared-store flush did not settle with input active before handoff")
+			}
 
 			// Once every accepted point reads back as accepted, nothing
 			// else can change: what clients meant to write but no receiver
 			// accepted never arrives.
+			readAddr := next.Carbonserver.HTTPListener().Addr().String()
 			var result fallbackCheck
-			deadline = time.Now().Add(30 * time.Second)
+			deadline := time.Now().Add(30 * time.Second)
 			for {
-				result = checkFallback(t, cfg.Carbonserver.Listen, &accepted, clients)
+				result = checkFallback(t, readAddr, &accepted, clients)
 				if result.missing+result.zeroed+result.other == 0 || time.Now().After(deadline) {
 					break
 				}
-				time.Sleep(200 * time.Millisecond)
+				time.Sleep(20 * time.Millisecond)
 			}
 			var reconnects, dropped int64
 			for _, c := range clients {
@@ -577,7 +576,7 @@ func testStoreInputFallbackKeepsEveryPoint(t *testing.T) {
 				captured, _ = strconv.ParseInt(m[1], 10, 64)
 				prefix, _ = strconv.ParseInt(m[2], 10, 64)
 			}
-			if capture := next.startupCaptureState.Load(); capture != nil && capture.replayStarted.Load() {
+			if capture != nil && capture.replayStarted.Load() {
 				// The predecessor tail is finite; the new epoch stays open.
 				// The point/archive oracle above checks all accepted live data.
 				if tailFor >= 0 && (tailPoints != loaded || tailLost != 0) {

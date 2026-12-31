@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
@@ -33,6 +34,9 @@ func TestStorectlSignalHelperProcess(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &args); err != nil {
 		panic(err)
 	}
+	if dir := os.Getenv("STORECTL_SIGNAL_TEST_UNSYNCED_STATE"); dir != "" {
+		registerUnsyncedStateDir(t, dir)
+	}
 	if err := MainWithMetrics(args, "signal-test"); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -40,16 +44,25 @@ func TestStorectlSignalHelperProcess(t *testing.T) {
 	os.Exit(0)
 }
 
-// Keep process launches outside parallel in-process journal tests: a fork can
-// briefly inherit an open flock until exec closes close-on-exec descriptors.
 func TestStorectlSignalStopAndResume(t *testing.T) {
+	// Launch the driver before parallel journal tests open their locks, so
+	// neither the driver nor the clients it starts can inherit those locks.
+	runInTestProcess(t, func() { storectlSignalStopAndResume(t) })
+}
+
+func storectlSignalStopAndResume(t *testing.T) {
 	for _, stage := range []string{"copy", "lost-ack", "verify", "backoff"} {
 		for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
 			t.Run(fmt.Sprintf("%s/%s", stage, sig), func(t *testing.T) {
-				// Sibling subprocesses also own live journal locks: launch one
-				// signal/resume scenario at a time.
+				t.Parallel()
 				source, target := nativeControllerStore(t), nativeControllerStore(t)
-				names := []string{"stop.a", "stop.b", "stop.c", "stop.d"}
+				// Terminal closeout uses the authenticated maintenance API.
+				secret := filepath.Join(t.TempDir(), "secret")
+				if err := os.WriteFile(secret, []byte(strings.Repeat("s", 32)), 0600); err != nil {
+					t.Fatal(err)
+				}
+				// One committed and one interrupted batch exercise every stage.
+				names := []string{"stop.a", "stop.b"}
 				for i, name := range names {
 					addPoints(t, source, name, math.Copysign(float64(i), -1))
 				}
@@ -62,7 +75,7 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 					default:
 					}
 				}
-				handler := nativeControllerService(t, target)
+				handler := nativeControllerService(t, target, secret)
 				var pulls atomic.Int64
 				survivor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if stopping.Load() {
@@ -99,7 +112,7 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 					handler.ServeHTTP(w, r)
 				}))
 				defer survivor.Close()
-				donor := httptest.NewServer(nativeControllerService(t, source))
+				donor := httptest.NewServer(nativeControllerService(t, source, secret))
 				defer donor.Close()
 				carbon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					if r.URL.Path != "/info/" {
@@ -123,13 +136,9 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 				defer carbon.Close()
 				u, _ := url.Parse(carbon.URL)
 				state := filepath.Join(t.TempDir(), "state")
-				secret := filepath.Join(t.TempDir(), "secret")
-				if err := os.WriteFile(secret, []byte(strings.Repeat("s", 32)), 0600); err != nil {
-					t.Fatal(err)
-				}
 				args := []string{"sync", "--source", donor.URL, "--to", survivor.URL, "--state", state,
 					"--window", fmt.Sprintf("gap:%d:%d", testMetricNow-20, testMetricNow), "--no-full-history", "--settle=0s",
-					"--include-short-retention", "--no-ready", "--streams=1", "--verify-batch=2", "--jwt-secret", secret,
+					"--include-short-retention", "--streams=1", "--verify-batch=1", "--jwt-secret", secret,
 					"--carbonserver-port", u.Port(), "--transfer-idle-timeout=1m"}
 				start := func(args []string) (*exec.Cmd, <-chan error, string) {
 					t.Helper()
@@ -141,6 +150,10 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 					}
 					cmd := exec.Command(os.Args[0], "-test.run=^TestStorectlSignalHelperProcess$")
 					cmd.Env = append(os.Environ(), "STORECTL_SIGNAL_TEST_ARGS="+string(data), "STORECTL_GRAPHITE_ADDR=127.0.0.1:0")
+					// Keep the full flush path in one case at every stop point.
+					if sig == syscall.SIGTERM {
+						cmd.Env = append(cmd.Env, "STORECTL_SIGNAL_TEST_UNSYNCED_STATE="+state)
+					}
 					cmd.Stdout, cmd.Stderr = log, log
 					if err := cmd.Start(); err != nil {
 						t.Fatal(err)
@@ -240,27 +253,28 @@ func TestStorectlSignalStopAndResume(t *testing.T) {
 // An unresponsive source must not consume the old 15s cleanup timeout after
 // all transfer goroutines have already joined.
 func TestNativeSourceCleanupStopBudget(t *testing.T) {
-	requested := make(chan struct{}, 1)
-	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodDelete {
-			t.Error("expected DELETE", r.Method)
+	synctest.Test(t, func(t *testing.T) {
+		requested := make(chan struct{}, 1)
+		client := &http.Client{Transport: syncInfoRoundTrip(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodDelete {
+				t.Error("expected DELETE", r.Method)
+			}
+			requested <- struct{}{}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+		c := &nativeController{mover: &mover{client: client}, sessions: map[string]*nativeRemoteSession{
+			"http://source.example": {id: strings.Repeat("a", 32)},
+		}}
+		started := time.Now()
+		c.release()
+		if elapsed := time.Since(started); elapsed > 4*time.Second {
+			t.Fatal("cleanup exceeded stop budget", elapsed)
 		}
-		_, _ = io.Copy(io.Discard, r.Body)
-		requested <- struct{}{}
-		<-r.Context().Done()
-	}))
-	defer source.Close()
-	client := &http.Client{}
-	defer client.CloseIdleConnections()
-	c := &nativeController{mover: &mover{client: client}, sessions: map[string]*nativeRemoteSession{source.URL: {id: strings.Repeat("a", 32)}}}
-	started := time.Now()
-	c.release()
-	if elapsed := time.Since(started); elapsed > 4*time.Second {
-		t.Fatal("cleanup exceeded stop budget", elapsed)
-	}
-	select {
-	case <-requested:
-	default:
-		t.Fatal("source release not attempted")
-	}
+		select {
+		case <-requested:
+		default:
+			t.Fatal("source release not attempted")
+		}
+	})
 }

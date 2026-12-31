@@ -18,8 +18,8 @@ func TestRecoveryMetricSurvivesEvictionAndNormalization(t *testing.T) {
 	var stream RecoveryStream
 	source := stream.Next()
 	c.AddRecoveryMetric(m, points.OnePoint(m.Name(), 1, 2), source, false)
-	existing := c.ResolveRecoveryMetric([]byte(m.Name()))
-	if existing.OverheadBytes() != 0 {
+	existing := c.ResolveRecoveryMetricString(m.Name())
+	if existing.OverheadBytes() != 0 || existing.slotHint == 0 {
 		t.Fatal("active metric charged as new")
 	}
 	p, ok := c.PopNotConfirmed(m.Name())
@@ -32,7 +32,7 @@ func TestRecoveryMetricSurvivesEvictionAndNormalization(t *testing.T) {
 		t.Fatal(got, source.Pending())
 	}
 	c.SetTagsEnabled(true)
-	tagged := c.ResolveRecoveryMetric([]byte("tagged;z=2;a=1"))
+	tagged := c.ResolveRecoveryMetricString("tagged;z=2;a=1")
 	c.AddRecoveryMetric(tagged, points.OnePoint(tagged.Name(), 4, 5), source, true)
 	if got := c.Get("tagged;a=1;z=2"); len(got) != 1 || got[0].Value != 4 {
 		t.Fatal(got)

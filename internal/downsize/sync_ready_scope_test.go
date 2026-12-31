@@ -9,9 +9,11 @@ import (
 )
 
 func TestReadyScopeSelectionPreservesPriorJournal(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"window", "target", "donor", "ring", "covered", "block"} {
 		t.Run(change, func(t *testing.T) {
-			root := t.TempDir()
+			t.Parallel()
+			root := unsyncedStateDir(t)
 			state := filepath.Join(root, "state")
 			ring := filepath.Join(root, "ring.json")
 			if err := os.WriteFile(ring, []byte(`{"hash":"jump_fnv1a","nodes":[{"id":"target","node":"target","endpoint":"`+syncT+`"}]}`), 0600); err != nil {

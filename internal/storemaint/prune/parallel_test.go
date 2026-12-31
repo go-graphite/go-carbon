@@ -17,7 +17,7 @@ import (
 
 func TestParallelPruneBorrowedNamesAndLocks(t *testing.T) {
 	root := t.TempDir()
-	const jobs = 96 // exceeds the 32-worker queue; no large fixture is needed
+	const jobs = 65 // exceeds the two queue slots per worker for 32 workers
 	wantDirs, wantLocks := uint64(0), uint64(0)
 	var retained, stale []string
 	for i := 0; i < jobs; i++ {
@@ -71,6 +71,12 @@ func TestParallelPruneBorrowedNamesAndLocks(t *testing.T) {
 }
 
 func TestStaleLockEligibility(t *testing.T) {
+	root := t.TempDir()
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
 	now := time.Now()
 	cutoff := now.Add(-time.Hour)
 	for _, tc := range []struct {
@@ -94,7 +100,6 @@ func TestStaleLockEligibility(t *testing.T) {
 		{name: "plain.wsp", age: 2 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
 			path := filepath.Join(root, tc.name)
 			if tc.symlink {
 				if err := os.Symlink("missing", path); err != nil {
@@ -122,11 +127,6 @@ func TestStaleLockEligibility(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer unix.Close(fd)
 			eligible, removed, err := staleLock(fd, tc.name, cutoff, true)
 			if err != nil || eligible != tc.eligible || removed {
 				t.Fatalf("dry eligibility=%t removed=%t err=%v", eligible, removed, err)

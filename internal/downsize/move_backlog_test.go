@@ -134,6 +134,7 @@ func TestBacklogObservationWindowAndMedian(t *testing.T) {
 }
 
 func TestBacklogTunerDBSteadyGrowthRecoveryAndResume(t *testing.T) {
+	t.Parallel()
 	tune := newTestTuner([]string{"a", "b"}, capacity{16, 8192, 64 << 20, 10000}, true, 0, 100)
 	sample := backlogTestSample(1400000000)
 	tune.hosts["a"].baseline = &backlogBaseline{Min: 1390000000, Median: 1400000000, Max: 1407000000, Samples: 16, Start: sample.Time - 300, End: sample.Time}
@@ -286,6 +287,7 @@ func TestBacklogRestartAndCounterReset(t *testing.T) {
 }
 
 func TestBacklogPolicyAndLegacyResume(t *testing.T) {
+	t.Parallel()
 	for _, change := range []func(*backlogPolicy){
 		func(p *backlogPolicy) { p.Window = time.Minute },
 		func(p *backlogPolicy) { p.SoftRatio = 1 },
@@ -322,6 +324,7 @@ func TestBacklogPolicyAndLegacyResume(t *testing.T) {
 }
 
 func TestBacklogRestoreRejectsChangedOrMissingBaseline(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		change func(*admissionState)

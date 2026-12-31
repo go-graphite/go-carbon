@@ -32,7 +32,9 @@ func TestJournalOnlyStartDoesNotWaitForRecoveryCapacity(t *testing.T) {
 	cfg.Cache.MaxSize = 1
 	cfg.Tcp.Enabled, cfg.Tcp.Listen = true, "127.0.0.1:0"
 	cfg.Whisper.Workers = 1
-	cfg.Whisper.MaxUpdatesPerSecond = 1
+	// One slot and forty journal entries keep replay backlogged even after
+	// the first write, which the test waits for below.
+	cfg.Whisper.MaxUpdatesPerSecond = 8
 	writer := New("")
 	writer.Config, writer.Cache = cfg, cache.New()
 	if err := writer.openInputLog(writer.Cache); err != nil {

@@ -15,11 +15,12 @@ func TestAutoRestartFloorOverridesCeiling(t *testing.T) {
 	for _, history := range []bool{false, true} {
 		t.Run(map[bool]string{false: "queue_floor", true: "saved_floor"}[history], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				const floor = 37900
-				const ceiling = 26500
+				const scale = 10
+				const floor = 37900 / scale
+				const ceiling = 26500 / scale
 				started := time.Now()
 				var writes atomic.Uint64
-				budget := restartcpu.NewWithCPU(2, func() float64 { return .3*time.Since(started).Seconds() + float64(writes.Load())*.0001 })
+				budget := restartcpu.NewWithCPU(2, func() float64 { return .3*time.Since(started).Seconds() + float64(writes.Load())*(.0001*scale) })
 				if history {
 					budget.SetSteadyRate(floor)
 				}
@@ -28,15 +29,15 @@ func TestAutoRestartFloorOverridesCeiling(t *testing.T) {
 				budget.SetDrain(drained.Load)
 				time.Sleep(31 * time.Minute)
 				p := &Whisper{recv: func(chan bool) string { return "floor.metric" }}
-				p.SetWorkers(96)
+				p.SetWorkers(12)
 				p.SetMaxUpdatesPerSecond(-1)
 				p.SetRestartBudget(budget, func() float64 {
 					if history {
-						return 100
+						return 100 / scale
 					}
 					return floor
 				})
-				state := cache.WriteoutState{Metrics: 30_000_000, Eligible: 7_000_000, MaxDelay: 960 * time.Second, MeanDelay: 960 * time.Second}
+				state := cache.WriteoutState{Metrics: 30_000_000 / scale, Eligible: 7_000_000 / scale, MaxDelay: 960 * time.Second, MeanDelay: 960 * time.Second}
 				p.SetAutoUpdateRate(func() cache.WriteoutState { return state }, 1, ceiling)
 				p.SetMockStore(func() (StoreFunc, func()) {
 					return func(string) { time.Sleep(time.Millisecond); writes.Add(1); p.recordUpdate() }, nil

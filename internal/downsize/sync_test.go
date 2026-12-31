@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -40,7 +42,9 @@ type fakeSync struct {
 
 const syncTestNow = int64(1_800_000_000)
 
-var syncTestSchema = []syncArchive{{Step: 60, Points: 7 * 1440}, {Step: 3600, Points: 24 * 365}}
+// The fine archive covers both minute repairs. The coarse archive reaches the
+// 30-day repair outside the fine archive, and both are beyond the short tier.
+var syncTestSchema = []syncArchive{{Step: 60, Points: 4 * 1440}, {Step: 3600, Points: 24 * 32}}
 
 func newFakeSync() *fakeSync {
 	return &fakeSync{stores: map[string]*fakeSyncStore{}, forbidden: map[string]bool{}, hide: map[string]bool{}, noDigest: map[string]bool{}}
@@ -55,23 +59,31 @@ func (f *fakeSync) store(origin string) *fakeSyncStore {
 	return s
 }
 
+var fakeArchiveTemplates sync.Map // syncArchive -> immutable map[int64]float64
+
+func fakeArchiveTemplate(a syncArchive) map[int64]float64 {
+	if cached, ok := fakeArchiveTemplates.Load(a); ok {
+		return cached.(map[int64]float64)
+	}
+	from, until := syncWindow(syncTestNow, a, 0)
+	pts := make(map[int64]float64, (until-from)/a.Step+2)
+	for ts := from - a.Step; ts < until+a.Step; ts += a.Step {
+		pts[ts] = float64(ts % 997)
+	}
+	cached, _ := fakeArchiveTemplates.LoadOrStore(a, pts)
+	return cached.(map[int64]float64)
+}
+
 // put writes a full series for name on store: every step of every archive
 // over its window, except timestamps in skip (holes).
 func (f *fakeSync) put(origin, name string, schema []syncArchive, skip ...int64) {
 	s := f.store(origin)
 	s.archives[name] = schema
 	s.points[name] = map[int64]map[int64]float64{}
-	gaps := map[int64]bool{}
-	for _, ts := range skip {
-		gaps[ts] = true
-	}
 	for _, a := range schema {
-		from, until := syncWindow(syncTestNow, a, 0)
-		pts := make(map[int64]float64, (until-from)/a.Step+2)
-		for ts := from - a.Step; ts < until+a.Step; ts += a.Step {
-			if !gaps[ts] {
-				pts[ts] = float64(ts % 997)
-			}
+		pts := maps.Clone(fakeArchiveTemplate(a))
+		for _, ts := range skip {
+			delete(pts, ts)
 		}
 		s.points[name][a.Step] = pts
 	}
@@ -156,6 +168,7 @@ func (f *fakeSync) Digest(_ context.Context, store string, names []string, from,
 	f.digested.Add(int64(len(names)))
 	s := f.store(store)
 	out := map[string][]syncDigest{}
+	var timestamps []int64
 	for _, n := range names {
 		// The production digest reads the same series as Fetch, so a corrupt
 		// name must fail both paths rather than yielding an apparently equal hash.
@@ -167,19 +180,20 @@ func (f *fakeSync) Digest(_ context.Context, store string, names []string, from,
 			continue
 		}
 		for _, a := range schema {
-			ts := make([]int64, 0, len(s.points[n][a.Step]))
-			for t := range s.points[n][a.Step] {
+			points := s.points[n][a.Step]
+			timestamps = timestamps[:0]
+			for t := range points {
 				if t >= from && t < until {
-					ts = append(ts, t)
+					timestamps = append(timestamps, t)
 				}
 			}
-			sort.Slice(ts, func(i, j int) bool { return ts[i] < ts[j] })
+			slices.Sort(timestamps)
 			hash := uint64(14695981039346656037)
-			for _, t := range ts {
+			for _, t := range timestamps {
 				hash = (hash ^ uint64(t)) * 1099511628211
-				hash = (hash ^ math.Float64bits(s.points[n][a.Step][t])) * 1099511628211
+				hash = (hash ^ math.Float64bits(points[t])) * 1099511628211
 			}
-			out[n] = append(out[n], syncDigest{Step: a.Step, Points: a.Points, Count: int64(len(ts)), Hash: strconv.FormatUint(hash, 16)})
+			out[n] = append(out[n], syncDigest{Step: a.Step, Points: a.Points, Count: int64(len(timestamps)), Hash: strconv.FormatUint(hash, 16)})
 		}
 	}
 	return out, nil
@@ -246,7 +260,7 @@ func threeSources(t *testing.T) (*fakeSync, syncOptions, []int64) {
 	f.put(syncP, "a.clean", syncTestSchema)
 	f.put(syncP, "c.peerhole", syncTestSchema)
 	f.put(syncP, "e.peeronly", syncTestSchema)
-	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4,
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2, syncP}, state: unsyncedStateDir(t), streams: 2, batch: 2, maxRounds: 4,
 		now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	return f, o, []int64{hole1, hole2, hourHole}
 }
@@ -491,7 +505,7 @@ func TestSyncShortRetentionRecovery(t *testing.T) {
 			f.put(syncD1, "missing", schema)
 			// Copying a peer must preserve a finite target value.
 			f.store(syncT).points["existing"][60][hole-60] = 12345
-			o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), streams: 2, batch: 2, maxRounds: 4,
+			o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), streams: 2, batch: 2, maxRounds: 4,
 				includeShort: include, windows: syncRanges{{Name: "gap", From: hole - 120, Until: hole + 120}},
 				now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 			if err := runSync(context.Background(), o, f); err != nil {
@@ -507,7 +521,7 @@ func TestSyncShortRetentionRecovery(t *testing.T) {
 			}
 			if include {
 				f.copies = nil
-				o.state = t.TempDir()
+				o.state = unsyncedStateDir(t)
 				if err := runSync(context.Background(), o, f); err != nil {
 					t.Fatal(err)
 				}
@@ -634,28 +648,37 @@ func (f *fakeSync) CopyWindow(ctx context.Context, source, target string, names 
 
 func TestSyncVerifyConcurrencyBitExact(t *testing.T) {
 	t.Parallel()
-	var want map[string]uint64
-	for _, workers := range []int{0, 8} {
-		f, o, holes := threeSources(t)
-		o.verifyStreams = workers
-		for i, v := range []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64} {
-			f.store(syncT).points["a.clean"][60][holes[0]+int64(i)*60] = v
-		}
-		if err := runSync(context.Background(), o, f); err != nil {
-			t.Fatal(err)
-		}
-		got := map[string]uint64{}
-		for name, steps := range f.store(syncT).points {
-			for step, points := range steps {
-				for timestamp, value := range points {
-					got[fmt.Sprintf("%s/%d/%d", name, step, timestamp)] = math.Float64bits(value)
+	workerCounts := []int{0, 8}
+	results := make([]map[string]map[int64]map[int64]uint64, len(workerCounts))
+	t.Run("compare", func(t *testing.T) {
+		// Both runs are short. Keep them on the parent's parallel slot so
+		// the comparison can finish without rejoining the package queue.
+		for i, workers := range workerCounts {
+			t.Run(fmt.Sprint(workers), func(t *testing.T) {
+				f, o, holes := threeSources(t)
+				o.verifyStreams = workers
+				for offset, value := range []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64} {
+					f.store(syncT).points["a.clean"][60][holes[0]+int64(offset)*60] = value
 				}
-			}
+				if err := runSync(context.Background(), o, f); err != nil {
+					t.Fatal(err)
+				}
+				got := make(map[string]map[int64]map[int64]uint64)
+				for name, steps := range f.store(syncT).points {
+					got[name] = make(map[int64]map[int64]uint64)
+					for step, points := range steps {
+						bits := make(map[int64]uint64, len(points))
+						for timestamp, value := range points {
+							bits[timestamp] = math.Float64bits(value)
+						}
+						got[name][step] = bits
+					}
+				}
+				results[i] = got
+			})
 		}
-		if want == nil {
-			want = got
-		} else if !reflect.DeepEqual(got, want) {
-			t.Fatal("verification worker count changed target point bits")
-		}
+	})
+	if !reflect.DeepEqual(results[0], results[1]) {
+		t.Fatal("verification worker count changed target point bits")
 	}
 }

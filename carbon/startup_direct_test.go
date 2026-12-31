@@ -8,13 +8,17 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
@@ -27,9 +31,15 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-func directCaptureFixture(t testing.TB) (*startupInput, *App, *cache.Cache, string) {
+func directCaptureFixture(t testing.TB, configure ...func(*inputLogConfig)) (*startupInput, *App, *cache.Cache, string) {
 	t.Helper()
 	s, address := captureFixture(t)
+	app, core := directCaptureApp(t, s, configure...)
+	return s, app, core, address
+}
+
+func directCaptureApp(t testing.TB, s *startupInput, configure ...func(*inputLogConfig)) (*App, *cache.Cache) {
+	t.Helper()
 	core := cache.New()
 	core.SetMaxSize(0)
 	core.SetRecoveryMemory(func() (uint64, bool) { return 24 << 30, true })
@@ -38,12 +48,32 @@ func directCaptureFixture(t testing.TB) (*startupInput, *App, *cache.Cache, stri
 	app.Config.InputLog.Enabled = true
 	app.Config.InputLog.Path = filepath.Join(t.TempDir(), "journal")
 	app.Config.InputLog.SegmentSize = 16 << 20
+	for _, f := range configure {
+		f(&app.Config.InputLog)
+	}
 	app.startupInput = s
 	if err := app.openInputLog(core); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { app.closeInputLog() })
-	return s, app, core, address
+	return app, core
+}
+
+func directMonitorFixture(t *testing.T) (*startupInput, *App, *cache.Cache) {
+	t.Helper()
+	// Two shards cover the fence across appenders without allocating the
+	// production-sized buffers for a monitor with no live TCP traffic.
+	s, err := openStartupInputWithPolicy(filepath.Join(t.TempDir(), "input.1.2.tail.bin"), chooseStartupPolicy(2, 8<<20, 1<<30))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The monitor still performs the real submission fence and journal
+	// switch. These cases send no input, so no TCP accept loop needs to run
+	// inside the fake clock bubble.
+	s.receiver = &tcp.TCP{}
+	app, core := directCaptureApp(t, s)
+	t.Cleanup(func() { _ = s.close() })
+	return s, app, core
 }
 
 func allCaptureLive(s *startupInput) bool {
@@ -60,7 +90,19 @@ func allCaptureLive(s *startupInput) bool {
 
 func goDirect(t testing.TB, s *startupInput) {
 	t.Helper()
-	awaitCapture(t, func() bool { return allCaptureLive(s) })
+	// Live shards can still have an unapplied suffix. Ask their append
+	// owners for the frontier after they finish publishing each promotion.
+	awaitCapture(t, func() bool {
+		if !allCaptureLive(s) {
+			return false
+		}
+		for _, sh := range s.shards {
+			if err := sh.fence(false); err != nil {
+				return false
+			}
+		}
+		return true
+	})
 	s.reclaim()
 	now := time.Now()
 	s.maybeDirect(now)
@@ -73,7 +115,7 @@ func goDirect(t testing.TB, s *startupInput) {
 	}
 	s.maybeDirect(now.Add(startupDirectDelay))
 	if !s.direct.Load() {
-		t.Fatal("capture did not switch", zapwriter.TestString())
+		t.Fatal("capture did not switch after the stable-live delay")
 	}
 }
 
@@ -81,11 +123,21 @@ func goDirect(t testing.TB, s *startupInput) {
 // archive snapshots alone cannot reveal duplicate corrections at one timestamp.
 func assertDirectStoreDifferential(t *testing.T, captured, ordinary *cache.Cache, name string, want []points.Point) {
 	t.Helper()
+	assertDirectStoreDifferentials(t, captured, ordinary, map[string][]points.Point{name: want})
+}
+
+func assertDirectStoreDifferentials(t *testing.T, captured, ordinary *cache.Cache, wants map[string][]points.Point) {
+	t.Helper()
+	names := slices.Sorted(maps.Keys(wants))
 	ctx := context.Background()
-	options := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1700001000, 0) }}
-	write := func(core *cache.Cache) store.Snapshot {
-		path := t.TempDir()
-		db, err := store.Open(path, options)
+	options := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: func() time.Time { return time.Unix(1700001000, 0) }}
+	write := func(core *cache.Cache) map[string]store.Snapshot {
+		// Reopen Pebble to compare encoded archives. Crash tests exercise
+		// physical durability separately; this oracle needs no device I/O.
+		const path = "store"
+		fs := vfs.NewStrictMem()
+		opts := options.WithFS(fs)
+		db, err := store.Open(path, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,64 +146,77 @@ func assertDirectStoreDifferential(t *testing.T, captured, ordinary *cache.Cache
 				_ = db.Close()
 			}
 		}()
-		if _, err := db.Create(ctx, store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 4096}}, AggregationMethod: store.Average}); err != nil {
-			t.Fatal(err)
-		}
-		batch, ok := core.PopNotConfirmed(name)
-		if !ok || len(batch.Data) != len(want) {
-			t.Fatal("missing/duplicate store receipt", ok)
-		}
-		for i, p := range batch.Data {
-			if p.Timestamp != want[i].Timestamp || math.Float64bits(p.Value) != math.Float64bits(want[i].Value) {
-				t.Fatal("store receipt bit/order mismatch", i)
+		for _, name := range names {
+			want := wants[name]
+			if _, err := db.Create(ctx, store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 4096}}, AggregationMethod: store.Average}); err != nil {
+				t.Fatal(err)
 			}
-		}
-		if err := db.UpdateMany(ctx, name, batch.Data); err != nil {
-			t.Fatal(err)
-		}
-		if err := db.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		core.Confirm(batch)
-		if _, ok := core.PopNotConfirmed(name); ok {
-			t.Fatal("duplicate store batch")
+			batch, ok := core.PopNotConfirmed(name)
+			if !ok || len(batch.Data) != len(want) {
+				t.Fatal("missing/duplicate store receipt", name, ok)
+			}
+			for i, p := range batch.Data {
+				if p.Timestamp != want[i].Timestamp || math.Float64bits(p.Value) != math.Float64bits(want[i].Value) {
+					t.Fatal("store receipt bit/order mismatch", name, i)
+				}
+			}
+			if err := db.UpdateMany(ctx, name, batch.Data); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			core.Confirm(batch)
+			if _, ok := core.PopNotConfirmed(name); ok {
+				t.Fatal("duplicate store batch", name)
+			}
 		}
 		err = db.Close()
 		db = nil
 		if err != nil {
 			t.Fatal(err)
 		}
-		reopened, err := store.Open(path, options)
+		fs.ResetToSyncedState()
+		reopened, err := store.Open(path, opts)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer reopened.Close()
-		snapshot, err := reopened.Snapshot(ctx, name)
-		if err != nil || len(snapshot.Archives) != 1 || len(snapshot.Archives[0].Points) == 0 {
-			t.Fatal("missing stored archive", err)
+		snapshots := make(map[string]store.Snapshot, len(names))
+		for _, name := range names {
+			snapshot, err := reopened.Snapshot(ctx, name)
+			if err != nil || len(snapshot.Archives) != 1 || len(snapshot.Archives[0].Points) == 0 {
+				t.Fatal("missing stored archive", name, err)
+			}
+			snapshots[name] = snapshot
 		}
-		return snapshot
+		return snapshots
 	}
 	got, reference := write(captured), write(ordinary)
-	for i, archive := range got.Archives {
-		other := reference.Archives[i]
-		if archive.Retention != other.Retention || len(archive.Points) != len(other.Points) {
-			t.Fatal("stored archive shape differs")
-		}
-		for j, p := range archive.Points {
-			if p.Timestamp != other.Points[j].Timestamp || math.Float64bits(p.Value) != math.Float64bits(other.Points[j].Value) {
-				t.Fatal("reopened store bits differ", i, j)
+	for _, name := range names {
+		for i, archive := range got[name].Archives {
+			other := reference[name].Archives[i]
+			if archive.Retention != other.Retention || len(archive.Points) != len(other.Points) {
+				t.Fatal("stored archive shape differs", name)
+			}
+			for j, p := range archive.Points {
+				if p.Timestamp != other.Points[j].Timestamp || math.Float64bits(p.Value) != math.Float64bits(other.Points[j].Value) {
+					t.Fatal("reopened store bits differ", name, i, j)
+				}
 			}
 		}
 	}
 }
 
 func TestStartupDirectBitDifferential(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
-	s, app, core, address := directCaptureFixture(t)
+	requireFullCarbonTest(t)
+	t.Parallel()
+	// Both journals write frames only when the test syncs them. On the
+	// default one-second cycle a tick in the middle of the direct input
+	// could split it into two compressed frames on one writer and not on
+	// the other, and the byte counts compared below would differ.
+	syncOnly := func(c *inputLogConfig) { c.SyncInterval, c.MaxAge = Duration{time.Hour}, Duration{4 * time.Hour} }
+	s, app, core, address := directCaptureFixture(t, syncOnly)
 	ordinary := cache.New()
 	ordinary.SetMaxSize(0)
 	conn, err := net.Dial("tcp", address)
@@ -187,6 +252,7 @@ func TestStartupDirectBitDifferential(t *testing.T) {
 	control.Config.InputLog.Enabled = true
 	control.Config.InputLog.Path = filepath.Join(t.TempDir(), "ordinary-journal")
 	control.Config.InputLog.SegmentSize = 16 << 20
+	syncOnly(&control.Config.InputLog)
 	ordinary.EnableInputLogFromNow()
 	if err := control.openInputLog(ordinary); err != nil {
 		t.Fatal(err)
@@ -239,10 +305,8 @@ func TestStartupDirectBitDifferential(t *testing.T) {
 }
 
 func TestStartupDirectDisabledAndAdmission(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, address := directCaptureFixture(t)
 	app.Config.InputLog.Enabled = false
 	app.finishStartupInput(core)
@@ -305,10 +369,8 @@ func TestStartupDirectDisabledAndAdmission(t *testing.T) {
 }
 
 func TestStartupDirectRefusesUnappliedFrontier(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(s) })
@@ -376,9 +438,7 @@ func startupDirectCrashChild(t *testing.T, stage string, stamp int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := chooseStartupPolicy(2, 1<<30, 1<<30)
-	p.shards = 2
-	s, err := openStartupInputWithPolicy(os.Getenv("HANDOFF_CRASH_TAIL"), p)
+	s, err := openStartupInputWithPolicy(os.Getenv("HANDOFF_CRASH_TAIL"), chooseStartupPolicy(2, 8<<20, 1<<30))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -398,18 +458,22 @@ func startupDirectCrashChild(t *testing.T, stage string, stamp int64) {
 			t.Fatal(err)
 		}
 	}
-	awaitCapture(t, func() bool { return app.Cache.Size() == 3 && allCaptureLive(s) })
+	// A cache write precedes publication of the applied position.
+	awaitCapture(t, func() bool {
+		return app.Cache.Size() == 3 && s.replayedPoints.Load() == 3 && allCaptureLive(s)
+	})
 	for _, sh := range s.shards {
 		if err := sh.sync(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	s.maybeDirect(time.Now()) // Establish the stable-promotion observation.
 	if stage == "direct_before_switch" {
+		s.maybeDirect(time.Now()) // Establish the stable-promotion observation.
 		os.Exit(99)
 	}
 	if stage == "direct_during_seal" {
-		_ = s.receiver.SwitchCapture(app.Cache.Add, func() error {
+		s.maybeDirect(time.Now())
+		err := s.receiver.SwitchCapture(app.Cache.Add, func() error {
 			for _, sh := range s.shards {
 				if err := sh.fence(false); err != nil {
 					t.Fatal(err)
@@ -421,16 +485,21 @@ func startupDirectCrashChild(t *testing.T, stage string, stamp int64) {
 			os.Exit(99)
 			return nil
 		})
+		t.Fatalf("capture fence returned before crash: %v", err)
 	}
 	if stage == "direct_after_fence" {
-		_ = s.receiver.SwitchCapture(app.Cache.Add, func() error {
+		s.maybeDirect(time.Now())
+		err := s.receiver.SwitchCapture(app.Cache.Add, func() error {
 			if err := s.sealForDirect(); err != nil {
 				t.Fatal(err)
 			}
 			os.Exit(99)
 			return nil
 		})
+		t.Fatalf("capture fence returned before crash: %v", err)
 	}
+	// goDirect establishes its own initial timestamp. A prior observation
+	// would let scheduling time count against the virtual hysteresis check.
 	goDirect(t, s)
 	conn, err := net.Dial("tcp", address)
 	if err != nil {
@@ -560,10 +629,8 @@ func installDirectCaptureForTest(t *testing.T, app *App) *startupInput {
 }
 
 func TestStartupDirectBinaryBitDifferential(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t, "binary capture and persisted replay parity")
+	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(s) })
@@ -572,6 +639,10 @@ func TestStartupDirectBinaryBitDifferential(t *testing.T) {
 	bits := []uint64{0, 1 << 63, 0x7ff8000000000042, 0x7ff8000000000001, 0x7ff0000000000000, 0xfff0000000000000, 1, 0x7fefffffffffffff}
 	const name = "binary.bits.straddle"
 	sh := s.shards[xxh3.HashString(name)%uint64(len(s.shards))]
+	// Keep multiple binary frames and every point's order while paying the
+	// append coalescer's linger once per frame instead of once per point.
+	const framePoints = 32
+	var frame []byte
 	for i := range 512 {
 		if i == 256 {
 			goDirect(t, s)
@@ -580,8 +651,14 @@ func TestStartupDirectBinaryBitDifferential(t *testing.T) {
 		ordinary.Add(p)
 		if s.direct.Load() {
 			s.sink.Load().directAdd(p)
-		} else if err := sh.Write(p.AppendBinary(nil), 1); err != nil {
-			t.Fatal(err)
+		} else {
+			frame = p.AppendBinary(frame)
+			if (i+1)%framePoints == 0 {
+				if err := sh.Write(frame, framePoints); err != nil {
+					t.Fatal(err)
+				}
+				frame = frame[:0]
+			}
 		}
 	}
 	awaitCapture(t, func() bool { return core.Size() == 512 })
@@ -604,10 +681,8 @@ func TestStartupDirectBinaryBitDifferential(t *testing.T) {
 }
 
 func TestStartupDirectStreamBitDifferential(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, address := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(s) })
@@ -661,10 +736,8 @@ func TestStartupDirectStreamBitDifferential(t *testing.T) {
 }
 
 func TestStartupDirectKeepsPendingHistory(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	const name = "pending.history.straddles"
 	if err := s.Write(points.OnePoint(name, 0, 1).AppendBinary(nil), 1); err != nil {
@@ -704,18 +777,29 @@ func TestStartupDirectKeepsPendingHistory(t *testing.T) {
 }
 
 func TestStartupDirectMonitorSwitchesWithoutManualControl(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
-	s, app, core, _ := directCaptureFixture(t)
-	app.finishStartupInput(core)
-	s.startMonitor(1 << 30)
-	t.Cleanup(func() { s.receiver.Stop(); _ = s.close() })
-	awaitCapture(t, func() bool { return s.direct.Load() })
-	if time.Since(s.started) < startupDirectDelay {
-		t.Fatal("monitor skipped hysteresis")
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s, app, core := directMonitorFixture(t)
+		app.finishStartupInput(core)
+		s.startMonitor(1 << 30)
+		// The monitor samples once per second and starts the hysteresis on
+		// the first live sample. Advance the fake clock between samples.
+		synctest.Wait()
+		time.Sleep(startupDirectDelay)
+		synctest.Wait()
+		if s.direct.Load() {
+			t.Fatal("monitor switched before a full live interval")
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if !s.direct.Load() {
+			t.Fatal("monitor did not switch after hysteresis")
+		}
+		if time.Since(s.started) < startupDirectDelay {
+			t.Fatal("monitor skipped hysteresis")
+		}
+	})
 }
 
 func TestStartupDirectFenceRefusesUnsupportedRecovery(t *testing.T) {
@@ -772,10 +856,8 @@ func TestStartupDirectEmptyFenceAdoptsLegacyTail(t *testing.T) {
 }
 
 func TestStartupDirectResetsEarlierJournalBeforeNextBoundary(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	first, app, core, _ := directCaptureFixture(t)
 	app.Config.InputLog.TruncateLag = Duration{time.Hour}
 	app.finishStartupInput(core)
@@ -847,10 +929,8 @@ func TestStartupDirectResetsEarlierJournalBeforeNextBoundary(t *testing.T) {
 }
 
 func TestStartupDirectDoesNotReuseEarlierEpochPin(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	first, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(first) })
@@ -928,10 +1008,8 @@ func TestStartupDirectDoesNotReuseEarlierEpochPin(t *testing.T) {
 }
 
 func TestStartupDirectHysteresisDetectsPromotionBetweenSamples(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	s, app, core, _ := directCaptureFixture(t)
 	app.finishStartupInput(core)
 	awaitCapture(t, func() bool { return allCaptureLive(s) })

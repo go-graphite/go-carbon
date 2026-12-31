@@ -19,6 +19,7 @@ func TestAdministrativeMutationsFollowSyncPolicy(t *testing.T) {
 	t.Parallel()
 	for _, mutation := range administrativeMutations() {
 		t.Run(mutation.name, func(t *testing.T) {
+			t.Parallel()
 			for _, policy := range adminSyncPolicies() {
 				t.Run(policy.name, func(t *testing.T) {
 					pebbleSynctest(t, func(t *testing.T) {
@@ -277,6 +278,7 @@ func assertAdminState(t *testing.T, s *Store, want adminState) {
 }
 
 func TestPeriodicSyncWithConcurrentUpdates(t *testing.T) {
+	t.Parallel()
 	pebbleSynctest(t, func(t *testing.T) {
 		strict := vfs.NewStrictMem()
 		s, now := openTestStore(t, "/store", Options{fs: strict, SyncInterval: time.Millisecond})
@@ -327,6 +329,7 @@ func TestPeriodicSyncWithConcurrentUpdates(t *testing.T) {
 }
 
 func TestSyncPolicyCrashRecovery(t *testing.T) {
+	t.Parallel()
 	for _, exact := range []bool{false, true} {
 		name := "legacy"
 		if exact {

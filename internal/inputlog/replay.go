@@ -30,6 +30,7 @@ type ReplayStats struct {
 type replayFrame struct {
 	payload []byte
 	h       frameHeader
+	version byte
 	seq     uint64
 	off     int64
 	apply   bool
@@ -160,7 +161,7 @@ frames:
 			stats.DictionaryFrames++
 		}
 		select {
-		case queues[int(f.h.partition)%workers] <- replayFrame{payload: payload, h: f.h, seq: f.seg.seq, off: f.off, apply: replayed}:
+		case queues[int(f.h.partition)%workers] <- replayFrame{payload: payload, h: f.h, version: f.seg.version, seq: f.seg.seq, off: f.off, apply: replayed}:
 		case <-stop:
 			readErr = errors.New("input log replay stopped")
 			break frames
@@ -181,10 +182,17 @@ var errFrame = errors.New("input log frame does not verify")
 // decodeFrame verifies and decodes a frame, applying its points unless it
 // precedes the replay start. It returns the number of points applied.
 func decodeFrame(dec *zstd.Decoder, f replayFrame, raw []byte, stream *streamDecoder, apply func(*points.Points)) ([]byte, int, error) {
+	return decodeFrameWith(dec, f, raw, stream, apply, nil)
+}
+
+func decodeFrameWith(dec *zstd.Decoder, f replayFrame, raw []byte, stream *streamDecoder, apply func(*points.Points), borrow func(points.Points)) ([]byte, int, error) {
 	if f.h.codec == codecRecords {
-		raw, err := decompress(dec, f, raw)
+		raw, _, err := decompress(dec, f, raw)
 		if err != nil {
 			return raw, 0, err
+		}
+		if borrow != nil {
+			apply = func(p *points.Points) { borrow(*p) }
 		}
 		n, err := decodeRecords(raw, apply)
 		return raw, n, err
@@ -193,20 +201,24 @@ func decodeFrame(dec *zstd.Decoder, f replayFrame, raw []byte, stream *streamDec
 	if stream.broken {
 		return raw, 0, errStream
 	}
-	visit := apply
 	if !f.apply {
-		visit = nil
+		apply, borrow = nil, nil
 	}
-	raw, err := decompress(dec, f, raw)
-	ages, ageErr := arrivalFrame(f.payload)
-	if err == nil {
-		err = ageErr
+	raw, deltas, err := decompress(dec, f, raw)
+	var ages []int64
+	if err == nil && f.version != segmentV2 {
+		ages, err = arrivalFrame(f.payload, stream.ageScratch)
+		if ages != nil {
+			stream.ageScratch = ages
+		}
 	}
-	stream.arrivals = ages
 
 	n := 0
 	if err == nil {
-		n, err = stream.decode(raw, visit)
+		if borrow == nil {
+			borrow = ownRecords(apply)
+		}
+		n, err = stream.decode(raw, deltas, ages, borrow)
 	}
 	if err != nil {
 		stream.broken = true
@@ -218,13 +230,22 @@ func decodeFrame(dec *zstd.Decoder, f replayFrame, raw []byte, stream *streamDec
 	return raw, n, nil
 }
 
-func decompress(dec *zstd.Decoder, f replayFrame, raw []byte) ([]byte, error) {
+func decompress(dec *zstd.Decoder, f replayFrame, raw []byte) ([]byte, []byte, error) {
 	if crc32.Checksum(f.payload, castagnoli) != f.h.crc {
-		return raw, errFrame
+		return raw, nil, errFrame
 	}
-	raw, err := dec.DecodeAll(f.payload, raw)
+	payload := f.payload
+	var deltas []byte
+	if f.version == segmentV2 && f.h.codec == codecStream {
+		var err error
+		payload, deltas, err = splitArrivalDeltas(payload)
+		if err != nil {
+			return raw, nil, err
+		}
+	}
+	raw, err := dec.DecodeAll(payload, raw)
 	if err == nil && len(raw) != int(f.h.rawLength) {
 		err = errFrame
 	}
-	return raw, err
+	return raw, deltas, err
 }

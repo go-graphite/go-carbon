@@ -3,11 +3,14 @@ package storecopy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -16,28 +19,53 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
+	syncfixture "github.com/go-graphite/go-carbon/internal/filesync/fixture"
 )
+
+var offlineSnapshot func() (string, error)
+
+func TestMain(m *testing.M) {
+	fixtureSyncs = syncfixture.Install()
+	root, err := os.MkdirTemp("", "storecopy-test-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	offlineSnapshot = sync.OnceValues(func() (string, error) {
+		return createOfflineSnapshot(root)
+	})
+	code := m.Run()
+	if err := os.RemoveAll(root); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code = 1
+	}
+	os.Exit(code)
+}
+
+func createOfflineSnapshot(root string) (_ string, err error) {
+	s, err := chunkstore.Open(filepath.Join(root, "live"), chunkstore.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, s.Close()) }()
+	if _, err := s.Create(context.Background(), chunkstore.MetricConfig{Name: "fixture.metric", AggregationMethod: chunkstore.Average, Retentions: []chunkstore.Retention{{Step: 1, Count: 60}}}); err != nil {
+		return "", err
+	}
+	if err := s.Flush(); err != nil {
+		return "", err
+	}
+	snapshot := filepath.Join(root, "snapshot")
+	return snapshot, s.Checkpoint(snapshot)
+}
 
 func offlineFixture(t *testing.T) (http.Handler, *Manifest) {
 	t.Helper()
-	root := t.TempDir()
-	s, err := chunkstore.Open(filepath.Join(root, "live"), chunkstore.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	snapshot, err := offlineSnapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.Create(context.Background(), chunkstore.MetricConfig{Name: "fixture.metric", AggregationMethod: chunkstore.Average, Retentions: []chunkstore.Retention{{Step: 1, Count: 60}}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Checkpoint(filepath.Join(root, "snapshot")); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatal(err)
-	}
-	handler, manifest, err := OpenOffline(filepath.Join(root, "snapshot"))
+	// Each case gets its own manifest and handler over the same read-only files.
+	handler, manifest, err := OpenOffline(snapshot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +73,7 @@ func offlineFixture(t *testing.T) (http.Handler, *Manifest) {
 }
 
 func TestPullDryRunResumeRepairAndLease(t *testing.T) {
+	t.Parallel()
 	handler, manifest := offlineFixture(t)
 	var requests atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +89,7 @@ func TestPullDryRunResumeRepairAndLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	dest := filepath.Join(root, "copy")
+	fixtureSyncs.Skip(t, dest)
 	options := PullOptions{Workers: 4, Chunk: 1 << 20}
 	if err := client.Pull(context.Background(), dest, manifest.ID, options); err != nil {
 		t.Fatal(err)
@@ -116,6 +146,7 @@ func TestPullDryRunResumeRepairAndLease(t *testing.T) {
 }
 
 func TestCopyFileRejectsTraversalAndUnboundedRanges(t *testing.T) {
+	t.Parallel()
 	handler, manifest := offlineFixture(t)
 	for _, query := range []string{"name=../secret&offset=0&length=1", "name=store/CHUNKSTORE&offset=-1&length=1", "name=store/CHUNKSTORE&offset=0&length=999999999", "name=store/CHUNKSTORE&offset=0&length=1&id=wrong"} {
 		r := httptest.NewRequest(http.MethodGet, Endpoint+"/file?id="+manifest.ID+"&"+query, nil)
@@ -141,6 +172,7 @@ func (w corruptWriter) Write(data []byte) (int, error) {
 }
 
 func TestPullRejectsTransportCorruption(t *testing.T) {
+	t.Parallel()
 	handler, manifest := offlineFixture(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == Endpoint+"/file" {
@@ -176,9 +208,11 @@ func (w wrongLengthWriter) Write(data []byte) (int, error) {
 }
 
 func TestPullRejectsInvalidRangeLength(t *testing.T) {
+	t.Parallel()
 	handler, manifest := offlineFixture(t)
 	for _, extra := range []bool{false, true} {
 		t.Run(map[bool]string{false: "truncated", true: "extra"}[extra], func(t *testing.T) {
+			t.Parallel()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == Endpoint+"/file" {
 					handler.ServeHTTP(wrongLengthWriter{w, extra}, r)
@@ -199,6 +233,7 @@ func TestPullRejectsInvalidRangeLength(t *testing.T) {
 }
 
 func TestExpiredLeaseCancelsRateWait(t *testing.T) {
+	t.Parallel()
 	handler, manifest := offlineFixture(t)
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -223,6 +258,7 @@ func TestExpiredLeaseCancelsRateWait(t *testing.T) {
 }
 
 func TestPullStaleLockAndRunningStore(t *testing.T) {
+	t.Parallel()
 	handler, manifest := offlineFixture(t)
 	server := httptest.NewServer(handler)
 	defer server.Close()
@@ -266,6 +302,7 @@ func TestPullStaleLockAndRunningStore(t *testing.T) {
 }
 
 func TestPrepareRequiresSealedVerifiedBytesAndPebbleLock(t *testing.T) {
+	t.Parallel()
 	handler, manifest := offlineFixture(t)
 	server := httptest.NewServer(handler)
 	defer server.Close()

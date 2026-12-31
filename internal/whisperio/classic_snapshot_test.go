@@ -80,7 +80,7 @@ func testClassicSnapshotImportStoredPoints(t *testing.T, buckets bool) {
 		opts := coldOptions(codec)
 		opts.TimeBuckets = buckets
 		opts.Now = classicTestClock
-		db, err := store.Open(t.TempDir(), opts)
+		db, err := openMemoryTestStore(t, t.TempDir(), opts)
 		if err != nil {
 			t.Fatal(err)
 		}

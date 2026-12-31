@@ -178,7 +178,7 @@ func TestV2MoveAdminHTTP(t *testing.T) {
 	if app.Collector == nil || app.Collector.endpoint == MetricEndpointLocal {
 		t.Fatal("v2 graphite collector not connected to intake")
 	}
-	app.Collector.collect()
+	app.Collector.collect(nil)
 	graphiteName := app.Collector.graphPrefix + ".v2.move." + prepared.ID + ".phase"
 	deadlineGraphite := time.Now().Add(8 * time.Second)
 	for {

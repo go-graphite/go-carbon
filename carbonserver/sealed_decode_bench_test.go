@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
@@ -24,22 +25,43 @@ import (
 
 // newSealedRenderFixture packs and verifies a small deterministic v9 render fixture.
 func newSealedRenderFixture(b testing.TB) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
-	const now, count, metrics = 1700100000, 16384, 8
-	const first = now - count - 3600
-	ctx := context.Background()
-	codec := &whisperio.ContinuationCodec{}
-	db, err := store.Open(b.TempDir(), store.Options{ExactBlocks: true, TimeBuckets: true,
+	b.Helper()
+	return sealedRenderFixture(b, vfs.Default, b.TempDir(), 16384, 8)
+}
+
+const sealedRenderNow = 1700100000
+
+func newSealedRenderTestFixture(t *testing.T, fs vfs.FS, dir string, metrics int) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
+	t.Helper()
+	// Retain enough points to exercise reads within a multi-group v9 block.
+	const pointCount = 2*store.ColdPackPoints + 1024
+	return sealedRenderFixture(t, fs, dir, pointCount, metrics)
+}
+
+func openSealedRenderStore(t testing.TB, fs vfs.FS, dir string, codec *whisperio.ContinuationCodec) *store.Store {
+	t.Helper()
+	options := store.Options{ExactBlocks: true, TimeBuckets: true,
 		Continuation: codec, CacheSize: 16 << 20,
 		MetadataCacheSize: 4 << 20, MemTableSize: 4 << 20,
-		Now: func() time.Time { return time.Unix(now, 0) }})
+		Now: func() time.Time { return time.Unix(sealedRenderNow, 0) }}
+	db, err := store.Open(dir, options.WithFS(fs))
 	if err != nil {
-		b.Fatal(err)
+		t.Fatal(err)
 	}
-	b.Cleanup(func() {
+	t.Cleanup(func() {
 		if err := db.Close(); err != nil {
-			b.Error(err)
+			t.Error(err)
 		}
 	})
+	return db
+}
+
+func sealedRenderFixture(b testing.TB, fs vfs.FS, dir string, count, metrics int) (*CarbonserverListener, *store.Store, *whisperio.ContinuationCodec, int, int) {
+	b.Helper()
+	first := sealedRenderNow - count - 3600
+	ctx := context.Background()
+	codec := &whisperio.ContinuationCodec{}
+	db := openSealedRenderStore(b, fs, dir, codec)
 	rng := rand.New(rand.NewSource(73))
 	want := make(map[string][]float64)
 	for m := range metrics {
@@ -58,7 +80,7 @@ func newSealedRenderFixture(b testing.TB) (*CarbonserverListener, *store.Store, 
 			case 2:
 				v = math.Float64frombits(0x3ff0000000000000 | rng.Uint64()>>12)
 			}
-			points[i] = store.Point{Timestamp: first + 1 + int64(i), Value: v}
+			points[i] = store.Point{Timestamp: int64(first + 1 + i), Value: v}
 			values[i] = v
 		}
 		want[name] = values
@@ -82,10 +104,11 @@ func newSealedRenderFixture(b testing.TB) (*CarbonserverListener, *store.Store, 
 			b.Fatal("cold pack failed to finish")
 		}
 	}
-	if db.ColdPackStats().Points == 0 {
-		b.Fatal("fixture has no sealed points")
+	packed := db.ColdPackStats()
+	if packed.Points <= packed.Blocks*store.ColdPackPoints {
+		b.Fatalf("fixture has no multi-group sealed block: %+v", packed)
 	}
-	b.Logf("packed: %+v", db.ColdPackStats())
+	b.Logf("packed: %+v", packed)
 	if err := db.ConfigureColdPack(store.ColdPackOptions{Mode: "off"}); err != nil {
 		b.Fatal(err)
 	}
@@ -123,7 +146,7 @@ func newSealedRenderFixture(b testing.TB) (*CarbonserverListener, *store.Store, 
 	}
 	for _, metric := range response.Metrics {
 		values := want[metric.Name]
-		if len(metric.Values) != count || metric.StartTime != first+1 || len(values) != count {
+		if len(metric.Values) != count || metric.StartTime != int32(first+1) || len(values) != count {
 			b.Fatalf("bad range for %s: start %d count %d", metric.Name, metric.StartTime, len(metric.Values))
 		}
 		for i, v := range metric.Values {

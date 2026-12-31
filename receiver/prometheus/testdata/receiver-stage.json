@@ -1,0 +1,158 @@
+[
+  {
+    "Name": "escaped-empty-and-unsorted",
+    "Body": "",
+    "Sink": "a96d7cd7588c96f3346a952f895421386c2dafa498bcfabfc10ba3ad6b1563d5",
+    "Status": 200
+  },
+  {
+    "Name": "large-scalar-and-typed-fallback",
+    "Body": "",
+    "Sink": "a6451acfb3dbc2365923487ce951a9e7311061196879aa526a25f007aa9d0919",
+    "Status": 200
+  },
+  {
+    "Name": "large-scalar",
+    "Body": "",
+    "Sink": "e624b44f6c55fe4319c84201af17d46d11f5fdf07369bb957f133b89d3d13845",
+    "Status": 200
+  },
+  {
+    "Name": "missing-metric",
+    "Body": "received series has no metric name (err-mimir-missing-metric-name)\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "invalid-metric",
+    "Body": "received a series with invalid metric name: 'caf.no (non-ascii characters removed)' (err-mimir-metric-name-invalid)\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "invalid-label",
+    "Body": "received a series with an invalid label: 'é' series: 'metric{é=\"x\"}' (err-mimir-label-invalid)\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "label-name-length",
+    "Body": "received a series whose label name length exceeds the limit, label: 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' series: 'metric{xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' (err-mimir-label-name-too-long). To adjust the related per-tenant limit, configure -validation.max-length-label-name, or contact your service administrator.\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "invalid-value",
+    "Body": "received a series with invalid value in label 'x': '�' metric: 'metric' (err-mimir-label-value-invalid)\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "label-value-length",
+    "Body": "received a series whose label value length of 2049 exceeds the limit of 2048, label: 'x', value: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' (truncated) series: 'metric{x=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' (err-mimir-label-value-too-long). To adjust the related per-tenant limit, configure -validation.max-length-label-value, or contact your service administrator.\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "label-count-inclusive",
+    "Body": "",
+    "Sink": "d99e040eded5b9cb62d178bfd7bb79b09a011ca16266e5090b50165e93dd7518",
+    "Status": 200
+  },
+  {
+    "Name": "label-count",
+    "Body": "received a series whose number of labels exceeds the limit (actual: 31, limit: 30) series: 'metric{label_001=\"é\", label_002=\"é\", label_003=\"é\", label_004=\"é\", label_005=\"é\", label_006=\"é\", label_007=\"é\", label_008=\"é\", label_009=\"é\", label_010=\"é\", label_011=\"é\", label_012=\"é\", label_013=\"é\"…' (err-mimir-max-label-names-per-series). To adjust the related per-tenant limit, configure -validation.max-label-names-per-series, or contact your service administrator.\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "info-label-count",
+    "Body": "received an info series whose number of labels exceeds the limit (actual: 201, limit: 200) series: 'metric_info{label_001=\"é\", label_002=\"é\", label_003=\"é\", label_004=\"é\", label_005=\"é\", label_006=\"é\", label_007=\"é\", label_008=\"é\", label_009=\"é\", label_010=\"é\", label_011=\"é\", label_012=\"é\", label_01…' (err-mimir-max-label-names-per-info-series). To adjust the related per-tenant limit, configure -validation.max-label-names-per-info-series, or contact your service administrator.\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "duplicate",
+    "Body": "received a series with duplicate label name, label: 'b' series: 'metric{a=\"value\", b=\"first\", b=\"second\"}' (err-mimir-duplicate-label-names)\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "duplicate-metric-invalid-value",
+    "Body": "received a series with invalid value in label '__name__': '�' metric: 'metric' (err-mimir-label-value-invalid)\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "dropped-empty-duplicate",
+    "Body": "",
+    "Sink": "f314d4eba0920232ba5d3935763e4243d3777c105e575e986fb067f3600f7559",
+    "Status": 200
+  },
+  {
+    "Name": "canonical-name-length",
+    "Body": "series identity exceeds native part limit\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "future",
+    "Body": "received a sample whose timestamp is too far in the future, timestamp: 10600001 series: 'metric' (err-mimir-too-far-in-future). To adjust the related per-tenant limit, configure -validation.create-grace-period, or contact your service administrator.\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "timestamp-bound",
+    "Body": "sample timestamp outside native part bounds\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "timestamp-endpoints",
+    "Body": "",
+    "Sink": "e8fdecdc19d52c4f6e40465693f6d3564d5a56e0e8f7986f6643ce682c1f23f9",
+    "Status": 200
+  },
+  {
+    "Name": "second-series-and-first-error",
+    "Body": "received a series with duplicate label name, label: 'b' series: 'metric{a=\"value\", b=\"first\", b=\"second\"}' (err-mimir-duplicate-label-names)\n",
+    "Sink": "346a49988812db122e964ae2be98e1ffb0a43b8d7a6e3fe90d95b87ec58bdbfc",
+    "Status": 400
+  },
+  {
+    "Name": "bad-histogram-schema",
+    "Body": "received a native histogram sample with an invalid schema: 9 (err-mimir-invalid-native-histogram-schema)\n",
+    "Sink": "b0a4e0cda147199e84226f1f51a6a63a89068c4ac4cb485cd1aa414453b73a23",
+    "Status": 400
+  },
+  {
+    "Name": "noncanonical-wire",
+    "Body": "",
+    "Sink": "1ba5fa7b816339851180c206f644c1ba66d1531e26d41d888791d3faaafce550",
+    "Status": 200
+  },
+  {
+    "Name": "truncated-varint",
+    "Body": "unexpected EOF\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "truncated-length",
+    "Body": "unexpected EOF\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "wrong-series-wire-type",
+    "Body": "proto: wrong wireType = 0 for field Timeseries\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  },
+  {
+    "Name": "wrong-label-wire-type",
+    "Body": "proto: wrong wireType = 0 for field Name\n",
+    "Sink": "ad717c9c96f619dce3a7a42e14910cdf66613f3c2a4486bc85fb851bfd20ea3c",
+    "Status": 400
+  }
+]

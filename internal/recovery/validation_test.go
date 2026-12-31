@@ -37,7 +37,7 @@ func validateRecordsSerial(in *Index) error {
 }
 
 func TestParallelRecordValidationMatchesSerial(t *testing.T) {
-	const boundary = 256 * 1024
+	const boundary = 256
 	b := NewBuilder(nil)
 	var source []byte
 	batch := points.OnePoint("shared.metric", 1, 123)
@@ -96,7 +96,7 @@ func TestParallelRecordValidationMatchesSerial(t *testing.T) {
 			case "empty table":
 				in.recordCounts[0] = 0
 			}
-			fast, slow := in.validateRecords(), validateRecordsSerial(&in)
+			fast, slow := in.validateRecordsWithRangeSize(boundary), validateRecordsSerial(&in)
 			if (fast == nil) != (slow == nil) {
 				t.Fatalf("parallel %v != serial %v", fast, slow)
 			}

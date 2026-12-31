@@ -70,6 +70,7 @@ func TestDigestMutationProof(t *testing.T) {
 }
 
 func TestDigestMutationProofUnknownLegacyAbsence(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	source := filepath.Join(root, "legacy")
 	if err := os.Mkdir(source, 0700); err != nil {

@@ -10,8 +10,10 @@ import (
 )
 
 func TestCheckpointSourceRequiresCompletedUnchangedPull(t *testing.T) {
+	t.Parallel()
 	for _, damage := range []string{"none", "partial", "modified", "symlink", "missing-current", "duplicate"} {
 		t.Run(damage, func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			root, err := filepath.EvalSymlinks(root)
 			if err != nil {

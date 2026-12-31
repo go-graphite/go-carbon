@@ -187,6 +187,17 @@ DELETE and offloaded copying. Fill preserves existing destination values and
 rejects different retention/aggregation/XFF policies with HTTP 409. Replacement
 publishes a complete archive generation atomically.
 
+`POST /v1/delete` deletes up to 512 metrics in one atomic commit, the batch
+expiration uses, instead of one request and one commit per metric. The body is
+`{"metrics":[{"name":"a.b","version":"..."}]}`; `version` is optional and
+checked like `DELETE /metrics/{name}?version=`. The reply lists every name in
+request order with the status a single DELETE returns: 200, 403 without a
+`delete` grant for that name, 404, 409 for a version or concurrent-write
+conflict, or 500. It counts as a transfer against `max-transfers` and answers
+HTTP 429 with `Retry-After` under the pressure that pauses transfers: a write
+stall, L0 near stop-writes or `transfer-max-compaction-debt`. Older binaries
+answer 404 for the path, so clients fall back to per-metric DELETE.
+
 JWT tokens use the existing `X-Buckyd-Authorization` header, HMAC shared secret,
 namespace patterns and `read`, `update`, `replace`, `delete` operation grants.
 An empty secret-file setting disables authentication, matching standalone
@@ -267,13 +278,14 @@ authentication, offload and revision-token protocol. go-carbon retains the root
 go-whisper library for classic files and transfer format helpers. Buckytools is a
 separate client executable; go-carbon does not import or require that module.
 
-The format marker is `CHUNKSTORE`, containing `go-carbon-chunks-v2`. Opening a
-legacy or unknown nonempty directory is rejected before opening Pebble. A v1
-store is upgraded in place before v2 records are written; older binaries reject
-the upgraded store, even when expiration is disabled. A migration from an
-unrelated legacy store must use separate stores and buckyd; there is no in-place
-conversion. New store directories, their newly created ancestors and the marker
+New stores with `store-encoding = "legacy"` use `go-carbon-chunks-v2` in
+`CHUNKSTORE`. A v1 store is upgraded in place before v2 records are written.
+Older binaries reject the upgraded store even when expiration is disabled.
+Unknown markers and nonempty directories without a marker are rejected before
+opening Pebble. Migrate an unrelated legacy store using separate stores and
+buckyd. New store directories, their newly created ancestors and the marker
 are synced.
+[Current layout markers and compatibility](pebble-storage/data-layout.md#format-marker).
 Pebble v1.1.5 terminates the process on WAL-sync failure. The test suite checks
 this fail-stop behavior for synchronous and periodic sync, plus recovery of
 previously synced writes. Periodic-sync tests also discard unsynced filesystem

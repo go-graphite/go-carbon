@@ -168,8 +168,12 @@ func oracleScenarios(short bool) []oracleScenario {
 	return out
 }
 
+// A replay crosses midnight and wraps the short-retention archives. History
+// is still seeded past a complete base ring for every schema.
+const oracleReplayDuration = 6 * 3600
+
 // runOracleScenario wraps the base archive, seeds one full replay with a
-// future point, then replays a day of the emitter. It returns the number of
+// future point, then replays the emitter. It returns the number of
 // updates after which any fetch differed from classic whisper.
 func runOracleScenario(t testing.TB, db *store.Store, name string, sc oracleScenario, seed int64, report func(step int, mismatch string)) (updates, mismatched, slots int) {
 	oracleNow = 1_700_000_000
@@ -195,7 +199,7 @@ func runOracleScenario(t testing.TB, db *store.Store, name string, sc oracleScen
 		}
 		o.update(min(ts+chunk, start), pts, maintenance)
 	}
-	flushAt, batches := sc.e.batches(rng, start)
+	flushAt, batches := sc.e.batchesFor(rng, start, oracleReplayDuration)
 	for i, b := range batches {
 		if i == 3 && os.Getenv("OVERLAP_ORACLE_SEED") != "0" {
 			b = append(b, store.Point{Timestamp: int64(flushAt[i] + 30), Value: 5})

@@ -129,7 +129,7 @@ func partSyncMain(args []string) error {
 		if *target == "" {
 			return errors.New("--part-from requires --part-target")
 		}
-		result, e := receivePartSnapshot(context.Background(), http.DefaultClient, *from, token, *target, *streams)
+		result, e := receiveCanonicalSnapshot(context.Background(), http.DefaultClient, *from, token, *target, *streams)
 		if e != nil {
 			return e
 		}
@@ -189,7 +189,7 @@ func partSnapshotHandler(dir string, s v2core.PartSnapshot, token string) http.H
 	})
 }
 
-type partCopyResult struct {
+type canonicalPartCopyResult struct {
 	Parts   int
 	Skipped int
 	Bytes   int64
@@ -197,7 +197,7 @@ type partCopyResult struct {
 	GBps    float64
 }
 
-func partGet(ctx context.Context, client *http.Client, base, path, token string) (*http.Response, error) {
+func canonicalPartGet(ctx context.Context, client *http.Client, base, path, token string) (*http.Response, error) {
 	req, e := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+path, nil)
 	if e != nil {
 		return nil, e
@@ -216,7 +216,7 @@ func partGet(ctx context.Context, client *http.Client, base, path, token string)
 	return resp, nil
 }
 
-func receivePartSnapshot(ctx context.Context, client *http.Client, base, token, dir string, streams int) (out partCopyResult, err error) {
+func receiveCanonicalSnapshot(ctx context.Context, client *http.Client, base, token, dir string, streams int) (out canonicalPartCopyResult, err error) {
 	if streams < 1 || streams > 64 {
 		return out, errors.New("part streams must be 1..64")
 	}
@@ -236,7 +236,7 @@ func receivePartSnapshot(ctx context.Context, client *http.Client, base, token, 
 		return out, errors.New("part repository is already in use")
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	resp, err := partGet(ctx, client, base, "/snapshot.json", token)
+	resp, err := canonicalPartGet(ctx, client, base, "/snapshot.json", token)
 	if err != nil {
 		return out, err
 	}
@@ -350,7 +350,7 @@ func receiveOnePart(ctx context.Context, client *http.Client, base, token, dir s
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return false, 0, e
 	}
-	resp, e := partGet(ctx, client, base, "/parts/"+p.ID, token)
+	resp, e := canonicalPartGet(ctx, client, base, "/parts/"+p.ID, token)
 	if e != nil {
 		return false, 0, e
 	}

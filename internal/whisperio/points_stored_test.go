@@ -9,7 +9,7 @@ import (
 )
 
 func TestColdPackStoredPointsRecomputation(t *testing.T) {
-	db, err := store.Open(t.TempDir(), coldOptions(&ContinuationCodec{}))
+	db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(&ContinuationCodec{}))
 	if err != nil {
 		t.Fatal(err)
 	}

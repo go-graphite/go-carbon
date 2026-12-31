@@ -8,8 +8,16 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
+// Keep byte admission compatible with caches that predate direct stream hints.
+// The optional weak backlink is lookup bookkeeping, excluded from the admission
+// estimate just like allocator size-class rounding. Its real allocation cost is
+// separate from this stable charge.
+// Include alignment padding: atomic fields keep item eight-byte aligned on 32-bit.
+const streamItemHintBytes = (unsafe.Sizeof(item{}.streamSeries) + unsafe.Alignof(item{}) - 1) / unsafe.Alignof(item{}) * unsafe.Alignof(item{})
+const chargedItemBytes = int64(unsafe.Sizeof(item{}) - streamItemHintBytes)
+
 func (it *item) memoryBytes() int64 {
-	return int64(unsafe.Sizeof(item{})) + it.extraMemory() + int64(len(it.Metric)+cap(it.compact.buf))
+	return chargedItemBytes + it.extraMemory() + int64(len(it.Metric)+cap(it.compact.buf))
 }
 
 func (it *item) extraMemory() int64 {
@@ -22,7 +30,7 @@ func (it *item) extraMemory() int64 {
 func flightMemory(p *points.Points) int64 {
 	// Staging may retain the popped item until its log batch is consumed.
 	// Conservatively charge it along with the newly detached Points header.
-	return int64(unsafe.Sizeof(item{})) + int64(unsafe.Sizeof(points.Points{})) + int64(len(p.Metric)) + int64(cap(p.Data))*int64(unsafe.Sizeof(points.Point{}))
+	return chargedItemBytes + int64(unsafe.Sizeof(points.Points{})) + int64(len(p.Metric)) + int64(cap(p.Data))*int64(unsafe.Sizeof(points.Point{}))
 }
 
 // memoryBytes estimates owned allocations under the shard lock. Map overhead
@@ -30,7 +38,7 @@ func flightMemory(p *points.Points) int64 {
 // are not known here. Names shared by an in-flight and queued batch may overlap.
 func (s *Shard) memoryBytes() int64 {
 	return int64(unsafe.Sizeof(Shard{})) + s.items.bytes + s.inFlightBytes + s.writeout.memoryBytes() +
-		int64(cap(s.items.slots))*int64(unsafe.Sizeof(itemSlot{})) + int64(cap(s.items.control)) +
+		s.items.tableBytes() +
 		int64(cap(s.notConfirmed))*8 + int64(cap(s.sparseLast))*4 +
 		int64(cap(s.claimData))*int64(unsafe.Sizeof(points.Point{})) +
 		int64(cap(s.claimEncoded)) +
@@ -95,6 +103,8 @@ func (c *Cache) queueMemory() int64 {
 
 // EstimatedBytes accounts for queued names, items, buffer capacities and indexes,
 // in-flight batches, input-log tracking/buffers, sparse tables and queue scratch.
+// Direct stream-hint bookkeeping and allocator size-class rounding are excluded
+// to preserve the byte-admission estimate across lookup implementations.
 // It visits shards, not metrics. Pending recovery's mapped files and the input
 // log encoder's own buffers are outside the cache's ownership. Shard totals are
 // published at allocation changes; sampling never waits for a shard lock.
@@ -120,4 +130,13 @@ func (c *Cache) PointBytes() int64 {
 
 func (c *Cache) bytePressure(s *cacheSettings) bool {
 	return s.maxBytes > 0 && c.stat.bytes.Load()+c.queueMemory() > s.maxBytes/4*3
+}
+
+// Both tables belong to the cache while a bounded rebuild is in progress.
+func (m *itemMap) tableBytes() int64 {
+	n := int64(cap(m.slots))*int64(unsafe.Sizeof(itemSlot{})) + int64(cap(m.control))
+	if m.rebuilding != nil {
+		n += int64(unsafe.Sizeof(itemMap{})) + m.rebuilding.tableBytes()
+	}
+	return n
 }

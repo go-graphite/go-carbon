@@ -27,6 +27,7 @@ func (kv *exportCountingIO) Visit(prefix []byte, fn func([]byte, []byte) error) 
 }
 
 func TestNativeExportCoalescedDifferential(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	clock := func() time.Time { return time.Unix(30000, 0) }
 	codec := &ContinuationCodec{}

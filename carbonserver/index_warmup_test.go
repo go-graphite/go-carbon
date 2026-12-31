@@ -94,6 +94,11 @@ func TestWarmupBeforeListenAndScanAfterRestore(t *testing.T) {
 	if err := l.Listen("127.0.0.1:0"); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := l.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
 	url := "http://" + l.tcpListener.Addr().String() + "/metrics/find/?query=namespace.*&format=json"
 	for {
 		res, err := http.Get(url)

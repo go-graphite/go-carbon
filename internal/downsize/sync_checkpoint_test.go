@@ -241,6 +241,7 @@ func TestSyncCheckpointScale160Million(t *testing.T) {
 }
 
 func TestSyncCheckpointOptionChangesUseJournal(t *testing.T) {
+	t.Parallel()
 	j, s := checkpointFixture(t)
 	s.startVerificationCheckpoint()
 	path, identity := j.file.Name(), j.checkpoint.Identity
@@ -257,6 +258,7 @@ func TestSyncCheckpointOptionChangesUseJournal(t *testing.T) {
 }
 
 func TestSyncCheckpointDoesNotSealFailedCopies(t *testing.T) {
+	t.Parallel()
 	j, s := checkpointFixture(t)
 	defer j.close()
 	s.sum.residual = []syncResidual{{syncHole: syncHole{Name: "a"}, Reason: "copy_failed"}}

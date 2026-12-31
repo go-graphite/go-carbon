@@ -42,9 +42,22 @@ func addReadyGap(t *testing.T, path, name string, from, until int64, open bool) 
 	}
 }
 
+const gapfillFixtureNames = 11
+
+func newGapfillFixture(t *testing.T) (*readyFixture, syncOptions, syncReadyOptions) {
+	t.Helper()
+	f, o, r := newReadyFixture(t, gapfillFixtureNames)
+	// Keep three discovery pages and three copy batches, with different
+	// boundaries and a short final page and batch. The separate sampling
+	// test exercises the 100-candidate cap with uneven inventory lines.
+	f.listPageSize = 5
+	o.batch = 4
+	return f, o, r
+}
+
 func TestReadyGapfillClosedAlongsideOpen(t *testing.T) {
 	t.Parallel()
-	f, o, r := newReadyFixture(t, 110)
+	f, o, r := newGapfillFixture(t)
 	w := syncRange{"closed", syncTestNow - 3*3600, syncTestNow - 3600}
 	name := "metric.001"
 	delete(f.store(syncT).points[name][3600], w.From)
@@ -76,7 +89,7 @@ func TestReadyGapfillClosedAlongsideOpen(t *testing.T) {
 	if err := json.Unmarshal(data, &receipt); err != nil {
 		t.Fatal(err)
 	}
-	if !receipt.Complete || receipt.Names != 110 || len(receipt.Sources) != 3 || len(receipt.Samples) == 0 {
+	if !receipt.Complete || receipt.Names != gapfillFixtureNames || len(receipt.Sources) != 3 || len(receipt.Samples) == 0 {
 		t.Fatalf("bad receipt names=%d sources=%d samples=%d complete=%v", receipt.Names, len(receipt.Sources), len(receipt.Samples), receipt.Complete)
 	}
 	before := len(f.copies)
@@ -114,7 +127,10 @@ func (f *interruptedGapfill) CopyWindow(ctx context.Context, source, target stri
 
 func TestReadyGapfillInterruptedWindowKeepsReceipts(t *testing.T) {
 	t.Parallel()
-	base, o, r := newReadyFixture(t, 110)
+	// This case needs a complete first receipt and an interrupted second
+	// window. The other gapfill cases exercise longer discovery and copy runs.
+	base, o, r := newReadyFixture(t, 3)
+	base.listPageSize, o.batch = 2, 2
 	first, second := syncTestNow-8*3600, syncTestNow-4*3600
 	delete(base.store(syncT).points["metric.000"][3600], first)
 	delete(base.store(syncT).points["metric.000"][3600], second)
@@ -198,7 +214,7 @@ func TestGapfillSamplesAllRetentionsAndResume(t *testing.T) {
 
 func TestGapfillDistinctSampleCandidates(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "union.tsv")
+	path := filepath.Join(unsyncedStateDir(t), "union.tsv")
 	var lines strings.Builder
 	for i := range 110 {
 		name := fmt.Sprintf("m%03d", i)
@@ -218,7 +234,7 @@ func TestGapfillDistinctSampleCandidates(t *testing.T) {
 
 func TestReadyGapfillDifferentialPointBits(t *testing.T) {
 	t.Parallel()
-	f, o, r := newReadyFixture(t, 110)
+	f, o, r := newGapfillFixture(t)
 	from := syncTestNow - 3*3600
 	values := []float64{0, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64, 1.125, -42.25}
 	for i, v := range values {
@@ -272,7 +288,8 @@ func (f *sampleInterruptedGapfill) Digest(ctx context.Context, store string, nam
 	return f.readyFixture.Digest(ctx, store, names, from, until)
 }
 func TestReadyGapfillResumeSamplesWithoutVerification(t *testing.T) {
-	base, o, r := newReadyFixture(t, 110)
+	t.Parallel()
+	base, o, r := newGapfillFixture(t)
 	f := &sampleInterruptedGapfill{readyFixture: base, state: o.state, fail: true}
 	r.proofBlock = writeReadyBlock(t, o, r, false)
 	addReadyGap(t, r.proofBlock, "closed", syncTestNow-3*3600, syncTestNow-3600, false)
@@ -299,7 +316,7 @@ func TestReadyGapfillResumeSamplesWithoutVerification(t *testing.T) {
 
 func TestReadyGapfillSelectionLeavesOtherClosedPending(t *testing.T) {
 	t.Parallel()
-	f, o, r := newReadyFixture(t, 110)
+	f, o, r := newGapfillFixture(t)
 	r.proofBlock = writeReadyBlock(t, o, r, false)
 	addReadyGap(t, r.proofBlock, "selected", syncTestNow-3*3600, syncTestNow-2*3600, false)
 	addReadyGap(t, r.proofBlock, "pending", syncTestNow-2*3600, syncTestNow-3600, false)
@@ -332,7 +349,7 @@ func TestGapfillNativePointBitsAndResume(t *testing.T) {
 	defer donor.Close()
 	survivor := httptest.NewServer(nativeControllerService(t, target))
 	defer survivor.Close()
-	o := syncOptions{state: t.TempDir(), to: survivor.URL, from: []string{donor.URL}, batch: 1, streams: 1,
+	o := syncOptions{state: unsyncedStateDir(t), to: survivor.URL, from: []string{donor.URL}, batch: 1, streams: 1,
 		windows: syncRanges{{Name: "gap", From: testMetricNow - 10, Until: testMetricNow}}, now: func() time.Time { return time.Unix(testMetricNow, 0) }}
 	j, err := openSyncJournal(filepath.Join(o.state, "sync.jsonl"), mustGapfillSyncIdentity(o), syncCheckpointOptions(o))
 	if err != nil {

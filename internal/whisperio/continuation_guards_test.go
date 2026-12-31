@@ -18,7 +18,7 @@ func TestContinuationNewMetricFormatAndMutationGuards(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Unix(1792432631, 0)
 	options := store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, Now: func() time.Time { return now }}
-	db, err := openTestStore(dir, options)
+	db, err := openMemoryTestStore(t, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,14 +76,14 @@ func TestContinuationNewMetricFormatAndMutationGuards(t *testing.T) {
 	}
 	db = nil
 	for _, wrong := range []store.Options{{ExactBlocks: true}, {}} {
-		if s, err := openTestStore(dir, wrong); !errors.Is(err, store.ErrFormat) {
+		if s, err := openMemoryTestStore(t, dir, wrong); !errors.Is(err, store.ErrFormat) {
 			if s != nil {
 				_ = s.Close()
 			}
 			t.Fatalf("accepted v6 without codec: %v", err)
 		}
 	}
-	db, err = openTestStore(dir, options)
+	db, err = openMemoryTestStore(t, dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestContinuationClassicSourceKeepsCircularSlots(t *testing.T) {
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err := openTestStore(filepath.Join(root, "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, IncrementalSource: source, Now: clock})
+	db, err := openMemoryTestStore(t, filepath.Join(root, "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, IncrementalSource: source, Now: clock})
 	if err != nil {
 		t.Fatal(err)
 	}

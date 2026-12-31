@@ -33,8 +33,10 @@ func (io switchableBucketsIO) TimeBuckets() bool { return *io.buckets }
 // must belong to a live block that its descriptor places in that bucket. The
 // store starts in v6 and switches to v7 halfway, as an upgraded store does.
 func TestContinuationTimeBucketsMatchSource(t *testing.T) {
+	t.Parallel()
 	for _, upgrade := range []bool{false, true} {
 		t.Run(fmt.Sprintf("upgrade=%v", upgrade), func(t *testing.T) {
+			t.Parallel()
 			const base = int64(1792432800)
 			now := time.Unix(base, 0)
 			clock := func() time.Time { return now }
@@ -47,9 +49,11 @@ func TestContinuationTimeBucketsMatchSource(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := src.Close(); err != nil {
-				t.Fatal(err)
-			}
+			defer func() {
+				if src != nil {
+					src.Close()
+				}
+			}()
 			buckets := !upgrade
 			kv := switchableBucketsIO{mapContinuationIO{}, &buckets}
 			fs := newContinuationFiles(kv, false).withClock(clock)
@@ -74,19 +78,20 @@ func TestContinuationTimeBucketsMatchSource(t *testing.T) {
 					// A late point rewrites an older block out of order.
 					points = append(points, &whisper.TimeSeriesPoint{Time: int(now.Unix()) - 5*3600 - 60, Value: float64(round)})
 				}
-				for _, target := range []struct {
-					fs   whisper.StorageFileSystem
-					path string
-				}{{nil, path}, {fs, ""}} {
-					name := target.path
-					if target.fs != nil {
-						fs = newContinuationFiles(kv, false).withClock(clock)
-						target.fs, name = fs, fs.main()
-					}
-					w, err := whisper.OpenWithOptions(name, options(target.fs))
+				if src == nil {
+					src, err = whisper.OpenWithOptions(path, options(nil))
 					if err != nil {
 						t.Fatal(err)
 					}
+				}
+				// Keep the disk oracle open between daily readbacks. The
+				// continuation still reloads its committed image every hour.
+				fs = newContinuationFiles(kv, false).withClock(clock)
+				dst, err := whisper.OpenWithOptions(fs.main(), options(fs))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, w := range []*whisper.Whisper{src, dst} {
 					if err := w.UpdateMany(points); err != nil {
 						t.Fatalf("round %d: %v", round, err)
 					}
@@ -95,14 +100,18 @@ func TestContinuationTimeBucketsMatchSource(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					if err := w.Close(); err != nil {
+				}
+				if err := dst.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if err := fs.flush(); err != nil {
+					t.Fatal(err)
+				}
+				if round%24 == 0 || round%97 == 0 || round == rounds {
+					if err := src.Close(); err != nil {
 						t.Fatal(err)
 					}
-					if target.fs != nil {
-						if err := fs.flush(); err != nil {
-							t.Fatal(err)
-						}
-					}
+					src = nil
 				}
 				if round%24 == 0 || round == rounds {
 					sameFetches(t, path, kv, clock, options, round)

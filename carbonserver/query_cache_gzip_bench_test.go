@@ -126,9 +126,10 @@ func BenchmarkQueryCacheRender(b *testing.B) {
 					setQueryCacheCompression(b, listener, compression)
 					if !hit {
 						// Entries are sized larger than the cache, so each
-						// is evicted as soon as it is stored.
+						// is evicted as soon as it is stored. The size must
+						// fit in a 32-bit int.
 						sizes := &cacheEntrySizes{}
-						sizes.add(1 << 40)
+						sizes.add(1 << 30)
 						listener.queryCache = expireCache{ec: expirecache.New(1), sizes: sizes}
 					}
 					b.SetBytes(render(b))

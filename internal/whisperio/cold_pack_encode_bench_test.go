@@ -26,13 +26,14 @@ func TestColdPackEncodeThroughput(t *testing.T) {
 		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
 			t.Fatal(err)
 		}
-		return (u.Utime.Sec+u.Stime.Sec)*1e9 + int64(u.Utime.Usec+u.Stime.Usec)*1000
+		return u.Utime.Nano() + u.Stime.Nano()
 	}
 	for _, mode := range []string{"exact", "decimal"} {
 		for trial := range 3 {
 			const count = 12288
 			now := time.Unix(coldBase+count*60+3600, 0)
 			opts := coldOptions(&ContinuationCodec{ReuseBlockKeys: true})
+			opts.ColdPackPublicationNow = nil
 			opts.Now = func() time.Time { return now }
 			opts.CacheSize = 8 << 20
 			opts.MemTableSize = 8 << 20

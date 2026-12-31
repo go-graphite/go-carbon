@@ -18,6 +18,7 @@ package carbonserver
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -60,8 +61,12 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/hostcapacity"
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
+	promwire "github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
+	"github.com/go-graphite/go-carbon/internal/prompart"
 	"github.com/go-graphite/go-carbon/internal/whisperpath"
 	"github.com/go-graphite/go-carbon/points"
+	promapi "github.com/go-graphite/go-carbon/prom"
 	whisper "github.com/go-graphite/go-whisper"
 	grpcv2 "github.com/go-graphite/protocol/carbonapi_v2_grpc"
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
@@ -85,6 +90,8 @@ type metricStruct struct {
 	DetailsRequests                      uint64
 	CacheHit                             uint64
 	CacheMiss                            uint64
+	SnapshotAdmissionMemoHit             uint64
+	SnapshotAdmissionMemoMiss            uint64
 	CacheRequestsTotal                   uint64
 	CacheWorkTimeNS                      uint64
 	CacheWaitTimeFetchNS                 uint64
@@ -145,7 +152,11 @@ type QueryItem struct {
 	discoveryVersion int64
 	Data             atomic.Value
 	Flags            uint64 // DataIsAvailable or QueryIsPending
-	QueryFinished    chan struct{}
+	// QueryFinished is closed when the pending query stores or aborts. mu
+	// guards it together with the Flags transitions, so a waiter always waits
+	// on the channel of the query it saw pending.
+	QueryFinished chan struct{}
+	mu            sync.Mutex
 }
 
 // TODO merge with globs struct
@@ -208,32 +219,39 @@ func (q *QueryItem) FetchOrLock() (interface{}, bool) {
 		return d, true
 	}
 
-	ok := atomic.CompareAndSwapUint64(&q.Flags, 0, QueryIsPending)
-	if ok {
+	q.mu.Lock()
+	if atomic.CompareAndSwapUint64(&q.Flags, 0, QueryIsPending) {
 		// We are the leader now and will be fetching the data
+		q.mu.Unlock()
 		return nil, false
 	}
+	finished := q.QueryFinished
+	q.mu.Unlock()
 
-	select { //nolint:gosimple //skipcq: SCC-S1000
 	// TODO: Add timeout support
-	case <-q.QueryFinished:
-		break
-	}
+	<-finished
 
 	return q.Data.Load(), true
 }
 
+// StoreAbort wakes the requests waiting for the pending query without a
+// result and lets the next request run the query again.
 func (q *QueryItem) StoreAbort() {
-	oldChan := q.QueryFinished
+	q.mu.Lock()
+	finished := q.QueryFinished
 	q.QueryFinished = make(chan struct{})
-	close(oldChan)
 	atomic.StoreUint64(&q.Flags, 0)
+	q.mu.Unlock()
+	close(finished)
 }
 
 func (q *QueryItem) StoreAndUnlock(data interface{}) {
 	q.Data.Store(data)
+	q.mu.Lock()
+	finished := q.QueryFinished
 	atomic.StoreUint64(&q.Flags, DataIsAvailable)
-	close(q.QueryFinished)
+	q.mu.Unlock()
+	close(finished)
 }
 
 type expireCache struct {
@@ -286,9 +304,11 @@ func (q *expireCache) getQueryItem(k string, size uint64, expire int32, versions
 }
 
 type CarbonserverListener struct {
-	indexStopOnce   sync.Once
-	indexPaused     atomic.Bool
-	startupScanGate <-chan struct{}
+	nativeArchive      *nativeArchiveReader
+	indexStopOnce      sync.Once
+	indexPaused        atomic.Bool
+	startupScanGate    <-chan struct{}
+	promRangePublicKey string
 	grpcv2.UnimplementedCarbonV2Server
 	helper.Stoppable
 	cacheGet          func(key string) []points.Point
@@ -307,6 +327,8 @@ type CarbonserverListener struct {
 	scanTicker        *time.Ticker
 	forceScanChan     chan struct{}
 	indexWarmupDone   chan struct{}
+	quotaIndexReady   chan struct{}
+	quotaIndexOnce    sync.Once
 	indexWarmupOnce   sync.Once
 	indexWorkers      sync.WaitGroup
 	stopOnce          sync.Once
@@ -316,6 +338,12 @@ type CarbonserverListener struct {
 	stoppedAccepting  atomic.Bool
 	connStates        sync.Map // net.Conn -> http.ConnState, while open
 	grpcListener      *net.TCPListener
+	promParts         *prompart.Reader
+	promHistory       *prompart.HistoryReader
+	promRangeKey      ed25519.PrivateKey
+	promQueryLimits   promwire.QueryLimitPolicy
+	promSelectMemory  *selectmem.Budget
+	promCloseErr      error
 	httpServer        *http.Server
 	grpcServer        *grpc.Server
 	serverWG          sync.WaitGroup
@@ -325,6 +353,10 @@ type CarbonserverListener struct {
 	flock             bool
 	compressed        bool
 	removeEmptyFile   bool
+
+	promAuxiliaryEnabled bool
+	promAuxiliaryReader  promAuxiliaryReader
+	promOwnerAccounting  promOwnerAccounting
 
 	capacityReadLatency *hostcapacity.Latency
 
@@ -623,6 +655,7 @@ func NewCarbonserverListener(cacheGetFunc func(key string) []points.Point) *Carb
 	return &CarbonserverListener{
 		// Config variables
 		metrics:           &metricStruct{},
+		quotaIndexReady:   make(chan struct{}),
 		exitChan:          make(chan struct{}),
 		metricsAsCounters: false,
 		cacheGet:          cacheGetFunc,
@@ -956,7 +989,7 @@ func (listener *CarbonserverListener) isQuotaEnabled() bool {
 func (listener *CarbonserverListener) ShouldThrottleMetric(ps *points.Points, inCache bool) bool {
 	fidx := listener.CurrentFileIndex()
 	if fidx == nil || fidx.trieIdx == nil {
-		return false
+		return listener.isQuotaEnabled()
 	}
 
 	var throttled = fidx.trieIdx.throttle(ps, inCache)
@@ -1037,7 +1070,57 @@ func (listener *CarbonserverListener) CurrentFileIndex() *fileIndex {
 	return p.(*fileIndex)
 }
 
-func (listener *CarbonserverListener) UpdateFileIndex(fidx *fileIndex) { listener.fileIdx.Store(fidx) }
+func (listener *CarbonserverListener) UpdateFileIndex(fidx *fileIndex) {
+	if fidx != nil && fidx.trieIdx != nil && fidx.trieIdx.snapshot != nil {
+		if memo := fidx.trieIdx.snapshot.admissionMemo; memo != nil {
+			// Retired and current generations contribute to the same counters.
+			memo.metrics.CompareAndSwap(nil, listener.metrics)
+		}
+	}
+	listener.fileIdx.Store(fidx)
+	if fidx != nil && fidx.trieIdx != nil && listener.quotaIndexReady != nil {
+		listener.quotaIndexOnce.Do(func() { close(listener.quotaIndexReady) })
+	}
+}
+
+// WaitForQuotaIndex keeps live input/capture replay behind the first complete
+// quota accounting. Listen starts the updater first; raw input may spool while
+// it builds the index. A failed scan never turns unknown usage into zero usage.
+func (listener *CarbonserverListener) WaitForQuotaIndex() error {
+	if !listener.isQuotaEnabled() {
+		return nil
+	}
+	if !listener.trieIndex || listener.getMetricIndexStore() == nil && listener.scanFrequency == 0 {
+		return fmt.Errorf("quota enforcement requires an active trie index updater")
+	}
+	select {
+	case <-listener.quotaIndexReady:
+		return nil
+	case <-listener.exitChan:
+		return fmt.Errorf("quota index initialization stopped")
+	}
+}
+
+// ShouldThrottleCreation enforces storage limits for raw restart input.
+// Accepted history uses separate recovery sources and never calls this hook.
+// Throughput windows continue to account live input through the ordinary hook.
+func (listener *CarbonserverListener) ShouldThrottleCreation(ps *points.Points, inCache bool) bool {
+	fidx := listener.CurrentFileIndex()
+	if fidx == nil || fidx.trieIdx == nil {
+		return listener.isQuotaEnabled()
+	}
+	if inCache {
+		return false
+	}
+	ti := fidx.trieIdx
+	if _, isNew := ti.metricPath(ps.Metric, nil); !isNew {
+		return false
+	}
+	dirs, isNew := ti.metricDirs(ps)
+	// Replay time is unrelated to arrival time: do not charge throughput or
+	// the creates-per-second limiter again when a durable source is replayed.
+	return isNew && ti.throttleUsage(ps, dirs)
+}
 
 // skipcq: RVV-A0005
 func (listener *CarbonserverListener) UpdateMetricsAccessTimes(metrics map[string]int64, initial bool) {
@@ -1285,8 +1368,8 @@ func (listener *CarbonserverListener) statKnownMetrics(knownMetricsStatTicker <-
 	atomic.StoreUint64(&listener.metrics.TrieNodes, uint64(count))
 	atomic.StoreUint64(&listener.metrics.TrieFiles, uint64(files))
 	atomic.StoreUint64(&listener.metrics.TrieDirs, uint64(dirs))
-	atomic.StoreUint64(&listener.metrics.ThrottledCreates, fidx.trieIdx.throttledCreates) // throttled per minute
-	atomic.AddUint64(&fidx.trieIdx.throttledCreates, -fidx.trieIdx.throttledCreates)
+	atomic.StoreUint64(&listener.metrics.ThrottledCreates, fidx.trieIdx.throttledCreates.Load()) // throttled per minute
+	fidx.trieIdx.throttledCreates.Add(-fidx.trieIdx.throttledCreates.Load())
 	atomic.StoreUint64(&listener.metrics.MaxCreatesPerSecond, uint64(listener.maxCreatesPerSecond))
 	// set using the indexed files, instead of returning on-disk files.
 	//
@@ -1343,8 +1426,8 @@ func (listener *CarbonserverListener) refreshIndexQuotaAndUsageLocked(fidx *file
 
 	quotaTime := uint64(time.Since(quotaStart))
 	atomic.StoreUint64(&listener.metrics.QuotaApplyTimeNs, quotaTime)
-	atomic.StoreUint64(&listener.metrics.ThrottledCreates, fidx.trieIdx.throttledCreates) // throttled per minute
-	atomic.AddUint64(&fidx.trieIdx.throttledCreates, -fidx.trieIdx.throttledCreates)
+	atomic.StoreUint64(&listener.metrics.ThrottledCreates, fidx.trieIdx.throttledCreates.Load()) // throttled per minute
+	fidx.trieIdx.throttledCreates.Add(-fidx.trieIdx.throttledCreates.Load())
 	atomic.StoreUint64(&listener.metrics.MaxCreatesPerSecond, uint64(listener.maxCreatesPerSecond))
 
 	usageStart := time.Now()
@@ -1993,6 +2076,7 @@ func (u *fileListUpdate) publish(dir string, quotaAndUsageStatTicker <-chan time
 	if !ok {
 		return u.readFromCache
 	}
+	u.addNativeQuotaMetrics()
 	fileScanRuntime := time.Since(u.started)
 	if u.trieIdx != nil && u.trieIdx.snapshot != nil {
 		u.metricsKnown = u.trieIdx.snapshot.manifest.Records + uint64(u.trieIdx.getFileCount())
@@ -2159,6 +2243,12 @@ func (listener *CarbonserverListener) expandGlobs(ctx context.Context, query str
 		return
 	}
 
+	files, leafs, err := listener.matchClassicTrigram(query, logger)
+	matchedCount = len(files)
+	resultCh <- &ExpandedGlobResponse{query, files, leafs, nil, 0, err}
+}
+
+func (listener *CarbonserverListener) matchClassicTrigram(query string, logger *zap.Logger) ([]string, []bool, error) {
 	useGlob := listener.shouldUseFilesystemGlob(query)
 	logger = logger.With(zap.Bool("use_glob", useGlob))
 
@@ -2173,14 +2263,11 @@ func (listener *CarbonserverListener) expandGlobs(ctx context.Context, query str
 
 	globs, err := listener.globPatterns(query, logger)
 	if err != nil {
-		resultCh <- &ExpandedGlobResponse{query, nil, nil, nil, 0, err}
-		return
+		return nil, nil, err
 	}
 	files := listener.expandGlobFiles(globs, useGlob)
 	files, leafs := listener.normalizeGlobFiles(files)
-
-	matchedCount = len(files)
-	resultCh <- &ExpandedGlobResponse{query, files, leafs, nil, 0, nil}
+	return files, leafs, nil
 }
 
 func (listener *CarbonserverListener) globPatterns(query string, logger *zap.Logger) ([]string, error) {
@@ -2391,6 +2478,8 @@ func (listener *CarbonserverListener) Stat(send helper.StatCallback) {
 	sender("details_requests", &listener.metrics.DetailsRequests, send)
 	sender("cache_hit", &listener.metrics.CacheHit, send)
 	sender("cache_miss", &listener.metrics.CacheMiss, send)
+	sender("snapshot_admission_memo_hit", &listener.metrics.SnapshotAdmissionMemoHit, send)
+	sender("snapshot_admission_memo_miss", &listener.metrics.SnapshotAdmissionMemoMiss, send)
 	sender("cache_work_time_ns", &listener.metrics.CacheWorkTimeNS, send)
 	sender("cache_wait_time_fetch_ns", &listener.metrics.CacheWaitTimeFetchNS, send)
 	sender("cache_requests", &listener.metrics.CacheRequestsTotal, send)
@@ -2534,6 +2623,12 @@ func (listener *CarbonserverListener) Stop() error {
 			}
 		}
 		listener.serverWG.Wait()
+		if listener.promParts != nil {
+			listener.promCloseErr = listener.promParts.Close()
+		}
+		if listener.promHistory != nil {
+			listener.promCloseErr = errors.Join(listener.promCloseErr, listener.promHistory.Close())
+		}
 		if listener.getMetricStore() != nil {
 			listener.stopSharedStoreRequests(30 * time.Second)
 		}
@@ -2547,7 +2642,7 @@ func (listener *CarbonserverListener) Stop() error {
 			listener.grpcListener.Close()
 		}
 	})
-	return nil
+	return listener.promCloseErr
 }
 
 func removeDirectory(dir string) error {
@@ -2723,8 +2818,10 @@ func (listener *CarbonserverListener) Listen(listen string) error {
 		zap.String("scanFrequency", listener.scanFrequency.String()),
 	)
 
-	listener.startIndexUpdater()
-	listener.initializeCaches()
+	if !listener.hasPromSource() {
+		listener.startIndexUpdater()
+		listener.initializeCaches()
+	}
 
 	carbonserverMux := listener.newHTTPMux()
 
@@ -2784,13 +2881,15 @@ func (listener *CarbonserverListener) Listen(listen string) error {
 		}
 	}
 
-	// cache cleaners
-	go listener.queryCache.ec.StoppableApproximateCleaner(10*time.Second, listener.exitChan)
-	if listener.findCacheEnabled {
-		go listener.findCache.ec.StoppableApproximateCleaner(60*time.Second, listener.exitChan)
-	}
-	if listener.globCacheEnabled {
-		go listener.globCache.ec.StoppableApproximateCleaner(60*time.Second, listener.exitChan)
+	if !listener.hasPromSource() {
+		// cache cleaners
+		go listener.queryCache.ec.StoppableApproximateCleaner(10*time.Second, listener.exitChan)
+		if listener.findCacheEnabled {
+			go listener.findCache.ec.StoppableApproximateCleaner(60*time.Second, listener.exitChan)
+		}
+		if listener.globCacheEnabled {
+			go listener.globCache.ec.StoppableApproximateCleaner(60*time.Second, listener.exitChan)
+		}
 	}
 
 	srv := &http.Server{
@@ -2889,6 +2988,19 @@ func (listener *CarbonserverListener) startIndexUpdater() {
 
 func (listener *CarbonserverListener) newHTTPMux() *http.ServeMux {
 	mux := http.NewServeMux()
+	if listener.hasPromSource() {
+		listener.registerPromSelect(mux, listener.promSource)
+		mux.HandleFunc(promCachePath, listener.promCacheValidate)
+		mux.HandleFunc("GET "+promapi.SelectCapabilitiesPath, listener.promSelectCapabilitiesHandler)
+		if listener.promAuxiliaryEnabled {
+			listener.registerPromAuxiliary(mux)
+		}
+		if listener.promOwnerAccounting != nil {
+			listener.registerPromOwnerAccounting(mux)
+		}
+		mux.HandleFunc("GET /ready", listener.promReady)
+		return mux
+	}
 	wrap := func(handler http.HandlerFunc, codes []uint64) http.HandlerFunc {
 		return httputil.TrackConnections(httputil.TimeHandler(TraceHandler(listener.rateLimitRequest(handler), statusCodes["combined"], codes, listener.prometheus.request), listener.bucketRequestTimesHTTP))
 	}

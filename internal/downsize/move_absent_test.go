@@ -137,7 +137,7 @@ func TestAbsentSourceBoundsPersistAcrossResume(t *testing.T) {
 				w.WriteHeader(404)
 			}))
 			defer server.Close()
-			path := filepath.Join(t.TempDir(), "state")
+			path := filepath.Join(unsyncedStateDir(t), "state")
 			j, err := openJournal(path, "plan")
 			if err != nil {
 				t.Fatal(err)
@@ -177,7 +177,7 @@ func TestAbsentSourceOtherErrorsAreFatal(t *testing.T) {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(status) }))
 			defer server.Close()
-			j, err := openJournal(filepath.Join(t.TempDir(), "state"), "plan")
+			j, err := openJournal(filepath.Join(unsyncedStateDir(t), "state"), "plan")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -208,7 +208,7 @@ func TestSingleAbsentSourceCompletesRange(t *testing.T) {
 		w.WriteHeader(404)
 	}))
 	defer server.Close()
-	j, err := openJournal(filepath.Join(t.TempDir(), "state"), "plan")
+	j, err := openJournal(filepath.Join(unsyncedStateDir(t), "state"), "plan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestAbsentSourceRequiresFreshCatalogProof(t *testing.T) {
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer server.Close()
-			j, err := openJournal(filepath.Join(t.TempDir(), "state"), "plan")
+			j, err := openJournal(filepath.Join(unsyncedStateDir(t), "state"), "plan")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -324,7 +324,7 @@ func TestAbsentSourceRecreatedBetweenHeadAndCatalog(t *testing.T) {
 		_, _ = w.Write([]byte(`["recreated"]`))
 	}))
 	defer server.Close()
-	j, err := openJournal(filepath.Join(t.TempDir(), "state"), "plan")
+	j, err := openJournal(filepath.Join(unsyncedStateDir(t), "state"), "plan")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,7 +361,7 @@ func TestAbsentSourceRejectsRedirectsAndPresentHead(t *testing.T) {
 				http.Redirect(w, r, "/redirected", http.StatusFound)
 			}))
 			defer server.Close()
-			j, err := openJournal(filepath.Join(t.TempDir(), "state"), "plan")
+			j, err := openJournal(filepath.Join(unsyncedStateDir(t), "state"), "plan")
 			if err != nil {
 				t.Fatal(err)
 			}

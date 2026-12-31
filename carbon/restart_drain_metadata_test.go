@@ -2,7 +2,10 @@ package carbon
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/cache"
@@ -11,6 +14,61 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/lomik/zapwriter"
 )
+
+func TestOrderedRestoreLogsSlowDrainOnce(t *testing.T) {
+	defer zapwriter.Test()()
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		app := New("")
+		app.Config = NewConfig()
+		app.Config.Dump.Path = dir
+		app.Persister = &persister.Whisper{}
+		core := cache.New()
+		defer core.Stop()
+		core.AddRecovered(points.OnePoint("private.metric", 1, 1))
+		batch, ok := core.PopNotConfirmed("private.metric")
+		if !ok {
+			t.Fatal("missing in-flight write")
+		}
+		done := make(chan struct{})
+		go func() {
+			app.restoreBeforeReceivers(core)
+			close(done)
+		}()
+		defer func() {
+			core.Confirm(batch)
+			<-done
+		}()
+
+		const message = "waiting for dump replay drain"
+		synctest.Wait()
+		time.Sleep(4 * time.Second)
+		if log := zapwriter.TestString(); strings.Contains(log, message) {
+			t.Fatalf("logged before the slow drain threshold: %s", log)
+		}
+		time.Sleep(8 * time.Second)
+		synctest.Wait()
+		log := zapwriter.TestString()
+		if strings.Count(log, message) != 1 || strings.Contains(log, "private.metric") {
+			t.Fatalf("want one queue diagnostic for an unconfirmed write: %s", log)
+		}
+		_, fields, _ := strings.Cut(log, message+" ")
+		fields, _, _ = strings.Cut(fields, "\n")
+		var report struct {
+			Queue       string `json:"queue"`
+			Unconfirmed int    `json:"unconfirmed"`
+		}
+		if err := json.Unmarshal([]byte(fields), &report); err != nil || report.Unconfirmed != 1 ||
+			!strings.HasPrefix(report.Queue, "planned=0 retained=0 ") {
+			t.Fatalf("unexpected drain diagnostic %s: %v", fields, err)
+		}
+		select {
+		case <-done:
+			t.Fatal("restore finished before the in-flight write was confirmed")
+		default:
+		}
+	})
+}
 
 // A receiver-gating drain must be able to use the saved metadata that makes its
 // cold writes fast, without waiting for the input readiness it is itself gating.

@@ -380,7 +380,11 @@ func TestMetadataPrewarmStopWhileGated(t *testing.T) {
 	}
 	stopped := make(chan struct{})
 	go func() { app.Stop(); close(stopped) }()
-	<-stopped // package timeout bounds deadlock; scheduler speed is irrelevant
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown waited for prewarm or gate deadline")
+	}
 	if done := app.metadataPrewarmDone.Load(); done == nil {
 		t.Fatal("no prewarm started")
 	} else {
@@ -432,7 +436,11 @@ func TestMetadataPrewarmCPUAllowsInput(t *testing.T) {
 	cfg.Whisper.StoreMetadataCacheSize = 4 << 20
 	cfg.Whisper.StoreMetadataCachePrewarm = true
 	cfg.Whisper.StoreMetadataCacheWarmFirst = new(bool)
-	cfg.Whisper.StoreMetadataCachePrewarmCPUCores = .000001
+	const cores = .000001
+	cfg.Whisper.StoreMetadataCachePrewarmCPUCores = cores
+	// A one-row scan can finish on the initial CPU grant. Keep it
+	// cancellable while checking intake independently of CPU sampling.
+	cfg.Whisper.StoreMetadataCachePrewarmByteRate = 1
 	db, err := store.Open(cfg.Whisper.StoreDir, store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -452,6 +460,9 @@ func TestMetadataPrewarmCPUAllowsInput(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Stop()
+	if app.restartBudget.Cores() != cores || !app.restartBudget.Active() {
+		t.Fatal("restart CPU allowance is inactive")
+	}
 	var addr string
 	for _, r := range app.Receivers {
 		if receiver, ok := r.Receiver.(*tcp.TCP); ok {
@@ -479,12 +490,16 @@ func TestMetadataPrewarmCPUAllowsInput(t *testing.T) {
 	}
 	select {
 	case <-app.metadataPrewarmGate:
-		t.Fatal("CPU-gated scan already finished")
+		t.Fatal("paced scan already finished")
 	default:
 	}
 	done := make(chan struct{})
 	go func() { app.Stop(); close(done) }()
-	<-done // Stop must cancel and join CPU allowance, bounded by the package timeout.
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CPU allowance blocked shutdown")
+	}
 }
 
 func TestMetadataPrewarmCheckpointMatchesReads(t *testing.T) {
@@ -569,17 +584,15 @@ func testMetadataPrewarmCheckpointMatchesReads(t *testing.T, legacy bool) {
 }
 
 func TestMetadataPrewarmCheckpointSavePressure(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	_, cfg := sharedAppConfig(t)
+	t.Parallel()
+	cfg := NewConfig()
 	cfg.Whisper.StoreMetadataCachePrewarm = true
 	cfg.Whisper.StoreMetadataCacheWarmFirst = new(bool)
 	checkpoint := true
 	cfg.Whisper.StoreMetadataCacheCheckpoint = &checkpoint
 	cfg.Whisper.StoreMetadataCacheSize = 4 << 20
 	cfg.Cache.MaxSize = 2
-	db, err := store.Open(cfg.Whisper.StoreDir, store.Options{MetadataCacheSize: 4 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	db, err := store.Open(t.TempDir(), store.Options{MetadataCacheSize: 4 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -105,7 +105,7 @@ func TestProgressRateUsesFreshWorkAndExpiresStalls(t *testing.T) {
 
 func TestProgressMetricsIncludesReadyRecoveryOnly(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := unsyncedStateDir(t)
 	path := filepath.Join(root, "progress.json")
 	p := &progressMetrics{paths: map[string]bool{path: true}}
 	cases := []struct {

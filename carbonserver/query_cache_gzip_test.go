@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/NYTimes/gziphandler"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
@@ -29,8 +30,26 @@ var queryCacheTestMetrics = []string{"servers.api.cpu.user", "servers.api.cpu.sy
 // a renderSample kind; renderSampleMixed rotates the kinds over the metrics.
 func newQueryCacheTestServer(t testing.TB, metrics []string, points, kind int) (*CarbonserverListener, *httptest.Server) {
 	t.Helper()
+	listener := newQueryCacheTestListener(t, metrics, points, kind)
+	server := httptest.NewServer(gziphandler.GzipHandler(listener.newHTTPMux()))
+	// Preserve wire bytes for gzip assertions and reuse the test server's
+	// connections instead of creating a transport for each request.
+	server.Client().Transport.(*http.Transport).DisableCompression = true
+	t.Cleanup(server.Close)
+	return listener, server
+}
+
+func newQueryCacheTestListener(t testing.TB, metrics []string, points, kind int) *CarbonserverListener {
+	t.Helper()
 	ctx := context.Background()
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(queryCacheTestNow, 0) }})
+	dir := "store"
+	options := store.Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(queryCacheTestNow, 0) }}
+	if _, benchmark := t.(*testing.B); benchmark {
+		dir = t.TempDir()
+	} else {
+		options = options.WithFS(vfs.NewMem())
+	}
+	db, err := store.Open(dir, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,9 +85,7 @@ func newQueryCacheTestServer(t testing.TB, metrics []string, points, kind int) (
 		t.Fatal(err)
 	}
 	listener.SetQueryCacheEnabled(true)
-	server := httptest.NewServer(gziphandler.GzipHandler(listener.newHTTPMux()))
-	t.Cleanup(server.Close)
-	return listener, server
+	return listener
 }
 
 // setQueryCacheCompression restarts the query cache in the given mode.
@@ -107,8 +124,7 @@ func queryCacheRequest(t testing.TB, server *httptest.Server, method, format, ta
 	if acceptGzip {
 		req.Header.Set("Accept-Encoding", "gzip")
 	}
-	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
-	resp, err := client.Do(req)
+	resp, err := server.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +139,7 @@ func queryCacheRequest(t testing.TB, server *httptest.Server, method, format, ta
 		if err != nil {
 			t.Fatal(err)
 		}
+		defer zr.Close()
 		if r.decoded, err = io.ReadAll(zr); err != nil {
 			t.Fatal(err)
 		}

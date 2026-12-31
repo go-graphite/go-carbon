@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/golang-jwt/jwt/v5"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -23,7 +24,7 @@ func TestSidecarsAdmin(t *testing.T) {
 		return w
 	}
 	now := time.Unix(1792432631, 0)
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, Now: func() time.Time { return now }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
+	db, err := store.Open("/db", store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, Now: func() time.Time { return now }, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}

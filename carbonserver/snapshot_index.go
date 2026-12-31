@@ -44,7 +44,14 @@ func (ti *trieIndex) metricPath(metric string, dirs []*trieNode) ([]*trieNode, b
 	if ti.snapshot == nil {
 		return ti.metricPathMutable(metric, dirs)
 	}
-	if found, err := ti.snapshot.containsMetric(metric, ti.fileExt); err == nil && found {
+	var found bool
+	var err error
+	if dirs == nil {
+		found, err = ti.snapshot.containsMetricForAdmission(metric, ti.fileExt)
+	} else {
+		found, err = ti.snapshot.containsMetric(metric, ti.fileExt)
+	}
+	if err == nil && found {
 		return dirs, false
 	}
 	if _, isNew := ti.metricPathMutable(metric, nil); !isNew {

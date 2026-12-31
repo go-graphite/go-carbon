@@ -5,14 +5,58 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
+// Deployed receivers carry these exact combiner decisions in the per-name
+// receipt. Other window conflicts and unclassified deferrals can be transient.
+var windowArchiveSlotConflict = regexp.MustCompile(`^window combine conflict: (out-of-window archive [0-9]+ has ring aliases|window would evict newer out-of-window archive [0-9]+ point [0-9]+): ` + regexp.QuoteMeta(chunkstore.ErrConflict.Error()) + `$`)
+
+func (s *nativeRangeState) uncopiedSelection(count int) []byte {
+	selection := make([]byte, (count+7)/8)
+	for i := range count {
+		if !s.done(i) {
+			selection[i/8] |= 1 << uint(i%8)
+		}
+	}
+	return selection
+}
+
+// windowDeferredSelection leaves proved conflicts uncopied. The receipts are
+// already durable, so old journals can recover this selection without storing
+// another bitmap or changing the meaning of Done.
+func (s *nativeRangeState) windowDeferredSelection(names []string) []byte {
+	selection := s.uncopiedSelection(len(names))
+	omitConflicts := func(receipt chunkstore.NativeReceipt, attempted []byte) {
+		for _, skip := range receipt.Skipped {
+			i := skip.Ordinal
+			if i >= 0 && i < len(names) && skip.Name == names[i] &&
+				(attempted == nil || i/8 < len(attempted) && attempted[i/8]&(1<<uint(i%8)) != 0) && windowArchiveSlotConflict.MatchString(skip.Reason) {
+				selection[i/8] &^= 1 << uint(i%8)
+			}
+		}
+	}
+	omitConflicts(s.Receipt, nil)
+	for _, attempt := range s.Combines {
+		if attempt.Receipt == nil {
+			return attempt.Selection // Reconcile an existing intent under its original identity.
+		}
+		omitConflicts(*attempt.Receipt, attempt.Selection)
+	}
+	for _, bits := range selection {
+		if bits != 0 {
+			return selection
+		}
+	}
+	return nil
+}
+
 // A deferred attempt uses the original plan range and names, but a separately
 // identified, immutable selection. Neither its receipt nor its intent replaces
 // the phase-1 receipt. One attempted parent range consumes one max-batches slot.
-func (c *nativeController) executeDeferred(ctx context.Context, parent task, names []string) error {
+func (c *nativeController) executeDeferred(ctx context.Context, parent task, names []string, selection []byte) error {
 	s := parent.Native
 	if s == nil || s.Intent || s.Pending != nil {
 		return errors.New("native deferrals require an acknowledged range without metric work in flight")
@@ -39,11 +83,8 @@ func (c *nativeController) executeDeferred(ctx context.Context, parent task, nam
 	next.Done = bytes.Clone(s.Done)
 	next.Combines = append([]nativeDeferredAttempt(nil), s.Combines...)
 	if len(next.Combines) == 0 || next.Combines[len(next.Combines)-1].Receipt != nil {
-		selection := make([]byte, len(s.Done))
-		for i := range names {
-			if !s.done(i) {
-				selection[i/8] |= 1 << uint(i%8)
-			}
+		if selection == nil {
+			selection = s.uncopiedSelection(len(names))
 		}
 		next.Combines = append(next.Combines, nativeDeferredAttempt{Selection: selection})
 		parent.Native = &next

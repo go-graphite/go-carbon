@@ -11,10 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/recovery"
@@ -251,7 +253,47 @@ func releaseCrashPoints() *points.Points {
 
 func releaseCrashStore(t *testing.T, dir string) *store.Store {
 	t.Helper()
-	db, err := store.Open(dir, store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1700001000, 0) }})
+	return openReleaseCrashStore(t, dir, vfs.Default)
+}
+
+func releaseCrashReference(t *testing.T) *store.Store {
+	t.Helper()
+	return openReleaseCrashStore(t, "reference", vfs.NewMem())
+}
+
+var releaseOracle struct {
+	once     sync.Once
+	snapshot store.Snapshot
+}
+
+func releaseCrashOracle(t *testing.T) store.Snapshot {
+	t.Helper()
+	releaseOracle.once.Do(func() {
+		ref := releaseCrashReference(t)
+		defer ref.Close()
+		want := releaseCrashPoints()
+		if err := ref.UpdateMany(t.Context(), want.Metric, want.Data); err != nil {
+			t.Fatal(err)
+		}
+		if err := ref.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := ref.Snapshot(t.Context(), want.Metric)
+		if err != nil {
+			t.Fatal(err)
+		}
+		releaseOracle.snapshot = snapshot
+	})
+	if len(releaseOracle.snapshot.Archives) == 0 {
+		t.Fatal("release oracle initialization failed")
+	}
+	return releaseOracle.snapshot
+}
+
+func openReleaseCrashStore(t *testing.T, dir string, fs vfs.FS) *store.Store {
+	t.Helper()
+	opts := store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1700001000, 0) }}
+	db, err := store.Open(dir, opts.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,8 +317,11 @@ func TestStartupSpoolReleaseCrashProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := releaseCrashPoints()
-	for _, point := range want.Data {
-		if err := s.shards[0].Write(points.OnePoint(want.Metric, point.Value, point.Timestamp).AppendBinary(nil), 1); err != nil {
+	// Retire the same one-point prefix and retain two later segments. The
+	// crash windows do not depend on one file per point in the retained tail.
+	for _, data := range [][]points.Point{want.Data[:1], want.Data[1:32], want.Data[32:]} {
+		p := &points.Points{Metric: want.Metric, Data: data}
+		if err := s.shards[0].Write(p.AppendBinary(nil), len(data)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -336,16 +381,12 @@ func TestStartupSpoolReleaseCrashProcess(t *testing.T) {
 }
 
 func TestStartupSpoolReleaseCrashBitDifferential(t *testing.T) {
-	// One fixture process owns the matrix; every stage still crashes a fresh
-	// child and recovers independent files. Avoid an extra wrapper per stage.
-	if isolatedTestProcess(t) {
-		return
-	}
+	parallelTestMatrix(t) // Each crash stage owns independent files and globals.
+	oracle := releaseCrashOracle(t)
 	for _, stage := range []string{"before_replay", "after_replay_before_persist", "after_confirm_before_sync", "after_persist", "after_unlink", "after_directory_sync", "after_release"} {
 		t.Run(stage, func(t *testing.T) {
-			if isolatedTestProcess(t) {
-				return
-			}
+			parallelTestMatrix(t)
+			limitCrashTest(t)
 			root := t.TempDir()
 			ctx := t.Context()
 			cmd := testCommand(t, "-test.run=^TestStartupSpoolReleaseCrashProcess$")
@@ -386,34 +427,29 @@ func TestStartupSpoolReleaseCrashBitDifferential(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			ref := releaseCrashStore(t, filepath.Join(t.TempDir(), "reference"))
-			defer ref.Close()
-			want := releaseCrashPoints()
-			if err := ref.UpdateMany(ctx, want.Metric, want.Data); err != nil {
-				t.Fatal(err)
-			}
-			if err := ref.Sync(); err != nil {
-				t.Fatal(err)
-			}
-			oracle, err := ref.Snapshot(ctx, want.Metric)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(got.Archives) != len(oracle.Archives) {
-				t.Fatal("archive shape")
-			}
-			for i, a := range got.Archives {
-				b := oracle.Archives[i]
-				if a.Retention != b.Retention || len(a.Points) != len(b.Points) {
-					t.Fatal("archive shape", stage)
-				}
-				for j, p := range a.Points {
-					if p.Timestamp != b.Points[j].Timestamp || math.Float64bits(p.Value) != math.Float64bits(b.Points[j].Value) {
-						t.Fatal("crash replay differs at value bits/timestamp", stage, j, p, b.Points[j])
-					}
-				}
-			}
+			assertReleaseArchiveBits(t, got, oracle)
 		})
+	}
+}
+
+func assertReleaseArchiveBits(t *testing.T, got, want store.Snapshot) {
+	t.Helper()
+	if len(got.Archives) != len(want.Archives) {
+		t.Fatalf("got %d archives, want %d", len(got.Archives), len(want.Archives))
+	}
+	for i, archive := range got.Archives {
+		expected := want.Archives[i]
+		if archive.Retention != expected.Retention || len(archive.Points) != len(expected.Points) {
+			t.Fatalf("archive %d shape: got %v with %d points, want %v with %d points",
+				i, archive.Retention, len(archive.Points), expected.Retention, len(expected.Points))
+		}
+		for j, p := range archive.Points {
+			q := expected.Points[j]
+			if p.Timestamp != q.Timestamp || math.Float64bits(p.Value) != math.Float64bits(q.Value) {
+				t.Fatalf("archive %d point %d: got %+v (bits %016x), want %+v (bits %016x)", i, j,
+					p, math.Float64bits(p.Value), q, math.Float64bits(q.Value))
+			}
+		}
 	}
 }
 

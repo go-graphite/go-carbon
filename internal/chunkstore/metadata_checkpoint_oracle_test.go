@@ -3,11 +3,11 @@ package chunkstore_test
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -18,14 +18,14 @@ func TestMetadataCheckpointContinuationMatchesUncached(t *testing.T) {
 	ctx := context.Background()
 	const base = int64(1_790_000_000)
 	now := time.Unix(base, 0)
-	root := t.TempDir()
+	fs := vfs.NewMem()
 	open := func(checkpoint bool) *store.Store {
 		t.Helper()
 		options := store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &whisperio.ContinuationCodec{}, CacheSize: 1 << 20, MemTableSize: 1 << 20, Now: func() time.Time { return now }}
 		if checkpoint {
 			options.MetadataCacheSize, options.MetadataCacheCheckpoint = 8<<20, true
 		}
-		db, err := store.Open(filepath.Join(root, fmt.Sprint(checkpoint)), options)
+		db, err := store.Open(fs.PathJoin("/", fmt.Sprint(checkpoint)), options.WithFS(fs))
 		if err != nil {
 			t.Fatal(err)
 		}

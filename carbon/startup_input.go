@@ -254,9 +254,16 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 		add, addPoint = receiverStoreHook(add, addPoint)
 	}
 	sink.directAdd = add
-	sink.drain = core.SetRecoveryDrain
-	// Persist startup sources without waiting for steady-state batch deadlines.
-	core.SetRecoveryDrain(true)
+	sink.drain = func(on bool) {
+		if on && (s.overBudget.Load() || s.historyBlocksDirect.Load()) {
+			// Return disk space or release an earlier journal boundary.
+			// The hard filesystem reserve still guards appends.
+			core.SetRecoveryDrain(true)
+			return
+		}
+		core.SetCaptureDrain(on)
+	}
+	sink.drain(true)
 	if s.receiver != nil {
 		s.receiver.SetPointOut(addPoint)
 		if receiverStoreHook == nil {
@@ -288,7 +295,8 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 				_ = log.ReleaseCopy()
 				// These finite older sources gate a new journal boundary. At
 				// low input, metrics/max-delay would only decay toward zero.
-				core.SetRecoveryDrain(true)
+				s.historyBlocksDirect.Store(true)
+				sink.drain(true)
 				return nil, errors.New("earlier journal/history sources have not persisted")
 			}
 			if sink.syncStore != nil {
@@ -370,7 +378,7 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 		}
 		tail := s.legacy.current.Load()
 		if tail.source == nil {
-			tail.source = s.legacy.stream.Next()
+			tail.source = s.legacy.stream.NextCaptured()
 		}
 		add := func(source *cache.RecoverySource) func(*points.Points) {
 			return func(p *points.Points) {
@@ -406,7 +414,7 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 			if path == s.path {
 				seg := s.legacy.current.Load()
 				if seg.source == nil {
-					seg.source = s.legacy.stream.Next()
+					seg.source = s.legacy.stream.NextCaptured()
 				}
 				return seg, nil
 			}
@@ -426,7 +434,7 @@ func (app *App) finishStartupInput(core *cache.Cache) {
 				unlock()
 				return nil, e
 			}
-			seg := &startupSegment{file: f, path: path, unlock: unlock, source: s.legacy.stream.Next()}
+			seg := &startupSegment{file: f, path: path, unlock: unlock, source: s.legacy.stream.NextCaptured()}
 			zapwriter.Logger("app").Info("historical input tail opened", zap.String("filename", path), zap.Duration("lock_wait", time.Since(started)))
 			seg.size.Store(info.Size())
 			s.historyPendingBytes.Add(info.Size() - sizes[path])

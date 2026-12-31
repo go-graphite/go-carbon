@@ -3,7 +3,6 @@ package whisperio
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -58,7 +57,36 @@ type blockEncodingKey struct {
 	index   int
 }
 
-type blockEncodingValidation map[blockEncodingKey][sha256.Size]byte
+type blockEncodingInputs struct {
+	count, packed int
+	keys          []string
+	values        [][]byte
+}
+
+func (old blockEncodingInputs) matches(kv *indexedIntegrityIO, prefix string, keys []string, desc blockDescriptor) bool {
+	if old.count != desc.count || old.packed != desc.packed || len(old.keys) != len(keys) {
+		return false
+	}
+	for i, key := range keys {
+		if old.keys[i] != key[len(prefix):] || !bytes.Equal(old.values[i], kv.mapContinuationIO[key]) {
+			return false
+		}
+	}
+	return true
+}
+
+// File IDs and buckets locate the groups. Only their ordered relative keys
+// and immutable values are encoder inputs.
+func rememberBlockEncoding(kv *indexedIntegrityIO, prefix string, keys []string, desc blockDescriptor) blockEncodingInputs {
+	inputs := blockEncodingInputs{count: desc.count, packed: desc.packed, keys: make([]string, len(keys)), values: make([][]byte, len(keys))}
+	for i, key := range keys {
+		inputs.keys[i] = key[len(prefix):]
+		inputs.values[i] = kv.mapContinuationIO[key]
+	}
+	return inputs
+}
+
+type blockEncodingValidation map[blockEncodingKey]blockEncodingInputs
 
 func (v blockEncodingValidation) check(kv *indexedIntegrityIO, now int) error {
 	fs := newContinuationFiles(kv, true).withClock(func() time.Time { return time.Unix(int64(now), 0) })
@@ -72,35 +100,24 @@ func (v blockEncodingValidation) check(kv *indexedIntegrityIO, now int) error {
 	for archive, a := range data.layout.Archives {
 		for index := 0; index < a.BlockCount; index++ {
 			key := blockEncodingKey{archive: a, index: index}
-			live[key] = true
 			desc, err := f.descriptor(archive, index)
 			if err != nil {
 				return err
 			}
-			h := sha256.New()
-			h.Write(binary.BigEndian.AppendUint32(nil, uint32(desc.count)))
-			prefix := desc.groupPrefix(data.id, archive, index)
-			// File identities and time buckets locate the points, but do not
-			// affect their encoding. Hash ordered relative keys and values so
-			// unchanged blocks survive a file rewrite in the validation cache.
-			if err := kv.Visit(prefix, func(key, value []byte) error {
-				relative := key[len(prefix):]
-				h.Write(binary.BigEndian.AppendUint32(nil, uint32(len(relative))))
-				h.Write(relative)
-				h.Write(binary.BigEndian.AppendUint32(nil, uint32(len(value))))
-				h.Write(value)
-				return nil
-			}); err != nil {
-				return err
+			if desc.count == 0 {
+				continue
 			}
-			digest := [sha256.Size]byte(h.Sum(nil))
-			if previous, ok := v[key]; ok && previous == digest {
+			live[key] = true
+			prefix := string(desc.groupPrefix(data.id, archive, index))
+			start, end := kv.prefixRange(prefix)
+			keys := kv.keys[start:end]
+			if old, ok := v[key]; ok && old.matches(kv, prefix, keys, desc) {
 				continue
 			}
 			if _, err := f.readRawBlock(archive, index, a, &scratch); err != nil {
 				return err
 			}
-			v[key] = digest
+			v[key] = rememberBlockEncoding(kv, prefix, keys, desc)
 		}
 	}
 	for key := range v {
@@ -193,6 +210,16 @@ func miscStream(rng *rand.Rand, start, duration, retention int, lateRate float64
 	}
 	var arrivals []arrival
 	for ts := start; ts < start+duration; ts += 60 {
+		// In the long trace keep minute arrivals on the first and last
+		// days and on both sides of the wrap. Hourly arrivals connect
+		// those periods without changing retention or the late delay range.
+		const day = 86400
+		age := ts - start
+		nearWrap := age >= retention-day && age < retention+day
+		if duration > retention && retention > 3*day &&
+			age >= day && age < duration-day && !nearWrap && age%3600 != 0 {
+			continue
+		}
 		stamp := ts + rng.Intn(60)
 		v := 0.0
 		if rng.Intn(20) == 0 {
@@ -257,6 +284,15 @@ func testRandomInterleavingsKeepBlocksEncodable(t *testing.T, selectedSeed int) 
 	if testing.Short() {
 		seeds = 1
 	}
+	const startTime = 1_792_400_400 + 7*60
+	const importedAt = startTime + 3*86400
+	// Both encodings import the same off-grid source. Their mutable codec
+	// state and clocks still belong to each individual trace.
+	var source string
+	if selectedSeed < seeds {
+		source = filepath.Join(t.TempDir(), "m.wsp")
+		unalignedCWhisperWithHistory(t, source, func() time.Time { return time.Unix(importedAt, 0) }, 512, 1024)
+	}
 	slots := make(chan struct{}, 4)
 	var cases sync.WaitGroup
 	defer cases.Wait()
@@ -278,17 +314,13 @@ func testRandomInterleavingsKeepBlocksEncodable(t *testing.T, selectedSeed int) 
 							m := store.Metadata{MetricConfig: store.MetricConfig{Name: "m", Retentions: sc.rets, AggregationMethod: store.Sum, XFilesFactor: []float32{0, .5}[rng.Intn(2)]}}
 							codec := &ContinuationCodec{ReuseBlockKeys: true}
 							kv := &indexedIntegrityIO{countingIO: &countingIO{mapContinuationIO: mapContinuationIO{}, buckets: buckets}}
-							start := 1_792_400_400 + 7*60
+							start := startTime
 							now := start
 							clock := func() time.Time { return time.Unix(int64(now), 0) }
 							if converted {
 								m.XFilesFactor = 0 // the source's
-								path := filepath.Join(t.TempDir(), "m.wsp")
-								now = start + 60*3*1440
-								// Size converted blocks for 512 points while retaining
-								// every off-grid source point and the full retention.
-								unalignedCWhisperWithBlockSize(t, path, clock, 512)
-								if err := codec.Import(ctx, kv, path, m, clock); err != nil {
+								now = importedAt
+								if err := codec.Import(ctx, kv, source, m, clock); err != nil {
 									t.Fatal(err)
 								}
 								start = now
@@ -332,6 +364,17 @@ func testRandomInterleavingsKeepBlocksEncodable(t *testing.T, selectedSeed int) 
 // error.
 func TestRandomInterleavingsThroughStore(t *testing.T) {
 	t.Parallel()
+	const start = 1_792_400_400 + 7*60
+	const importedAt = start + 3*86400
+	sourceDir := t.TempDir()
+	path := filepath.Join(sourceDir, "m.wsp")
+	unalignedCWhisperWithHistory(t, path, func() time.Time { return time.Unix(importedAt, 0) }, 512, 1024)
+	capture, err := ReadSnapshotIn(t.Context(), "m", path, sourceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases sync.WaitGroup
+	defer cases.Wait()
 	seeds := 2
 	if testing.Short() {
 		seeds = 1
@@ -339,22 +382,14 @@ func TestRandomInterleavingsThroughStore(t *testing.T) {
 	for seed := 0; seed < seeds; seed++ {
 		for _, buckets := range []bool{false, true} {
 			for _, cache := range []int64{0, 64 << 20} {
-				t.Run(fmt.Sprintf("seed=%d/v7=%v/cache=%v", seed, buckets, cache > 0), func(t *testing.T) {
-					t.Parallel()
+				run := func(t *testing.T) {
 					rng := rand.New(rand.NewSource(int64(seed)))
 					ctx := context.Background()
-					start := 1_792_400_400 + 7*60
-					now := start + 60*3*1440
+					now := importedAt
 					clock := func() time.Time { return time.Unix(int64(now), 0) }
 					root := t.TempDir()
-					sourceDir := filepath.Join(root, "source")
-					if err := os.Mkdir(sourceDir, 0700); err != nil {
-						t.Fatal(err)
-					}
-					path := filepath.Join(sourceDir, "m.wsp")
-					unalignedCWhisper(t, path, clock)
 					db, err := openMemoryTestStore(t, filepath.Join(root, "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: true},
-						IncrementalSource: sourceDir, Now: clock, TimeBuckets: buckets, MetadataCacheSize: cache,
+						IncrementalSource: sourceDir, Now: clock, TimeBuckets: buckets, MetadataCacheSize: cache, FetchSharedIterator: true,
 						CacheSize: 8 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
 					if err != nil {
 						t.Fatal(err)
@@ -362,10 +397,6 @@ func TestRandomInterleavingsThroughStore(t *testing.T) {
 					defer db.Close()
 					if cache == 0 {
 						defer db.DisableMetadataCacheForTest()()
-					}
-					capture, err := ReadSnapshotIn(ctx, "m", path, root)
-					if err != nil {
-						t.Fatal(err)
 					}
 					staged, err := db.StageFileSnapshot(ctx, capture)
 					if err != nil {
@@ -380,6 +411,7 @@ func TestRandomInterleavingsThroughStore(t *testing.T) {
 					for first := 0; first < len(batches); first += phaseUpdates {
 						end := min(first+phaseUpdates, len(batches))
 						t.Run(fmt.Sprintf("updates=%d-%d", first, end-1), func(t *testing.T) {
+							fullFetch := false
 							for u := first; u < end; u++ {
 								now = at[u]
 								maintenance := store.ContinuationMaintenance{MinBytes: 65536, MaxPointAge: 5 * time.Minute, RetentionMargin: time.Minute,
@@ -388,7 +420,15 @@ func TestRandomInterleavingsThroughStore(t *testing.T) {
 									t.Fatalf("update %d at %d: %v", u, at[u], err)
 								}
 								if rng.Intn(4) == 0 {
-									if _, err := db.Fetch(ctx, "m", at[u]-20160*60, at[u]); err != nil {
+									// Keep the full retention read once per phase.
+									// The remaining interleaved reads cover the same fine
+									// archive and current tail without scanning 14 days again.
+									age := 3600
+									if !fullFetch {
+										age = 20160 * 60
+										fullFetch = true
+									}
+									if _, err := db.Fetch(ctx, "m", at[u]-age, at[u]); err != nil {
 										t.Fatalf("fetch %d: %v", u, err)
 									}
 								}
@@ -401,7 +441,8 @@ func TestRandomInterleavingsThroughStore(t *testing.T) {
 					if whisper.RewriteBlockFallbackCount(whisper.RewriteBlockAligned) == aligned {
 						t.Fatal("no rewrite aligned the converted block")
 					}
-				})
+				}
+				cases.Go(func() { t.Run(fmt.Sprintf("seed=%d/v7=%v/cache=%v", seed, buckets, cache > 0), run) })
 			}
 		}
 	}

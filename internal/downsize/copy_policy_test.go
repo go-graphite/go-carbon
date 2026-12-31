@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -23,7 +24,8 @@ func TestCopyPolicyConflictPreservesArchivesAndTargetPolicy(t *testing.T) {
 		t.Run(string(rune('a'+int(xff*2))), func(t *testing.T) {
 			clock := func() time.Time { return time.Unix(1000080, 0) }
 			open := func() *store.Store {
-				s, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &whisperio.ContinuationCodec{}, Now: clock})
+				o := store.Options{ExactBlocks: true, TimeBuckets: true, Continuation: &whisperio.ContinuationCodec{}, Now: clock}
+				s, err := store.Open("/db", o.WithFS(vfs.NewMem()))
 				if err != nil {
 					t.Fatal(err)
 				}

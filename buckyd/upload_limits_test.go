@@ -11,10 +11,10 @@ import (
 )
 
 func TestMetricUploadLimitsReport413(t *testing.T) {
+	s, db := testService(t)
+	s.config.MaxBodyBytes = 128
 	for _, method := range []string{http.MethodPost, http.MethodPut} {
 		for _, compressed := range []bool{false, true} {
-			s, db := testService(t)
-			s.config.MaxBodyBytes = 128
 			body := bytes.Repeat([]byte{'x'}, 1024)
 			if compressed {
 				var encoded bytes.Buffer

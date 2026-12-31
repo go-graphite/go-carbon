@@ -4,6 +4,30 @@ Run `go mod tidy && make vendor` when changing dependencies. The `vendor` target
 regenerates the module sources and applies the patches below. It fails if a patch
 no longer applies, so dependency upgrades require reviewing the maintained delta.
 
+## Pebble source fork
+
+Pebble is replaced in `go.mod` by the pinned `go-graphite/pebble` fork. The
+fork contains the existing Pebble patches below plus a bounded cold-hand scan.
+`go mod vendor` supplies these sources directly; `make vendor` no longer reapplies
+Pebble patches. It retains the existing range-bound dependency test from the
+pinned fork because module vendoring omits tests. The patch files remain as
+historical descriptions of the existing integration delta. Remove the replacement when a supported upstream version
+provides the required APIs and scan behavior.
+
+The scan permits 512 consecutive hot/test passes, then demotes a hot entry at the
+cold hand or expires a ghost with normal accounting. Exhaustion persists across
+ghost removals until a resident is handled. This bounds unproductive searching,
+not total insertion latency: referenced cold pages, eviction of enough bytes and
+ghost reclamation can still require additional work. Values and outstanding
+handles keep their ownership rules; only replacement order changes.
+
+The offline reproduction uses all-fitting blocks and compares byte contents,
+Set cost, hand visits and hit rates:
+
+```sh
+GOTOOLCHAIN=go1.27.0 python3 internal/chunkstore/testdata/boundedcache/run.py
+```
+
 ## Pebble cache shard capacity
 
 `pebble-explicit-cache-shards.patch` adds a positive shard-count constructor to
@@ -91,8 +115,8 @@ exclusive committed sequence number. The metadata-cache checkpoint saved on a
 clean stop records it with the store identity and a clean-close token; the next
 open trusts the checkpoint only if the sequence still matches, so writes made by
 another binary in between send the restart down the normal paced warming path.
-Pinned Pebble v1.1.5 does not expose this helper: plain `go mod vendor` drops
-`restart_sequence.go`, and `make vendor` reapplies this patch.
+Stock Pebble v1.1.5 does not expose this helper; the pinned fork supplies
+`restart_sequence.go` directly through `go mod vendor`.
 The value identifies a checkpoint only after all writers have stopped. Remove
 the patch with the checkpoint, or when the pinned Pebble exposes the sequence.
 
@@ -106,8 +130,8 @@ out into its own patch when it next changes.
 ## Complete vendor replay
 
 `make vendor` regenerates pinned module sources and applies the remaining
-Pebble, Vellum and protobuf patches in Makefile order. These retain their
-original module identities. Review each patch when upgrading its dependency.
+Vellum and protobuf patches in Makefile order. Pebble integration sources come
+from the replacement module. Review each patch when upgrading its dependency.
 Whisper production code comes directly from the pinned upstream module.
 
 ## Upstream Whisper integration

@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -112,7 +113,7 @@ type retryShapeBackend struct {
 
 func (b *retryShapeBackend) WindowPresence(_ context.Context, _ string, names []string, _ syncRange) (map[string][]syncDigest, error) {
 	b.selections++
-	*b.now = b.now.Add(3 * time.Minute)
+	*b.now = b.now.Add(syncWindowSelectionStall + time.Minute)
 	out := map[string][]syncDigest{}
 	for _, name := range names {
 		var ordinal int
@@ -127,7 +128,13 @@ func (b *retryShapeBackend) WindowPresence(_ context.Context, _ string, names []
 }
 func TestSyncRetryRealShapeStopsBeforeCatalogVerification(t *testing.T) {
 	t.Parallel()
-	const verified, retried, unknown = 161068460, 22247, 19517
+	synctest.Test(t, testSyncRetryRealShape)
+}
+
+func testSyncRetryRealShape(t *testing.T) {
+	// Only the pending group is materialized. Keep a large prior pass and a
+	// mixed group of unresolved and resolved names to exercise terminal replay.
+	const verified, retried, unknown = 161068460, 47, 37
 	state := t.TempDir()
 	j, err := openSyncJournal(filepath.Join(state, "sync.jsonl"), "real-shape")
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	whisper "github.com/go-graphite/go-whisper"
 )
@@ -37,7 +38,11 @@ func checkpointFixture(t *testing.T) (*converter, entry, identity) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := chunkstore.Open(destination, chunkstore.Options{ExactBlocks: true})
+	// Captures and verification receipts exercise real disk I/O, including
+	// reopening the receipt database. The metric store supplies values and
+	// revisions within one open instance.
+	opts := chunkstore.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+	db, err := chunkstore.Open(destination, opts.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,6 +52,7 @@ func checkpointFixture(t *testing.T) (*converter, entry, identity) {
 }
 
 func TestBaselineCheckpointUpgradesOldPartialWithoutReimport(t *testing.T) {
+	t.Parallel()
 	c, e, id := checkpointFixture(t)
 	ctx := context.Background()
 	if count, resumed, err := c.convert(ctx, e); err != nil || resumed || count != 2 {
@@ -100,6 +106,7 @@ func TestBaselineCheckpointUpgradesOldPartialWithoutReimport(t *testing.T) {
 }
 
 func TestBaselineCheckpointRejectsChangedCaptureAndDestination(t *testing.T) {
+	t.Parallel()
 	c, e, id := checkpointFixture(t)
 	proof, err := openBaselineCheckpoint(id.Destination, id)
 	if err != nil {
@@ -164,6 +171,7 @@ func TestBaselineCheckpointRejectsChangedCaptureAndDestination(t *testing.T) {
 }
 
 func TestBaselineCheckpointSidecarChangeAndTornReceipt(t *testing.T) {
+	t.Parallel()
 	c, e, id := checkpointFixture(t)
 	proof, err := openBaselineCheckpoint(id.Destination, id)
 	if err != nil {
@@ -216,6 +224,7 @@ func TestBaselineCheckpointSidecarChangeAndTornReceipt(t *testing.T) {
 // Freeze all stat fields, including ctime, to model a write within a filesystem
 // timestamp tick deterministically. Resetting mtime alone cannot model this.
 func TestBaselineCheckpointRejectsChangedBytesWithIdenticalStat(t *testing.T) {
+	t.Parallel()
 	for _, sidecar := range []bool{false, true} {
 		t.Run(map[bool]string{false: "main", true: "sidecar"}[sidecar], func(t *testing.T) {
 			c, e, id := checkpointFixture(t)
@@ -294,6 +303,7 @@ func TestBaselineCheckpointRejectsChangedBytesWithIdenticalStat(t *testing.T) {
 }
 
 func TestBaselineCheckpointRejectsStatOnlyReceipt(t *testing.T) {
+	t.Parallel()
 	c, e, id := checkpointFixture(t)
 	if _, _, err := c.convert(context.Background(), e); err != nil {
 		t.Fatal(err)

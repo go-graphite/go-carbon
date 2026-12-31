@@ -2,62 +2,65 @@ package cache
 
 import (
 	"testing"
+	"testing/synctest"
 
 	"github.com/go-graphite/go-carbon/points"
 )
 
 func TestInFlight(t *testing.T) {
-	var data []points.Point
+	synctest.Test(t, func(t *testing.T) {
+		var data []points.Point
 
-	c := New()
+		c := New()
 
-	c.Add(points.OnePoint("hello.world", 42, 10))
+		c.Add(points.OnePoint("hello.world", 42, 10))
 
-	m1 := c.WriteoutQueue().Get(nil)
-	p1, _ := c.PopNotConfirmed(m1)
-	if !p1.Eq(points.OnePoint("hello.world", 42, 10)) {
-		t.FailNow()
-	}
+		m1 := c.WriteoutQueue().Get(nil)
+		p1, _ := c.PopNotConfirmed(m1)
+		if !p1.Eq(points.OnePoint("hello.world", 42, 10)) {
+			t.FailNow()
+		}
 
-	data = c.Get("hello.world")
-	if len(data) != 1 || data[0].Value != 42 {
-		t.FailNow()
-	}
+		data = c.Get("hello.world")
+		if len(data) != 1 || data[0].Value != 42 {
+			t.FailNow()
+		}
 
-	c.Add(points.OnePoint("hello.world", 43, 10))
+		c.Add(points.OnePoint("hello.world", 43, 10))
 
-	// 42 in flight, 43 in cache
-	data = c.Get("hello.world")
-	if len(data) != 2 || data[0].Value != 42 || data[1].Value != 43 {
-		t.FailNow()
-	}
+		// 42 in flight, 43 in cache
+		data = c.Get("hello.world")
+		if len(data) != 2 || data[0].Value != 42 || data[1].Value != 43 {
+			t.FailNow()
+		}
 
-	m2 := c.WriteoutQueue().Get(nil)
-	p2, _ := c.PopNotConfirmed(m2)
-	if !p2.Eq(points.OnePoint("hello.world", 43, 10)) {
-		t.FailNow()
-	}
+		m2 := c.WriteoutQueue().Get(nil)
+		p2, _ := c.PopNotConfirmed(m2)
+		if !p2.Eq(points.OnePoint("hello.world", 43, 10)) {
+			t.FailNow()
+		}
 
-	// 42, 43 in flight
-	data = c.Get("hello.world")
-	if len(data) != 2 || data[0].Value != 42 || data[1].Value != 43 {
-		t.FailNow()
-	}
+		// 42, 43 in flight
+		data = c.Get("hello.world")
+		if len(data) != 2 || data[0].Value != 42 || data[1].Value != 43 {
+			t.FailNow()
+		}
 
-	c.Confirm(p1)
+		c.Confirm(p1)
 
-	c.Add(points.OnePoint("hello.world", 44, 10))
-	m3 := c.WriteoutQueue().Get(nil)
-	p3, _ := c.PopNotConfirmed(m3)
-	if !p3.Eq(points.OnePoint("hello.world", 44, 10)) {
-		t.FailNow()
-	}
+		c.Add(points.OnePoint("hello.world", 44, 10))
+		m3 := c.WriteoutQueue().Get(nil)
+		p3, _ := c.PopNotConfirmed(m3)
+		if !p3.Eq(points.OnePoint("hello.world", 44, 10)) {
+			t.FailNow()
+		}
 
-	// 43, 44 in flight
-	data = c.Get("hello.world")
-	if len(data) != 2 || data[0].Value != 43 || data[1].Value != 44 {
-		t.FailNow()
-	}
+		// 43, 44 in flight
+		data = c.Get("hello.world")
+		if len(data) != 2 || data[0].Value != 43 || data[1].Value != 44 {
+			t.FailNow()
+		}
+	})
 }
 
 func TestRequeueFailedWrite(t *testing.T) {

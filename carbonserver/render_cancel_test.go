@@ -6,34 +6,31 @@ import (
 	"testing"
 	"time"
 
-	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 // A slow storage reader must not keep a canceled render's entire worker pool
-// queued for store admission. Leave every slot occupied until after the render
+// queued for store admission. Leave the single slot occupied until after the render
 // has returned, so completing a storage read cannot hide lost cancellation.
 func TestRenderCancellationReleasesQueuedWorkers(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{1, 12} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			l, files, leafs := fetchWorkersFixture(t, count)
+			l, files, leafs := fetchWorkersFixtureOnFS(t, count, "/store", vfs.NewMem())
 			l.maxFetchDataGoroutines = 3
 			l.maxMetricsRendered = count
-			held := fillReadSlots(t, namedReadSlotStore{l.getMetricStore(), files[0]})
-			if len(held) == 0 {
-				t.Fatal("fixture did not occupy store read slots")
-			}
+			db := l.getMetricStore()
+			_, release := holdOnlyReadSlot(t, db, files[0])
 			done := make(chan struct{})
 			defer func() {
-				for _, release := range held {
-					release()
-				}
+				release()
 				select {
 				case <-done:
 				case <-time.After(5 * time.Second):
 					t.Error("render did not exit after releasing storage")
 				}
 			}()
-			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			go func() {
 				l.fetchTargets(ctx, protoV2Format,
@@ -41,21 +38,13 @@ func TestRenderCancellationReleasesQueuedWorkers(t *testing.T) {
 					map[string]globs{"fetch.*": {Files: files, Leafs: leafs}}, func(response) { t.Error("canceled render emitted data") })
 				close(done)
 			}()
+			waitForQueuedReads(t, db)
+			cancel()
 			select {
 			case <-done:
 			case <-time.After(time.Second):
-				t.Error("canceled render still waiting for occupied read slots")
+				t.Error("canceled render still waiting for the occupied read slot")
 			}
 		})
 	}
-}
-
-// Catalog-negative names bypass store admission; occupy slots with a real metric.
-type namedReadSlotStore struct {
-	*store.Store
-	name string
-}
-
-func (s namedReadSlotStore) AdmitRead(ctx context.Context, _ string) (context.Context, func(), error) {
-	return s.Store.AdmitRead(ctx, s.name)
 }

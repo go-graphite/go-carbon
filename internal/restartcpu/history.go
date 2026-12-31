@@ -66,6 +66,10 @@ func Start(ctx context.Context, path string, cores, headroom float64) *Budget {
 }
 
 func startHistory(ctx context.Context, path string, cores, headroom float64, read func() float64) *Budget {
+	return startHistoryWithSave(ctx, path, cores, headroom, read, saveHistory)
+}
+
+func startHistoryWithSave(ctx context.Context, path string, cores, headroom float64, read func() float64, saveFile func(string, []byte) error) *Budget {
 	host, _ := os.Hostname()
 	h := history{Host: host}
 	if data, err := os.ReadFile(path); err == nil {
@@ -107,7 +111,7 @@ func startHistory(ctx context.Context, path string, cores, headroom float64, rea
 		save := func() {
 			data, err := json.Marshal(h)
 			if err == nil {
-				err = saveHistory(path, data)
+				err = saveFile(path, data)
 			}
 			b.mu.Lock()
 			b.historyErr = err

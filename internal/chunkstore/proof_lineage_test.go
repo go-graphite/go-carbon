@@ -80,3 +80,44 @@ func TestProofLineageInterruptedPublish(t *testing.T) {
 		})
 	}
 }
+
+// scribbleFS returns proof files whose Write changes the caller's buffer after
+// writing it, as the vfs.File contract allows.
+type scribbleFS struct{ vfs.FS }
+type scribbleFile struct{ vfs.File }
+
+func (f scribbleFile) Write(p []byte) (int, error) {
+	n, err := f.File.Write(p)
+	for i := range p {
+		p[i] ^= 0xff
+	}
+	return n, err
+}
+func (fs scribbleFS) Create(path string) (vfs.File, error) {
+	f, err := fs.FS.Create(path)
+	if err != nil || !strings.Contains(path, "PROOF-") {
+		return f, err
+	}
+	return scribbleFile{f}, nil
+}
+
+func TestProofLineagePublishSurvivesWriteBufferReuse(t *testing.T) {
+	o := Options{ExactBlocks: true}.WithFS(scribbleFS{vfs.NewMem()})
+	s, err := Open("/store", o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedProof(t, s)
+	before, _ := windowProof(t, s)
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open("/store", o)
+	if err != nil {
+		t.Fatalf("reopen after clean close: %v", err)
+	}
+	defer s.Close()
+	if after, _ := windowProof(t, s); after != before {
+		t.Fatalf("clean reopen changed the proof: %v -> %v", before, after)
+	}
+}

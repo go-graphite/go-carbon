@@ -12,6 +12,7 @@ import (
 // Exercise growth, batched inserts, eviction, failed writes and confirmation,
 // with and without the optional byte budget and input log.
 func TestCacheMetricsMatchLockedCensus(t *testing.T) {
+	t.Parallel()
 	for _, logged := range []bool{false, true} {
 		t.Run(map[bool]string{false: "plain", true: "logged"}[logged], func(t *testing.T) {
 			c := New()

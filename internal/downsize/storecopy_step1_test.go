@@ -77,6 +77,7 @@ func TestNativeControllerSubRangesLongStreams(t *testing.T) {
 	}))
 	defer destination.Close()
 	plan := fixturePlan(t, donor.URL, destination.URL, names)
+	registerUnsyncedStateDir(t, plan)
 	o := testOptions(plan)
 	o.delete = false
 	o.deleteMode = "auto"
@@ -105,6 +106,7 @@ func TestNativeControllerSubRangesLongStreams(t *testing.T) {
 }
 
 func TestPlanNamesMatchesConfigPlanForSameList(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	names := []string{"a.one", "a.two", "b.x", "c.y", "c.z", "d.last", "e.more"}
 	list := filepath.Join(root, "names.txt")
@@ -272,20 +274,37 @@ func idleOptions(root string) options {
 	o.delete = false
 	o.deleteMode = "auto"
 	o.transferIdle = 200 * time.Millisecond
+	o.idleRetryInterval = time.Millisecond
 	return o
 }
 
 func TestTransferIdleTimeoutRetriesSingleNameAndSplitsBatches(t *testing.T) {
-	ctx := context.Background()
+	t.Parallel()
+	ctx := t.Context()
 	names := []string{"idle.00", "idle.01", "idle.02", "idle.03", "idle.04", "idle.05"}
 	var hungSingle, hungBatch atomic.Bool
+	var expire atomic.Pointer[context.CancelCauseFunc]
 	target, root, pulls := idleFixture(t, names, func(request []string) bool {
+		hang := len(request) == 1 && request[0] == "idle.03" && !hungSingle.Swap(true)
 		if len(request) > 1 {
-			return !hungBatch.Swap(true)
+			hang = !hungBatch.Swap(true)
 		}
-		return request[0] == "idle.03" && !hungSingle.Swap(true)
+		if hang {
+			(*expire.Load())(errTransferIdleCause)
+		}
+		return hang
 	})
+	registerUnsyncedStateDir(t, root)
 	o := idleOptions(root)
+	// Only the deliberate stalls expire. The single stream has one watched
+	// request in flight, so the fixture can cancel it after reading its names.
+	// TestIdleWatchProgressAndExpiry covers the actual timer and its resets.
+	o.streams = 1
+	o.newIdleWatch = func(parent context.Context, _ time.Duration) (context.Context, *idleWatch, func()) {
+		ctx, cancel := context.WithCancelCause(parent)
+		expire.Store(&cancel)
+		return ctx, nil, func() { cancel(nil) }
+	}
 	if err := run(ctx, o); err != nil {
 		t.Fatal(err)
 	}
@@ -317,7 +336,6 @@ func TestTransferIdleTimeoutRetriesSingleNameAndSplitsBatches(t *testing.T) {
 			t.Fatal("completed name pulled again", name)
 		}
 	}
-	o = idleOptions(root)
 	o.batch = 1
 	o.state = filepath.Join(root, "single-state")
 	if err := run(ctx, o); err != nil {
@@ -329,6 +347,7 @@ func TestTransferIdleTimeoutRetriesSingleNameAndSplitsBatches(t *testing.T) {
 }
 
 func TestTransferIdleTimeoutAbortsLoudlyAndKeepsJournal(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	names := []string{"stuck.00", "stuck.01", "stuck.02", "stuck.03"}
 	var stuck atomic.Bool
@@ -368,6 +387,7 @@ func TestTransferIdleTimeoutAbortsLoudlyAndKeepsJournal(t *testing.T) {
 // A native-deferred child records a bulk intent before its pull. An idle pull
 // leaves that intent uncertain, so it is never retried or imported twice.
 func TestTransferIdleTimeoutKeepsNativeChildFailClosed(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	source, target := nativeControllerStore(t), nativeControllerStore(t)
 	names := []string{"child.00", "child.01", "child.02"}
@@ -418,6 +438,7 @@ func TestTransferIdleTimeoutKeepsNativeChildFailClosed(t *testing.T) {
 }
 
 func TestPlanRejectsInventoryTotalAsPerNameEstimate(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	list := filepath.Join(root, "names.txt")
 	if err := os.WriteFile(list, []byte("a\nb\n"), 0600); err != nil {
@@ -447,6 +468,7 @@ func TestPlanRejectsInventoryTotalAsPerNameEstimate(t *testing.T) {
 // Existing plans that carry an inventory total per name still batch many
 // names per transfer instead of one; the import result is unchanged.
 func TestImporterBatchesPlansWithImpossiblePerNameEstimates(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	source, target := localStore(t), localStore(t)
 	names := make([]string, 12)

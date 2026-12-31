@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/blevesearch/mmap-go"
+	"github.com/go-graphite/go-carbon/internal/filesync"
 	"github.com/go-graphite/go-carbon/internal/handoff"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/lomik/zapwriter"
@@ -87,8 +88,12 @@ func Describe(path string) (File, error) {
 	return hash.descriptor(filepath.Base(path), n), nil
 }
 
-func validFile(file File, prefix, suffix string) bool {
-	return file.Size >= 0 && validChecksumShape(file) && filepath.Base(file.Name) == file.Name && strings.HasPrefix(file.Name, prefix) && strings.HasSuffix(file.Name, suffix)
+func validFilename(name, prefix string) bool {
+	return filepath.Base(name) == name && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".bin")
+}
+
+func validFile(file File, prefix string) bool {
+	return file.Size >= 0 && validChecksumShape(file) && validFilename(file.Name, prefix)
 }
 
 // validManifest accepts version 1, over a legacy cache dump, which every
@@ -117,7 +122,7 @@ func validManifest(m *Manifest) bool {
 	default:
 		return false
 	}
-	return validFile(m.Cache, cachePrefix, ".bin") && validFile(m.WAL, walPrefix, ".bin") && validFile(m.Index, ".pending-index-", ".bin")
+	return validFile(m.Cache, cachePrefix) && validFile(m.WAL, walPrefix) && validFile(m.Index, ".pending-index-")
 }
 
 func manifestVersion(cache, wal File) int {
@@ -174,7 +179,11 @@ func Publish(dir, root string, cache, wal, index File, readIndexID string) error
 	if !validManifest(&manifest) {
 		return fmt.Errorf("invalid recovery manifest")
 	}
-	data, err := json.Marshal(manifest)
+	return publishRecord(dir, manifestName, manifest)
+}
+
+func publishRecord(dir, name string, record any) error {
+	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
@@ -186,13 +195,13 @@ func Publish(dir, root string, cache, wal, index File, readIndexID string) error
 	if _, err = file.Write(data); err != nil {
 		return err
 	}
-	if err = file.Sync(); err != nil {
+	if err = filesync.File(file); err != nil {
 		return err
 	}
 	if err = file.Close(); err != nil {
 		return err
 	}
-	if err = os.Rename(file.Name(), filepath.Join(dir, manifestName)); err != nil {
+	if err = os.Rename(file.Name(), filepath.Join(dir, name)); err != nil {
 		return err
 	}
 	return syncDirectory(dir)
@@ -204,7 +213,7 @@ func syncDirectory(path string) error {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return filesync.File(dir)
 }
 
 type mappings []mmap.MMap
@@ -471,11 +480,11 @@ func (b *Bundle) Close() error {
 // The caller keeps input receivers gated until this directory sync succeeds.
 // Mappings held by readers remain valid after unlink.
 func (b *Bundle) Retire() error {
-	for _, file := range []File{b.manifest.Cache, b.manifest.WAL, b.manifest.Index, {Name: TailName(b.manifest.WAL.Name)}} {
-		if IsTail(file.Name) && handoff.Locked(filepath.Join(b.dir, file.Name)) {
+	for _, name := range []string{b.manifest.Cache.Name, b.manifest.WAL.Name, b.manifest.Index.Name, TailName(b.manifest.WAL.Name)} {
+		if IsTail(name) && handoff.Locked(filepath.Join(b.dir, name)) {
 			continue
 		}
-		if err := os.Remove(filepath.Join(b.dir, file.Name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := removeRecoveryFile(b.dir, name); err != nil {
 			return err
 		}
 	}
@@ -484,16 +493,14 @@ func (b *Bundle) Retire() error {
 		return err
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() && IsGenerationTail(entry.Name(), b.manifest.WAL.Name) {
-			if handoff.Locked(filepath.Join(b.dir, entry.Name())) {
-				continue
-			}
-			if err := os.Remove(filepath.Join(b.dir, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+		name := entry.Name()
+		if !entry.IsDir() && IsGenerationTail(name, b.manifest.WAL.Name) && !handoff.Locked(filepath.Join(b.dir, name)) {
+			if err := removeRecoveryFile(b.dir, name); err != nil {
 				return err
 			}
 		}
 	}
-	_ = os.Remove(ArrivalPath(filepath.Join(b.dir, b.manifest.Cache.Name)))
+	_ = removeRecoveryFile(b.dir, ArrivalPath(b.manifest.Cache.Name))
 	// Leave the manifest: missing source files force fallback, and a subsequent
 	// shutdown atomically replaces it. This never removes another generation.
 	return syncDirectory(b.dir)

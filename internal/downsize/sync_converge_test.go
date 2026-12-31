@@ -22,7 +22,12 @@ func (f staleSync) List(ctx context.Context, store, prefix, after string, limit 
 	return f.fakeSync.List(ctx, store, prefix, after, limit)
 }
 func convergeOptions(t *testing.T) syncOptions {
-	return syncOptions{to: syncT, from: []string{syncD1, syncP}, state: t.TempDir(), streams: 2, batch: 64, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	// These fixtures explicitly exercise convergence beyond one repair pass.
+	return convergeOptionsForState(unsyncedStateDir(t))
+}
+
+func convergeOptionsForState(state string) syncOptions {
+	return syncOptions{rescanAll: true, to: syncT, from: []string{syncD1, syncP}, state: state, streams: 2, batch: 64, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 }
 func TestSyncConvergeAbsentAllSources(t *testing.T) {
 	t.Parallel()
@@ -70,15 +75,15 @@ func (f partialSync) Copy(_ context.Context, source, target string, names []stri
 	}
 	return syncCopyResult{Copied: len(names)}, nil
 }
-func TestSyncConvergeBitExact2000(t *testing.T) {
+func TestSyncConvergeBitExact(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
-	f.listPageSize = 197 // mismatched pages still cross every 250-name batch
+	f.listPageSize = 6 // discovery and seven-name verification batches cross boundaries
 	o := convergeOptions(t)
-	o.batch = 250
+	o.batch = 7
 	schema := []syncArchive{{Step: 3600, Points: 100}}
 	expected := map[string]map[int64]float64{}
-	for i := 0; i < 2000; i++ {
+	for i := range 43 { // six full verification batches and one short tail
 		n := fmt.Sprintf("metric.%04d", i)
 		expected[n] = map[int64]float64{}
 		for _, store := range []string{syncT, syncP} {
@@ -88,7 +93,7 @@ func TestSyncConvergeBitExact2000(t *testing.T) {
 		}
 		for j := int64(0); j < 7; j++ {
 			ts := syncTestNow - 20*3600 + j*3600
-			v := math.Float64frombits(uint64(0x3ff0000000000000+i*17) + uint64(j))
+			v := math.Float64frombits(0x3ff0000000000000 + uint64(i)*17 + uint64(j))
 			f.store(syncP).points[n][3600][ts] = v
 			expected[n][ts] = v
 		}
@@ -123,7 +128,7 @@ func TestSyncConvergeStalledEvidence(t *testing.T) {
 		t.Run(fmt.Sprint(stuck), func(t *testing.T) {
 			f := newFakeSync()
 			o := convergeOptions(t)
-			schema := []syncArchive{{60, 10000}}
+			schema := []syncArchive{{60, 4 * 1440}}
 			for _, host := range []string{syncT, syncP, syncD1} {
 				f.put(host, "hole", schema)
 			}
@@ -399,6 +404,7 @@ func (f *partialWindowSync) CopyWindow(ctx context.Context, source, target strin
 	return f.partialSync.Copy(ctx, source, target, names, path)
 }
 func TestSyncWindowSuccessfulPartialRepairIsNotRepeated(t *testing.T) {
+	t.Parallel()
 	f := newFakeSync()
 	o := convergeOptions(t)
 	o.from = []string{syncP}

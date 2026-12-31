@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
@@ -52,17 +53,19 @@ func diskTree(t *testing.T, root string) map[string]diskState {
 	return result
 }
 func TestReadOnlyZeroWrites(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(1794700800, 0)
 	ctx := context.Background()
 	for _, format := range []int{1, 2, 4, 6, 7, 9, 11, 12} {
 		t.Run(fmt.Sprint(format), func(t *testing.T) {
+			t.Parallel()
 			dir := filepath.Join(t.TempDir(), "store")
-			opts := chunkstore.Options{Now: func() time.Time { return now }, ExactBlocks: format >= 4}
+			opts := chunkstore.Options{Now: func() time.Time { return now }, ExactBlocks: format >= 4, MemTableSize: 1 << 20}
 			if format >= 6 {
 				opts.Continuation = &whisperio.ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}
 				opts.TimeBuckets = format >= 7
 			}
-			s, err := chunkstore.Open(dir, opts)
+			s, err := chunkstore.Open(dir, opts.WithFS(chunkstore.NoSyncFSForTest{FS: vfs.Default}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -168,8 +171,9 @@ func TestReadOnlyMissingStoreDoesNotCreate(t *testing.T) {
 	}
 }
 func TestReadOnlyDoesNotDisturbLiveHandle(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "store")
-	s, err := chunkstore.Open(dir, chunkstore.Options{})
+	s, err := chunkstore.Open(dir, chunkstore.Options{MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +192,7 @@ func TestReadOnlyDoesNotDisturbLiveHandle(t *testing.T) {
 func TestReadOnlyUnflushedWAL(t *testing.T) {
 	const childKey = "GO_CARBON_READONLY_WAL_CHILD"
 	if dir := os.Getenv(childKey); dir != "" {
-		s, err := chunkstore.Open(dir, chunkstore.Options{WALDir: filepath.Join(filepath.Dir(dir), "wal"), Now: func() time.Time { return time.Unix(1794700800, 0) }})
+		s, err := chunkstore.Open(dir, chunkstore.Options{WALDir: filepath.Join(filepath.Dir(dir), "wal"), MemTableSize: 1 << 20, Now: func() time.Time { return time.Unix(1794700800, 0) }})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -202,6 +206,7 @@ func TestReadOnlyUnflushedWAL(t *testing.T) {
 		// Exit without Close/Flush: the reader must replay this synced WAL in memory.
 		os.Exit(0)
 	}
+	t.Parallel()
 	root := t.TempDir()
 	dir := filepath.Join(root, "store")
 	if err := os.Mkdir(filepath.Join(root, "wal"), 0700); err != nil {

@@ -47,6 +47,7 @@ expiration = 24h
 }
 
 func TestReadWhisperExpirationRejectsInvalidRules(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		body string

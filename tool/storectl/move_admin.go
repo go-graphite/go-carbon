@@ -154,7 +154,7 @@ func copyMoveWithToken(endpoint, source, id, token string, now int64, out io.Wri
 		if source == "" {
 			return errors.New("copy requires --from")
 		}
-		response, e := partGet(context.Background(), client, source, "/snapshot.json", token)
+		response, e := canonicalPartGet(context.Background(), client, source, "/snapshot.json", token)
 		if e != nil {
 			return e
 		}
@@ -194,7 +194,7 @@ func copyMoveWithToken(endpoint, source, id, token string, now int64, out io.Wri
 			if source == "" {
 				return errors.New("unfinished copy requires --from")
 			}
-			response, err = partGet(context.Background(), client, source, "/parts/"+p.Name, token)
+			response, err = canonicalPartGet(context.Background(), client, source, "/parts/"+p.Name, token)
 			if err != nil {
 				return err
 			}

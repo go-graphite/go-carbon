@@ -681,6 +681,7 @@ func TestMoverSplitsOversizedBatches(t *testing.T) {
 	}))
 	defer dst.Close()
 	root := fixturePlan(t, src.URL, dst.URL, names)
+	registerUnsyncedStateDir(t, root)
 	o := testOptions(root)
 	o.deleteMode = "auto"
 	if err := run(ctx, o); err != nil {

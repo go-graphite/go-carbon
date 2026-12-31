@@ -9,6 +9,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestStateCachePrewarmRules(t *testing.T) {
@@ -65,8 +67,9 @@ func prewarmNames(prefix string, n int) iter.Seq[string] {
 func TestPrewarmMetadataLoadsCatalog(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dir := t.TempDir()
-	db, err := Open(dir, Options{MetadataCacheSize: 64 << 20, SyncInterval: time.Hour})
+	const dir = "/store"
+	opts := Options{fs: vfs.NewMem(), MetadataCacheSize: 64 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
+	db, err := Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +82,7 @@ func TestPrewarmMetadataLoadsCatalog(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = Open(dir, Options{MetadataCacheSize: 64 << 20, SyncInterval: time.Hour})
+	db, err = Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +125,7 @@ func TestPrewarmMetadataStopsWhenFull(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	st := testState("filler.00000000", 1)
-	db, err := Open(t.TempDir(), Options{MetadataCacheSize: 2 * st.size * metricStripes, SyncInterval: time.Hour})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 2 * st.size * metricStripes, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +163,7 @@ func TestPrewarmMetadataSkipsFullShards(t *testing.T) {
 	ctx := context.Background()
 	st := testState("warm.000000", 1)
 	// Room for about one metric per shard.
-	db, err := Open(t.TempDir(), Options{MetadataCacheSize: (st.size + st.size/2) * metricStripes, SyncInterval: time.Hour})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: (st.size + st.size/2) * metricStripes, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +199,7 @@ func endless(yield func(string) bool) {
 func TestPrewarmMetadataStopsPromptly(t *testing.T) {
 	for _, how := range []string{"context", "StopBackground", "Close"} {
 		t.Run(how, func(t *testing.T) {
-			db, err := Open(t.TempDir(), Options{MetadataCacheSize: 64 << 20, SyncInterval: time.Hour})
+			db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 64 << 20, SyncInterval: time.Hour})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -273,7 +276,7 @@ func TestPrewarmMetadataStopsPromptly(t *testing.T) {
 
 func TestPrewarmMetadataPacesReads(t *testing.T) {
 	t.Parallel()
-	db, err := Open(t.TempDir(), Options{MetadataCacheSize: 64 << 20, SyncInterval: time.Hour})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 64 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +295,7 @@ func TestPrewarmMetadataPacesReads(t *testing.T) {
 
 func TestPrewarmMetadataNeedsCache(t *testing.T) {
 	t.Parallel()
-	db, err := Open(t.TempDir(), Options{})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +312,7 @@ func TestPrewarmMetadataNeedsCache(t *testing.T) {
 // priority fills first claim on a small cache without evicting them.
 func TestPrewarmCatalogAfterPriority(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(t.TempDir(), Options{ExactBlocks: true, MetadataCacheSize: 4 << 20, MemTableSize: 1 << 20, CacheSize: 1 << 20, SyncInterval: time.Hour})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MetadataCacheSize: 4 << 20, MemTableSize: 1 << 20, CacheSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +359,7 @@ func TestPrewarmCatalogAfterPriority(t *testing.T) {
 func TestPrewarmCatalogStopsWhilePaced(t *testing.T) {
 	for _, how := range []string{"context", "StopBackground", "Close"} {
 		t.Run(how, func(t *testing.T) {
-			db, err := Open(t.TempDir(), Options{ExactBlocks: true, MetadataCacheSize: 1 << 20, MemTableSize: 1 << 20, CacheSize: 1 << 20})
+			db, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MetadataCacheSize: 1 << 20, MemTableSize: 1 << 20, CacheSize: 1 << 20})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -405,7 +408,7 @@ func TestPrewarmCatalogStopsWhilePaced(t *testing.T) {
 }
 
 func TestPrewarmWaitsForInput(t *testing.T) {
-	db, err := Open(t.TempDir(), Options{MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,7 +438,7 @@ func TestPrewarmWaitsForInput(t *testing.T) {
 
 func TestPrewarmByteRate(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(t.TempDir(), Options{ExactBlocks: true, MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -470,7 +473,7 @@ func TestPrewarmByteRate(t *testing.T) {
 
 func TestPrewarmCatalogParallelWindows(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(t.TempDir(), Options{MetadataCacheSize: 1 << 20, MemTableSize: 1 << 20, CacheSize: 1 << 20})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 1 << 20, MemTableSize: 1 << 20, CacheSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -511,7 +514,7 @@ func TestPrewarmCatalogParallelWindows(t *testing.T) {
 
 func TestPrewarmPendingCatalog(t *testing.T) {
 	ctx := context.Background()
-	db, err := Open(t.TempDir(), Options{MetadataCacheSize: 4 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 4 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +546,7 @@ func TestPrewarmPendingCatalog(t *testing.T) {
 }
 
 func TestPrewarmPendingCancelsBeforeInput(t *testing.T) {
-	db, err := Open(t.TempDir(), Options{MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -574,7 +577,7 @@ func TestDefaultPrewarmWorkers(t *testing.T) {
 }
 
 func TestPrewarmProgressIncludesRemainingCatalog(t *testing.T) {
-	db, err := Open(t.TempDir(), Options{MetadataCacheSize: 4 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 4 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -605,7 +608,7 @@ func TestPrewarmProgressIncludesRemainingCatalog(t *testing.T) {
 
 func TestPrewarmProgressWithNoRemainingPass(t *testing.T) {
 	for _, names := range [][]string{nil, {"only"}} {
-		db, err := Open(t.TempDir(), Options{MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+		db, err := Open("/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 1 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 		if err != nil {
 			t.Fatal(err)
 		}

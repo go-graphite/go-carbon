@@ -17,11 +17,13 @@ import (
 )
 
 func TestNativeCombineDifferential(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []struct {
 		name                  string
 		continuation, buckets bool
 	}{{"exact", false, false}, {"v6", true, false}, {"v7", true, true}} {
 		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := context.Background()
 			source := nativeMemoryStore(t, mode.continuation, mode.buckets)
 			target := nativeMemoryStore(t, mode.continuation, mode.buckets)
@@ -372,9 +374,14 @@ func TestNativeCombineSeveralBucketedHistories(t *testing.T) {
 }
 
 func TestNativeCombineLargeRangePublishesBeforePreparingNextBatch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	source, target := nativeMemoryStore(t, true, true), nativeMemoryStore(t, true, true)
-	names := make([]string, 1024)
+	const batchSize = 32
+	// Three full batches and a partial batch exercise repeated publication
+	// boundaries as well as the final short batch.
+	const count = 3*batchSize + 1
+	names := make([]string, count)
 	for i := range names {
 		names[i] = fmt.Sprintf("bounded.%04d", i)
 		putTransferPoints(t, source, names[i], []store.Point{{Timestamp: 999800, Value: 1}})
@@ -394,7 +401,7 @@ func TestNativeCombineLargeRangePublishesBeforePreparingNextBatch(t *testing.T) 
 	target.NativeCombineHookForTest(func(stage string) error {
 		switch stage {
 		case "combine-before-publish":
-			if published != batches*32 {
+			if published != batches*batchSize {
 				return fmt.Errorf("prepared next batch before publication: %d/%d", published, batches)
 			}
 			batches++
@@ -411,7 +418,7 @@ func TestNativeCombineLargeRangePublishesBeforePreparingNextBatch(t *testing.T) 
 	if err := <-exported; err != nil {
 		t.Fatal(err)
 	}
-	if receipt.CopiedCount != len(names) || batches != 32 {
+	if receipt.CopiedCount != len(names) || batches != (len(names)+batchSize-1)/batchSize {
 		t.Fatal("range was not published in bounded batches", receipt.CopiedCount, batches)
 	}
 	for _, name := range names {

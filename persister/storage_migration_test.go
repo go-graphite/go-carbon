@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/whisperio"
@@ -11,12 +12,11 @@ import (
 )
 
 func TestStorageExactMigrationOOOAndBufferedRollups(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
-	now := storageTestClock(t)
+	t.Parallel()
 	for _, method := range []whisper.AggregationMethod{whisper.Average, whisper.Sum, whisper.First, whisper.Last, whisper.Min, whisper.Max} {
 		t.Run(method.String(), func(t *testing.T) {
+			parallelStorageCase(t)
+			now := new(atomic.Int64)
 			now.Store(storageEpoch)
 			source := newStorageBackend(t, "cwhisper-ooo", now)
 			destination := newStorageBackend(t, "pebble-exact", now)
@@ -60,7 +60,9 @@ func TestStorageExactMigrationOOOAndBufferedRollups(t *testing.T) {
 }
 
 func TestStorageExactPostMigrationCorrectionsMatchCWhisper(t *testing.T) {
-	now := storageTestClock(t)
+	parallelStorageCase(t)
+	now := new(atomic.Int64)
+	now.Store(storageEpoch)
 	source := newStorageBackend(t, "cwhisper-ooo", now)
 	destination := newStorageBackend(t, "pebble-exact", now)
 	config := storageConfig("metric", "1s:1h,60s:1d,3600s:30d", whisper.Average, .5)

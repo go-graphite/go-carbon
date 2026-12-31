@@ -603,8 +603,8 @@ const (
 	// cannot take: sidecar files, shared references, an empty slot zero with
 	// points, off-grid slots, or a write that would expose unallocated slots.
 	TransferMergeFallbackClassic = "classic"
-	// TransferMergeFallbackNaN: a copy holds NaN (or off-grid) points that
-	// the union drops; an append would keep them in the source's blocks.
+	// TransferMergeFallbackNaN: a copy holds NaN, off-grid, or repaired Inf points that
+	// the union changes; an append would preserve the unnormalized values.
 	TransferMergeFallbackNaN = "nan"
 	// TransferMergeFallbackOverlap: a target point is at or before the
 	// source's newest block point.
@@ -755,7 +755,7 @@ func (s *Store) prepareTransfer(ctx context.Context, records []TransferMetric, m
 			if m.Continuation && old.Continuation {
 				fallback, classic := TransferMergeFallbackDisabled, false
 				if merger, ok := s.continuation.(ContinuationArchiveMerger); normalized && ok && !s.transferMergeAppendOff {
-					// The union dropped points the appended copy would keep, so
+					// The union dropped or repaired points the appended copy would keep, so
 					// the merger's verify would fail after doing all its work.
 					fallback = TransferMergeFallbackNaN
 				} else if ok && !s.transferMergeAppendOff {
@@ -901,8 +901,8 @@ func retainTransferSlotsAt(points []Point, retention Retention, now int64) []Poi
 }
 
 // retainTransferSlots applies the same finite archive capacity as an ordinary
-// writer. fillArchive has already resolved equal timestamps in the target's
-// favor and sorted them. Different timestamps can still alias a circular slot
+// writer. fillArchive has already resolved equal timestamps (finite targets
+// win) and sorted them. Different timestamps can still alias a circular slot
 // after the target has advanced past the source's last write; keep the newer
 // interval while preserving every non-aliased point, even in sparse archives.
 func retainTransferSlots(points []Point, retention Retention) []Point {
@@ -1085,6 +1085,80 @@ func (s *Store) VerifyTransfer(ctx context.Context, proofs []TransferProof) erro
 		}
 	}
 	return nil
+}
+
+// VerifyTransferCopy reports, per record, whether this store's current metric
+// of that name was created by a verbatim copy of exactly that source export:
+// the import receipt matches the proof such a copy wrote, and the metric is
+// still at the revision the copy published. It lets a retry recover a copy
+// whose reply was lost, without trusting a point digest. Any mismatch (a
+// merge, another source version, rewritten source keys, a recreated target)
+// is false. So is any later write to the target: it keeps the receipt but can
+// displace a copied point from its archive slot. The copy must be visible
+// before the WAL sync and still at the same revision after it. An import can
+// publish a copy before its final sync. Records are not imported.
+func (s *Store) VerifyTransferCopy(ctx context.Context, records []TransferMetric) ([]bool, error) {
+	ctx, finish, err := s.beginRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer finish()
+	before := s.db.NewSnapshot()
+	defer before.Close()
+	if err := s.Sync(); err != nil {
+		return nil, err
+	}
+	if s.transferReadTestHook != nil {
+		s.transferReadTestHook()
+	}
+	after := s.db.NewSnapshot()
+	defer after.Close()
+	copied := make([]bool, len(records))
+	var encoder transferProofEncoder
+	for i := range records {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		s.checkContinuationIndexes(&records[i]) // as ImportTransfer, before the digest
+		r := records[i]
+		m, err := metadataFrom(before, r.Config.Name)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if m.Revision != 1 { // a copy publishes its target at revision 1
+			continue
+		}
+		proof := TransferProof{Source: r.Version, Target: transferVersion(m),
+			Digest: transferDigest(r), KeyCount: len(r.Keys), Counts: r.Counts, Sampled: r.PointDigest != ""}
+		want, err := encoder.digest(&proof)
+		if err != nil {
+			return nil, err
+		}
+		receipt, closer, err := before.Get(transferReceiptKey(m))
+		if errors.Is(err, pebble.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		matches := bytes.Equal(want[:], receipt)
+		_ = closer.Close()
+		if !matches {
+			continue
+		}
+		current, err := metadataFrom(after, r.Config.Name)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		copied[i] = transferVersion(current) == proof.Target
+	}
+	return copied, nil
 }
 
 // DeleteTransfer is an atomic, durable conditional delete of a bounded batch.
@@ -1688,3 +1762,7 @@ func (s *Store) SetTransferPending(pending func(string) bool, anyPending ...func
 func (s *Store) pendingTransfer(name string) bool {
 	return s.transferPending != nil && s.transferPending(name)
 }
+
+// HasPendingWrites reports whether the app write cache still queues points for
+// name. Stored activity (Metadata.LastUpdate) does not reflect them yet.
+func (s *Store) HasPendingWrites(name string) bool { return s.pendingTransfer(name) }

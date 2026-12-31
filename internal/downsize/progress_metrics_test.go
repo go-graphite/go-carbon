@@ -40,17 +40,17 @@ func TestProgressMetricsWireAndSyncPhases(t *testing.T) {
 	p.observeStoreWait(0, true)
 	p.storeWaitStarted = time.Now().Add(-time.Second)
 	for index, phase := range []string{"copy", "fill", "verify round 2"} {
-		p.observe("state/progress.json", progressSnapshot{Phase: phase, Done: 12, Total: 20, Rate: 3.5, Status: "running", FreshDone: 5, FreshDoneAvailable: true, Quarantined: 2, PolicySkipped: 1, LegacyRevalidated: 9, LegacyAdopted: 7, LegacyReverified: 2, PhaseRegressions: 1, AmbiguousReceiptNames: 2, ReceiptContradictions: 3})
+		p.observe("state/progress.json", progressSnapshot{Phase: phase, Done: 12, Total: 20, Rate: 3.5, Status: "running", FreshDone: 5, FreshDoneAvailable: true, Quarantined: 2, PolicySkipped: 1, LegacyRevalidated: 9, LegacyAdopted: 7, LegacyReverified: 2, PhaseRegressions: 1, AmbiguousReceiptNames: 2, ReceiptContradictions: 3, OwnershipExcluded: 8})
 		// Internal copy progress must not replace parent sync phase or totals.
 		p.observe("nested.progress.json", progressSnapshot{Done: 999, Total: 999})
 		p.send()
 		got := map[string]string{}
-		count := 33
+		count := 38 // includes bytes_done, bytes_per_second, bytes_left_estimate and eta_bytes_seconds
 		if index == 0 {
 			count++
 		}
 		if index > 0 {
-			count += 2
+			count += 3
 		}
 		for i := 0; i < count; i++ {
 			select {
@@ -72,6 +72,9 @@ func TestProgressMetricsWireAndSyncPhases(t *testing.T) {
 		}
 		if got[p.prefix+".ambiguous_receipt_names"] != "2" || got[p.prefix+".receipt_contradictions"] != "3" {
 			t.Fatal("missing receipt recovery metrics", got)
+		}
+		if got[p.prefix+".ownership_excluded"] != "8" {
+			t.Fatal("missing ownership exclusion gauge", got)
 		}
 		if got[p.prefix+".phase_regressions"] != "1" {
 			t.Fatal("missing refused regression metric", got)
@@ -95,7 +98,7 @@ func TestProgressMetricsWireAndSyncPhases(t *testing.T) {
 		t.Fatal("wait duration lost", p.storeWaitSeconds)
 	}
 	p.observe("state/progress.json", progressSnapshot{Phase: "verify round 2", Status: "incomplete", RepairFailedNames: 7})
-	for i := 0; i < 33; i++ {
+	for i := 0; i < 38; i++ {
 		select {
 		case line := <-lines:
 			if strings.Contains(line, ".repair_failed_names ") && !strings.Contains(line, ".repair_failed_names 7 ") {
@@ -124,7 +127,7 @@ func TestProgressMetricsTokens(t *testing.T) {
 }
 
 func TestProgressMetricsUsesProgressFileSnapshot(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "progress.json")
+	path := filepath.Join(unsyncedStateDir(t), "progress.json")
 	var observed progressSnapshot
 	outputMu.Lock()
 	progressObserver = func(gotPath string, p progressSnapshot) {
@@ -162,7 +165,7 @@ func TestProgressMetricsUsesProgressFileSnapshot(t *testing.T) {
 }
 
 func TestProgressMetricsSourceBatchPreservesControllerPhase(t *testing.T) {
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	j, err := openSyncJournal(filepath.Join(dir, "sync.jsonl"), "phase")
 	if err != nil {
 		t.Fatal(err)
@@ -185,7 +188,7 @@ func TestProgressMetricsSourceBatchPreservesControllerPhase(t *testing.T) {
 // previous client, even though its journal has grown and concurrency changes.
 func TestProgressMetricsLegacyResumeKeepsIdentity(t *testing.T) {
 	f, src, dst := newFakeCopy(t, []string{"a", "b", "c"})
-	state := filepath.Join(t.TempDir(), "copy.jsonl")
+	state := filepath.Join(unsyncedStateDir(t), "copy.jsonl")
 	fixture, err := os.ReadFile("testdata/legacy-copy.jsonl")
 	if err != nil {
 		t.Fatal(err)
@@ -250,7 +253,7 @@ func TestProgressMetricsLegacyResumeKeepsIdentity(t *testing.T) {
 			}
 		}
 	}
-	args := []string{"sync", "--from", src, "--to", dst, "--state", state, "--no-ready", "--jwt-secret", syncTestJWTSecret(t), "--no-verify", "--streams", "1"}
+	args := []string{"sync", "--from", src, "--to", dst, "--state", state, "--jwt-secret", syncTestJWTSecret(t), "--no-verify", "--streams", "1"}
 	first := invoke(args)
 	args = []string{"sync", "--resume", state + ".sync", "--streams", "2"}
 	second := invoke(args)
@@ -263,7 +266,7 @@ func TestProgressMetricsLegacyResumeKeepsIdentity(t *testing.T) {
 }
 
 func TestProgressMetricsStateIdentityAndParentTransition(t *testing.T) {
-	state := filepath.Join(t.TempDir(), "state")
+	state := filepath.Join(unsyncedStateDir(t), "state")
 	prefix, canonical := progressMetricIdentity("runner", []string{"sync", "--state", state})
 	for _, args := range [][]string{
 		{"sync", "--state=" + filepath.Join(filepath.Dir(state), ".", "state")},
@@ -288,9 +291,11 @@ func TestProgressMetricsStateIdentityAndParentTransition(t *testing.T) {
 }
 
 func TestProgressMetricHumanLabels(t *testing.T) {
-	host := "runner-" + metricToken(t.TempDir())
-	cache, _ := os.UserCacheDir()
-	t.Cleanup(func() { _ = os.RemoveAll(filepath.Join(cache, "storectl", "metric-labels", host)) })
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	t.Setenv("HOME", cache)
+	t.Setenv("LocalAppData", cache)
+	const host = "runner"
 	dir := t.TempDir()
 	state := filepath.Join(dir, "Night Copy")
 	prefix, _ := progressMetricIdentity(host, []string{"sync", "--state", state})
@@ -405,7 +410,7 @@ func TestProgressMetricsETAPhaseSwitch(t *testing.T) {
 }
 
 func TestProgressMetricsReadyObserved(t *testing.T) {
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	if err := atomicStateJSON(filepath.Join(state, "progress.json"), progressSnapshot{Phase: "verify round 1"}); err != nil {
 		t.Fatal(err)
 	}

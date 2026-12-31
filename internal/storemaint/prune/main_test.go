@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -210,11 +211,10 @@ func TestDiskStatsAndAutoBudget(t *testing.T) {
 }
 
 func TestGateChangesAndEndpointFailuresStopBeforeMoreRemoval(t *testing.T) {
-	requests := 0
+	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
 		phase := "shared"
-		if requests > 1 {
+		if requests.Add(1) > 1 {
 			phase = "files"
 		}
 		fmt.Fprintf(w, `{"storage":{"migration":{"phase":%q,"in_flight":0}}}`, phase)
@@ -258,6 +258,7 @@ func TestEndpointTimeoutsPauseRemovalUntilTheGateAnswers(t *testing.T) {
 		ok          bool
 	}{{"tolerated", 3, true}, {"exhausted", 1, false}} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			var requests atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if n := requests.Add(1); n == 2 || n == 3 {
@@ -268,11 +269,13 @@ func TestEndpointTimeoutsPauseRemovalUntilTheGateAnswers(t *testing.T) {
 			}))
 			defer server.Close()
 			root := t.TempDir()
-			for i := range 40 {
+			// Pace this small tree so it still spans both failed probes and
+			// the next successful health sample in the tolerated case.
+			for i := range 12 {
 				makeDir(t, filepath.Join(root, fmt.Sprint(i), "x"))
 			}
 			var out bytes.Buffer
-			err := run(context.Background(), options{root: root, admin: server.URL, metrics: server.URL, dirsPerSecond: 200,
+			err := run(context.Background(), options{root: root, admin: server.URL, metrics: server.URL, dirsPerSecond: 40,
 				interval: 100 * time.Millisecond, endpointTimeout: 50 * time.Millisecond, maxTimeouts: tc.maxTimeouts}, &out)
 			entries, readErr := os.ReadDir(root)
 			if readErr != nil {
@@ -292,35 +295,38 @@ func TestEndpointTimeoutsPauseRemovalUntilTheGateAnswers(t *testing.T) {
 }
 
 func TestPauseHoldsUntilResumedOrCancelled(t *testing.T) {
-	var p pause
-	if err := p.wait(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	p.set(true)
-	done := make(chan error, 1)
-	go func() { done <- p.wait(context.Background()) }()
-	select {
-	case err := <-done:
-		t.Fatal("paused wait returned", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	p.set(false)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	p.set(true)
-	ctx, cancel := context.WithCancelCause(context.Background())
-	cancel(errStopFile)
-	if err := p.wait(ctx); !errors.Is(err, errStopFile) {
-		t.Fatal("cancel did not release a paused wait", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var p pause
+		if err := p.wait(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		p.set(true)
+		done := make(chan error, 1)
+		go func() { done <- p.wait(context.Background()) }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatal("paused wait returned", err)
+		default:
+		}
+		p.set(false)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		p.set(true)
+		ctx, cancel := context.WithCancelCause(context.Background())
+		cancel(errStopFile)
+		if err := p.wait(ctx); !errors.Is(err, errStopFile) {
+			t.Fatal("cancel did not release a paused wait", err)
+		}
+	})
 }
 
 func TestWalkPrunesAcrossDirectoryReadBatches(t *testing.T) {
 	root := t.TempDir()
 	// A small getdents buffer exercises mutation between batches with only a
 	// few directories, instead of building a large filesystem benchmark here.
-	const dirs = 64
+	const dirs = 24
 	for i := 0; i < dirs; i++ {
 		makeDir(t, filepath.Join(root, fmt.Sprintf("d%03d", i)))
 	}

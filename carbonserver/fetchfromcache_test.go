@@ -16,6 +16,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/points"
@@ -349,13 +350,13 @@ func cacheOnlyFixture(now int) []points.Point {
 		v := float64(rng.Intn(1_000_000))/7 - 30000
 		pts = append(pts, points.Point{Timestamp: int64(ts), Value: v})
 	}
-	for ts := now - 2*3600; ts <= now; ts += 1 + rng.Intn(3) {
+	for ts := now - 5*60; ts <= now; ts += 1 + rng.Intn(3) {
 		add(ts)
 	}
-	for ts := now - 4*86400; ts < now-2*3600; ts += 20 + rng.Intn(40) {
+	for ts := now - 4*86400; ts < now-5*60; ts += 480 + rng.Intn(240) {
 		add(ts)
 	}
-	for ts := now - 86400 - 1800; ts < now-86400+600; ts++ { // across the 1s retention edge
+	for ts := now - 86400 - 180; ts < now-86400+180; ts++ { // across the 1s retention edge
 		if rng.Intn(4) != 0 {
 			add(ts)
 		}
@@ -381,57 +382,77 @@ func cacheOnlyRequests(now int) []cacheOnlyRequest {
 // Write the same points into each stored backend and require the cache-only
 // answer to equal the stored one value for value, bit for bit.
 func TestCacheOnlyMatchesStoredWhisper(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real compressed and uncompressed Whisper files for each aggregation")
+	}
 	t.Parallel()
 	for _, compressed := range []bool{false, true} {
 		t.Run(fmt.Sprintf("compressed=%v", compressed), func(t *testing.T) {
 			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				time.Sleep(cacheOnlyClockShift)
-				now := int(time.Now().Unix())
-				cached := cacheOnlyFixture(now)
-				retentions, err := whisper.ParseRetentionDefs(cacheOnlySchema)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, method := range cacheOnlyMethods {
-					for _, xff := range []float64{0, 0.02, 0.5} {
-						label := fmt.Sprintf("%s xff=%v", method, xff)
-						cacheOnly := newCacheOnlyListener(t, t.TempDir(), cached, method, xff)
-						dir := t.TempDir()
-						w, err := whisper.CreateWithOptions(cacheOnlyWhisperPath(t, dir), retentions, method, float32(xff),
-							&whisper.Options{Compressed: compressed, OutOfOrder: compressed, Sparse: true})
-						if err != nil {
-							t.Fatal(err)
-						}
-						batch := make([]*whisper.TimeSeriesPoint, len(cached))
-						for i, p := range cached {
-							batch[i] = &whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value}
-						}
-						if err := w.UpdateMany(batch); err != nil {
-							t.Fatal(err)
-						}
-						if err := w.Close(); err != nil {
-							t.Fatal(err)
-						}
-						stored := newCacheOnlyListener(t, dir, nil, method, xff)
-						for _, req := range cacheOnlyRequests(now) {
-							want, err := stored.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
-							if err != nil {
-								t.Fatal(label, err)
-							}
-							got, err := cacheOnly.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
-							if err != nil {
-								t.Fatal(label, err)
-							}
-							if n := sameSeries(t, fmt.Sprintf("%s %+v", label, req), got, want); n == 0 && xff == 0 {
-								t.Fatalf("%s %+v: no values compared", label, req)
-							}
-						}
-					}
-				}
-			})
+			for _, method := range cacheOnlyMethods {
+				t.Run(fmt.Sprint(method), func(t *testing.T) {
+					t.Parallel()
+					checkCacheOnlyAgainstWhisper(t, compressed, method)
+				})
+			}
 		})
 	}
+}
+
+func checkCacheOnlyAgainstWhisper(t *testing.T, compressed bool, method whisper.AggregationMethod) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(cacheOnlyClockShift)
+		now := int(time.Now().Unix())
+		cached := cacheOnlyFixture(now)
+		retentions, err := whisper.ParseRetentionDefs(cacheOnlySchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		empty, dir := t.TempDir(), t.TempDir()
+		path := cacheOnlyWhisperPath(t, dir)
+		requests := cacheOnlyRequests(now)
+		samples := make([]whisper.TimeSeriesPoint, len(cached))
+		batch := make([]*whisper.TimeSeriesPoint, len(cached))
+		for _, xff := range []float64{0, 0.02, 0.5} {
+			label := fmt.Sprintf("%s xff=%v", method, xff)
+			cacheOnly := newCacheOnlyListener(t, empty, cached, method, xff)
+			w, err := whisper.CreateWithOptions(path, retentions, method, float32(xff),
+				&whisper.Options{Compressed: compressed, OutOfOrder: compressed, Sparse: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, p := range cached {
+				samples[i] = whisper.TimeSeriesPoint{Time: int(p.Timestamp), Value: p.Value}
+				batch[i] = &samples[i]
+			}
+			if err := w.UpdateMany(batch); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+			stored := newCacheOnlyListener(t, dir, nil, method, xff)
+			for _, req := range requests {
+				want, err := stored.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
+				if err != nil {
+					t.Fatal(label, err)
+				}
+				got, err := cacheOnly.fetchSingleMetric(context.Background(), cacheOnlyMetric, "", int32(req.from), int32(req.until))
+				if err != nil {
+					t.Fatal(label, err)
+				}
+				if n := sameSeries(t, fmt.Sprintf("%s %+v", label, req), got, want); n == 0 && xff == 0 {
+					t.Fatalf("%s %+v: no values compared", label, req)
+				}
+			}
+			for _, file := range []string{path, whisper.OutOfOrderSidecarPath(path)} {
+				if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+					t.Fatal(err)
+				}
+			}
+		}
+	})
 }
 
 func TestCacheOnlyMatchesSharedStore(t *testing.T) {
@@ -441,14 +462,14 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
-			options := store.Options{Now: func() time.Time { return time.Unix(now, 0) }}
+			options := store.Options{Now: func() time.Time { return time.Unix(now, 0) }, CacheSize: 1 << 20, MemTableSize: 1 << 20}
 			switch mode {
 			case "exact":
 				options.ExactBlocks = true
 			case "continuation":
 				options.ExactBlocks, options.TimeBuckets, options.Continuation = true, true, &whisperio.ContinuationCodec{}
 			}
-			db, err := store.Open(t.TempDir(), options)
+			db, err := store.Open("/store", options.WithFS(vfs.NewMem()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -470,6 +491,8 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 			for i, p := range cached {
 				input[i] = store.Point{Timestamp: p.Timestamp, Value: p.Value}
 			}
+			empty := t.TempDir()
+			requests := cacheOnlyRequests(now)
 			for _, method := range cacheOnlyMethods {
 				for _, xff := range []float64{0, 0.02, 0.5} {
 					label := fmt.Sprintf("%s xff=%v", method, xff)
@@ -477,7 +500,7 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 					cache := []points.Point(nil)
 					l := NewCarbonserverListener(func(string) []points.Point { return cache })
 					l.logger, l.accessLogger = zap.NewNop(), zap.NewNop()
-					l.SetWhisperData(t.TempDir())
+					l.SetWhisperData(empty)
 					l.SetCacheGetMetricsFunc(func() []map[string]struct{} { return nil })
 					l.SetConfigRetriever(fixedConfigRetriever(t, cacheOnlySchema, method, xff))
 					l.SetMetricStore(db)
@@ -485,7 +508,7 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 					// Not in the store yet: answered from the cache.
 					cache = cached
 					var cacheOnly []response
-					for _, req := range cacheOnlyRequests(now) {
+					for _, req := range requests {
 						r, err := l.fetchSingleMetric(context.Background(), name, "", int32(req.from), int32(req.until))
 						if err != nil {
 							t.Fatal(label, err)
@@ -500,7 +523,7 @@ func TestCacheOnlyMatchesSharedStore(t *testing.T) {
 					if err := db.UpdateMany(ctx, name, input); err != nil {
 						t.Fatal(err)
 					}
-					for i, req := range cacheOnlyRequests(now) {
+					for i, req := range requests {
 						want, err := l.fetchSingleMetric(context.Background(), name, "", int32(req.from), int32(req.until))
 						if err != nil {
 							t.Fatal(label, err)

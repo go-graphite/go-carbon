@@ -84,6 +84,7 @@ func TestQueueRegionRehash(t *testing.T) {
 }
 
 func TestQueueConcurrentRestoreLiveWriteout(t *testing.T) {
+	t.Parallel()
 	const metrics, rounds, workers = 2048, 8, 16
 	c := New()
 	c.SetMaxSize(0)
@@ -93,13 +94,7 @@ func TestQueueConcurrentRestoreLiveWriteout(t *testing.T) {
 	}
 	// Concentrate on a real shard so concurrent writers force multi-region
 	// walks and rehashes without constructing a multi-million-metric test cache.
-	names := make([]string, 0, metrics)
-	for candidate := 0; len(names) < metrics; candidate++ {
-		name := fmt.Sprintf("concurrent.restore.%d", candidate)
-		if xxh3.HashString(name)&(shardCount-1) == 0 {
-			names = append(names, name)
-		}
-	}
+	names := namesOnShard("concurrent.restore.", metrics, 0)
 	// Per-source unique values prove exact point conservation, including failed
 	// writes returned to the cache. Each metric has one live writer.
 	written := make(map[string][]points.Point)

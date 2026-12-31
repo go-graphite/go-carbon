@@ -15,8 +15,8 @@ import (
 func TestCompactionBudgetChangesPreserveConcurrentWrites(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(1800000000, 0)
-	path := filepath.Join(t.TempDir(), "exact")
-	opts := Options{fs: noSyncFS{FS: vfs.Default}, ExactBlocks: true, CacheSize: 32 << 20, MemTableSize: 4 << 20, CompactionWorkers: 1, L0CompactionConcurrency: 2, Now: func() time.Time { return now }}
+	const path = "/exact"
+	opts := Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, CompactionWorkers: 1, L0CompactionConcurrency: 2, Now: func() time.Time { return now }}
 	db, err := Open(path, opts)
 	if err != nil {
 		t.Fatal(err)

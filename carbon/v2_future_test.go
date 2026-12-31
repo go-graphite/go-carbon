@@ -14,7 +14,7 @@ import (
 // Two reads of one file compare equal on V2, which configure() requires to
 // accept a reload.
 func TestV2FutureLimitConfigAndCounter(t *testing.T) {
-	if got := NewConfig().V2.FutureLimit.Value(); got != 48*time.Hour {
+	if got := defaultGraphiteV2Config().FutureLimit.Value(); got != 48*time.Hour {
 		t.Fatalf("default future-limit %v, want 48h", got)
 	}
 	for body, want := range map[string]time.Duration{"[v2]\nfuture-limit = \"0s\"\n": 0, "[v2]\nfuture-limit = \"3h\"\n": 3 * time.Hour, "[v2]\n": 48 * time.Hour} {
@@ -33,7 +33,7 @@ func TestV2FutureLimitConfigAndCounter(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if cfg.V2 != again.V2 {
+		if *cfg.V2 != *again.V2 {
 			t.Fatalf("%q: V2 differs between two reads of one file, so a reload would be refused", body)
 		}
 	}

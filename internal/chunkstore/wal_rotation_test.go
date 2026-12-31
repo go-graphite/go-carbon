@@ -149,9 +149,10 @@ func TestWALRotationFailuresAreFailStop(t *testing.T) {
 func TestWALRotationConcurrentNaturalFlushAndRecycle(t *testing.T) {
 	t.Parallel()
 	var rotations, recycles atomic.Int64
-	dir := t.TempDir()
+	const dir = "/store"
+	fs := vfs.NewMem()
 	db, err := pebble.Open(dir, &pebble.Options{
-		WALRotationAsync: true, MemTableSize: 1 << 20,
+		FS: fs, WALRotationAsync: true, MemTableSize: 1 << 20,
 		EventListener: &pebble.EventListener{WALCreated: func(info pebble.WALCreateInfo) {
 			rotations.Add(1)
 			if info.RecycledFileNum != 0 {
@@ -206,7 +207,7 @@ func TestWALRotationConcurrentNaturalFlushAndRecycle(t *testing.T) {
 		t.Fatal("WAL recycling not exercised")
 	}
 	// The original synchronous implementation must read the same files.
-	db, err = pebble.Open(dir, &pebble.Options{})
+	db, err = pebble.Open(dir, &pebble.Options{FS: fs})
 	if err != nil {
 		t.Fatal(err)
 	}

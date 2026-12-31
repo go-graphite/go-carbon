@@ -6,11 +6,13 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestBlockLoadConcurrency(t *testing.T) {
 	for _, limit := range []int{0, 1, 64} {
-		s, err := Open(t.TempDir(), Options{BlockLoadConcurrency: limit})
+		s, err := Open("/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20, BlockLoadConcurrency: limit})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -22,16 +24,15 @@ func TestBlockLoadConcurrency(t *testing.T) {
 		if !gate.TryAcquire(want) || gate.TryAcquire(1) {
 			t.Fatal("initial budget not enforced")
 		}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		t.Cleanup(cancel)
 		done := make(chan error, 1)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		go func() { done <- gate.Acquire(ctx, 1) }()
-		deadline := time.Now().Add(5 * time.Second)
-		for gate.Stats().NumHadToWait == 0 && time.Now().Before(deadline) {
-			time.Sleep(time.Millisecond)
-		}
-		if gate.Stats().NumHadToWait == 0 {
-			cancel()
-			t.Fatal("waiter did not queue")
+		for gate.Stats().NumHadToWait == 0 {
+			if ctx.Err() != nil {
+				t.Fatal("waiter did not queue")
+			}
+			runtime.Gosched()
 		}
 		if err := s.SetBlockLoadConcurrency(int(want) + 1); err != nil {
 			t.Fatal(err)
@@ -75,7 +76,7 @@ func TestBlockLoadConcurrency(t *testing.T) {
 		}
 	}
 	for _, bad := range []int{-1, 1025} {
-		if _, err := Open(t.TempDir(), Options{BlockLoadConcurrency: bad}); err == nil {
+		if _, err := Open("/store", Options{fs: vfs.NewMem(), BlockLoadConcurrency: bad}); err == nil {
 			t.Fatal("invalid initial capacity accepted")
 		}
 	}
@@ -88,7 +89,7 @@ func TestBlockLoadAutomaticConcurrency(t *testing.T) {
 	for _, tc := range []struct{ cpus, want int }{{1, 16}, {16, 16}, {32, 32}, {64, 64}, {192, 192}, {256, 256}, {512, 256}} {
 		t.Run(fmt.Sprint(tc.cpus), func(t *testing.T) {
 			runtime.GOMAXPROCS(tc.cpus)
-			s, err := Open(t.TempDir(), Options{})
+			s, err := Open("/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20})
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -3,6 +3,7 @@ package carbonserver
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/protobuf/encoding/protojson"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
@@ -256,6 +259,11 @@ func (listener *CarbonserverListener) renderHandler(wr http.ResponseWriter, req 
 
 	wr.Header().Set("Content-Type", response.contentType)
 	if err != nil {
+		var globError nativeRenderGlobError
+		if listener.nativeArchive != nil && !errors.As(err, &globError) {
+			http.Error(wr, err.Error(), nativeReadStatus(err))
+			return
+		}
 		accessLogger.Error("fetch failed",
 			zap.Duration("runtime_seconds", time.Since(t0)),
 			zap.String("reason", "failed to read data"),
@@ -336,6 +344,9 @@ func (listener *CarbonserverListener) fetchWithCache(ctx context.Context, logger
 	logger = logger.WithLazy(
 		zap.String("function", "fetchWithCache"),
 	)
+	if listener.nativeArchive != nil {
+		return listener.fetchNativeWithCache(ctx, logger, format, targets, tle)
+	}
 	fromCache := false
 	var err error
 
@@ -355,18 +366,22 @@ func (listener *CarbonserverListener) fetchWithCache(ctx context.Context, logger
 		tle.CacheDuration = float64(time.Since(cacheT0)) / float64(time.Second)
 		if err == nil {
 			response = res.(fetchResponse)
-			listener.prometheus.cacheRequest("query", fromCache)
-			if fromCache {
-				atomic.AddUint64(&listener.metrics.QueryCacheHit, 1)
-			} else {
-				atomic.AddUint64(&listener.metrics.QueryCacheMiss, 1)
-			}
-			tle.FromCache = fromCache
+			listener.accountRenderCache(tle, fromCache)
 		}
 	} else {
 		response, err = listener.prepareDataProto(ctx, logger, format, targets, tle)
 	}
 	return response, fromCache, err
+}
+
+func (listener *CarbonserverListener) accountRenderCache(tle *traceLogEntries, hit bool) {
+	listener.prometheus.cacheRequest("query", hit)
+	if hit {
+		atomic.AddUint64(&listener.metrics.QueryCacheHit, 1)
+	} else {
+		atomic.AddUint64(&listener.metrics.QueryCacheMiss, 1)
+	}
+	tle.FromCache = hit
 }
 
 func getUniqueMetricNames(targets map[timeRange][]target) []string {
@@ -484,6 +499,10 @@ func (listener *CarbonserverListener) fetchTargets(ctx context.Context, format r
 }
 
 func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logger *zap.Logger, format responseFormat, targets map[timeRange][]target, tle *traceLogEntries) (fetchResponse, error) {
+	return listener.prepareDataProtoAt(ctx, logger, format, targets, tle, nil)
+}
+
+func (listener *CarbonserverListener) prepareDataProtoAt(ctx context.Context, logger *zap.Logger, format responseFormat, targets map[timeRange][]target, tle *traceLogEntries, cacheSecond *int64) (fetchResponse, error) {
 	contentType := "application/text"
 	var b []byte
 	var metricsFetched int
@@ -495,30 +514,47 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 	var responsesV2 []response
 	var wireSizeV2 int
 
-	metricNames := getUniqueMetricNames(targets)
-	// TODO: pipeline?
-	expansionT0 := time.Now()
-	expandedGlobs, isExpandCacheHit, err := listener.getExpandedGlobsWithCache(ctx, logger, "render", metricNames)
-	tle.GlobExpansionDuration = float64(time.Since(expansionT0)) / float64(time.Second)
-	tle.FindFromCache = isExpandCacheHit
-	if expandedGlobs == nil {
-		return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
-	}
-	metricGlobMap := getMetricGlobMapFromExpandedGlobs(expandedGlobs)
-	// Collect directly: a buffered channel and goroutine per request cost more
-	// than the typical single-series fetch they would overlap with.
-	prepareT0 := time.Now()
-	listener.fetchTargets(ctx, format, targets, metricGlobMap, func(r response) {
-		switch format {
-		case protoV2Format:
+	fastV2 := format == protoV2Format && listener.v2Reader != nil
+	collect := func(r response) {
+		switch {
+		case fastV2:
 			responsesV2 = append(responsesV2, r)
-		case jsonFormat:
+		case format == protoV2Format || format == jsonFormat:
 			multiv2.Metrics = append(multiv2.Metrics, r.proto2())
 		default:
 			multiv3.Metrics = append(multiv3.Metrics, r.proto3())
 		}
-	})
-	tle.PrepareDuration = float64(time.Since(prepareT0)) / float64(time.Second)
+	}
+	var err error
+	if native := listener.nativeArchive; native != nil {
+		if native.unionClassic {
+			err = listener.renderNativeUnion(ctx, logger, targets, cacheSecond, collect)
+		} else {
+			err = native.fetchTargets(ctx, targets, collect)
+		}
+		if err != nil {
+			var globError nativeRenderGlobError
+			if errors.As(err, &globError) {
+				return fetchResponse{contentType: contentType}, err
+			}
+			return fetchResponse{}, err
+		}
+	} else {
+		metricNames := getUniqueMetricNames(targets)
+		expansionT0 := time.Now()
+		var expandedGlobs []globs
+		expandedGlobs, tle.FindFromCache, err = listener.getExpandedGlobsWithCache(ctx, logger, "render", metricNames)
+		tle.GlobExpansionDuration = time.Since(expansionT0).Seconds()
+		if expandedGlobs == nil {
+			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
+		}
+		metricGlobMap := getMetricGlobMapFromExpandedGlobs(expandedGlobs)
+		// Collect directly: a buffered channel and goroutine per request cost
+		// more than the typical single-series fetch they would overlap with.
+		prepareT0 := time.Now()
+		listener.fetchTargets(ctx, format, targets, metricGlobMap, collect)
+		tle.PrepareDuration = time.Since(prepareT0).Seconds()
+	}
 
 	var metrics []string
 
@@ -527,8 +563,8 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 		return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
 	}
 
-	switch format {
-	case protoV2Format:
+	switch {
+	case fastV2:
 		if len(responsesV2) == 0 {
 			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
 		}
@@ -541,7 +577,10 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 			memoryUsed += size
 			wireSizeV2 += renderProtoV2DelimitedSize(size)
 		}
-	case jsonFormat:
+	case format == jsonFormat || format == protoV2Format:
+		if len(multiv2.Metrics) == 0 && format == protoV2Format {
+			return fetchResponse{nil, contentType, 0, 0, 0, nil, false}, err
+		}
 		metricsFetched = len(multiv2.Metrics)
 		for i := range multiv2.Metrics {
 			metrics = append(metrics, multiv2.Metrics[i].Name)
@@ -566,10 +605,18 @@ func (listener *CarbonserverListener) prepareDataProto(ctx context.Context, logg
 	// We still keep old json format, because it's painful to deal with math.NaN that can occur in new format.
 	case jsonFormat:
 		contentType = "application/json"
-		b, err = marshalRenderJSON(&multiv2)
+		if listener.v2Reader != nil {
+			b, err = marshalRenderJSON(&multiv2)
+		} else {
+			b, err = protojson.Marshal(multiv2.ProtoReflect().Interface())
+		}
 	case protoV2Format:
 		contentType = httpHeaders.ContentTypeCarbonAPIv2PB
-		b, err = marshalRenderProtoV2(responsesV2, wireSizeV2), nil
+		if fastV2 {
+			b, err = marshalRenderProtoV2(responsesV2, wireSizeV2), nil
+		} else {
+			b, err = multiv2.MarshalVT()
+		}
 	case protoV3Format:
 		contentType = httpHeaders.ContentTypeCarbonAPIv3PB
 		b, err = multiv3.MarshalVT()

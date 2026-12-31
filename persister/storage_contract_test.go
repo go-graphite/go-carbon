@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,11 +62,19 @@ func newStorageBackend(tb testing.TB, kind string, now *atomic.Int64) *storageBa
 
 func (s *storageBackend) open() (err error) {
 	if s.kind == "pebble-chunk" || s.kind == "pebble-exact" {
-		s.db, err = chunkstore.Open(filepath.Join(s.dir, "db"), chunkstore.Options{
+		opts := chunkstore.Options{
 			ExactBlocks: s.kind == "pebble-exact",
 			CacheSize:   8 << 20, MemTableSize: 4 << 20,
 			Now: func() time.Time { return time.Unix(s.now.Load(), 0) },
-		}.WithFS(s.fs))
+		}
+		if s.fs != nil {
+			opts.MemTableSize = 256 << 10
+			opts.CacheSize = 1 << 20
+			opts.CacheShards = 4
+			// Small fixtures do not need a cache worker per CPU on every open.
+			opts.TableCacheShards = 1
+		}
+		s.db, err = chunkstore.Open(filepath.Join(s.dir, "db"), opts.WithFS(s.fs))
 		return err
 	}
 	return err
@@ -164,8 +173,12 @@ func (s *storageBackend) fetch(name string, from, until int) (*storageSeries, er
 	if err != nil {
 		return nil, err
 	}
+	v, err := fetchWhisperSeries(w, from, until)
+	return v, errors.Join(err, w.Close())
+}
+
+func fetchWhisperSeries(w *whisper.Whisper, from, until int) (*storageSeries, error) {
 	v, err := w.Fetch(from, until)
-	err = errors.Join(err, w.Close())
 	if err != nil || v == nil {
 		return nil, err
 	}
@@ -235,6 +248,21 @@ func storageSeriesDiff(want, got *storageSeries) string {
 	return ""
 }
 
+// The classic oracle can serve all windows in one comparison stage from a
+// single handle. Keep independent opens for compressed reads, which carry
+// per-handle archive and sidecar state.
+func storageStageFetch(tb testing.TB, s *storageBackend, name string) (func(int, int) (*storageSeries, error), func()) {
+	tb.Helper()
+	if s.kind != "classic" {
+		return func(from, until int) (*storageSeries, error) { return s.fetch(name, from, until) }, func() {}
+	}
+	w, err := whisper.OpenWithOptions(s.path(name), s.options())
+	storageMust(tb, err)
+	return func(from, until int) (*storageSeries, error) {
+		return fetchWhisperSeries(w, from, until)
+	}, func() { storageMust(tb, w.Close()) }
+}
+
 func storageCompare(tb testing.TB, oracle, candidate *storageBackend, c storageMetricConfig, stage string) {
 	tb.Helper()
 	now := int(oracle.now.Load())
@@ -246,23 +274,30 @@ func storageCompare(tb testing.TB, oracle, candidate *storageBackend, c storageM
 			[2]int{now - age - 1, now},
 			[2]int{now - age, now + step})
 	}
-	for _, q := range queries {
-		want, wantErr := oracle.fetch(c.Name, q[0], q[1])
-		got, gotErr := candidate.fetch(c.Name, q[0], q[1])
-		if (wantErr == nil) != (gotErr == nil) {
-			tb.Fatalf("%s %s query=%v: classic error=%v candidate error=%v", candidate.kind, stage, q, wantErr, gotErr)
-		}
-		if wantErr != nil {
-			// Only deliberately invalid intervals may fail on both engines.
-			if q[0] <= q[1] {
-				tb.Fatalf("%s query=%v: classic=%v candidate=%v", stage, q, wantErr, gotErr)
+	compareWindows := func() {
+		fetchWant, closeWant := storageStageFetch(tb, oracle, c.Name)
+		defer closeWant()
+		fetchGot, closeGot := storageStageFetch(tb, candidate, c.Name)
+		defer closeGot()
+		for _, q := range queries {
+			want, wantErr := fetchWant(q[0], q[1])
+			got, gotErr := fetchGot(q[0], q[1])
+			if (wantErr == nil) != (gotErr == nil) {
+				tb.Fatalf("%s %s query=%v: classic error=%v candidate error=%v", candidate.kind, stage, q, wantErr, gotErr)
 			}
-			continue
-		}
-		if diff := storageSeriesDiff(want, got); diff != "" {
-			tb.Fatalf("%s %s metric=%s query=%v: %s", candidate.kind, stage, c.Name, q, diff)
+			if wantErr != nil {
+				// Only deliberately invalid intervals may fail on both engines.
+				if q[0] <= q[1] {
+					tb.Fatalf("%s query=%v: classic=%v candidate=%v", stage, q, wantErr, gotErr)
+				}
+				continue
+			}
+			if diff := storageSeriesDiff(want, got); diff != "" {
+				tb.Fatalf("%s %s metric=%s query=%v: %s", candidate.kind, stage, c.Name, q, diff)
+			}
 		}
 	}
+	compareWindows()
 	m, err := candidate.metadata(c.Name)
 	storageMust(tb, err)
 	if m.Name != c.Name || m.AggregationMethod != c.AggregationMethod || m.XFilesFactor != c.XFilesFactor || !whisper.NewRetentionsNoPointer(m.Retentions).Equal(whisper.NewRetentionsNoPointer(c.Retentions)) {
@@ -297,9 +332,12 @@ func storagePoints(start, count, step int) []whisper.TimeSeriesPoint {
 	return points
 }
 
-func storageTraces() []storageTrace {
+// Test cases share these immutable traces. Each update clones its input.
+var storageTraces = sync.OnceValue(func() []storageTrace {
 	dense := storagePoints(storageEpoch-180, 180, 1)
-	ordered := storageTrace{name: "ordered", retentions: "1s:5m,10s:1h,60s:6h"}
+	// Keep the full 180s primary trace and both rollups while limiting the
+	// empty slots read by the retention-boundary queries after each write.
+	ordered := storageTrace{name: "ordered", retentions: "1s:4m,10s:10m,60s:20m"}
 	for i := 0; i < len(dense); i += 30 {
 		ordered.writes = append(ordered.writes, storageWrite{points: dense[i : i+30]})
 	}
@@ -377,7 +415,7 @@ func storageTraces() []storageTrace {
 			{Time: storageEpoch - 4, Value: math.Nextafter(1, 2)},
 		}}}},
 	}
-}
+})
 
 // TestStorageParity is deliberately strict for OOO and Pebble. A difference is
 // a regression to investigate, not an automatically accepted engine exception.
@@ -392,15 +430,20 @@ func TestStorageParity(t *testing.T) {
 						parallelStorageCase(t)
 						now := new(atomic.Int64)
 						now.Store(storageEpoch)
+						oracle := newStorageMemoryBackend(t, "classic", now)
+						candidate := newStorageMemoryBackend(t, kind, now)
+						type populatedTrace struct {
+							config storageMetricConfig
+							at     int64
+						}
+						var populated []populatedTrace
 						for _, trace := range storageTraces() {
 							t.Run(trace.name, func(t *testing.T) {
 								if kind == "cwhisper" && trace.late {
 									t.Skip("plain cwhisper does not support late writes; covered by TestStorageCWhisperLateLimitation")
 								}
 								now.Store(storageEpoch)
-								oracle := newStorageMemoryBackend(t, "classic", now)
-								candidate := newStorageMemoryBackend(t, kind, now)
-								c := storageConfig("metric", trace.retentions, method, xff)
+								c := storageConfig(trace.name, trace.retentions, method, xff)
 								storageMust(t, oracle.create(c))
 								storageMust(t, candidate.create(c))
 								storageCompareStage(t, oracle, candidate, c, "empty")
@@ -410,12 +453,33 @@ func TestStorageParity(t *testing.T) {
 									storageMust(t, candidate.update(c.Name, w.points))
 									storageCompareStage(t, oracle, candidate, c, fmt.Sprintf("write=%d", i))
 								}
-								storageMust(t, candidate.reopen())
-								storageCompareStage(t, oracle, candidate, c, "reopened")
-								storageMust(t, candidate.compact([]string{c.Name}))
-								storageMust(t, candidate.reopen())
-								storageCompareStage(t, oracle, candidate, c, "compacted-and-reopened")
+								populated = append(populated, populatedTrace{config: c, at: now.Load()})
 							})
+						}
+						if len(populated) == 0 {
+							return
+						}
+
+						// Pebble reopens and compacts the entire database. Each trace
+						// owns a metric and retains its final clock for comparisons
+						// and for the per-file CWhisper compaction.
+						storageMust(t, candidate.reopen())
+						for _, trace := range populated {
+							now.Store(trace.at)
+							storageCompareStage(t, oracle, candidate, trace.config, trace.config.Name+"/reopened")
+						}
+						if candidate.db != nil {
+							storageMust(t, candidate.compact(nil))
+						} else {
+							for _, trace := range populated {
+								now.Store(trace.at)
+								storageMust(t, candidate.compact([]string{trace.config.Name}))
+							}
+						}
+						storageMust(t, candidate.reopen())
+						for _, trace := range populated {
+							now.Store(trace.at)
+							storageCompareStage(t, oracle, candidate, trace.config, trace.config.Name+"/compacted-and-reopened")
 						}
 					})
 				}

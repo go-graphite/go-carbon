@@ -370,7 +370,7 @@ func importContinuationFile(ctx context.Context, fs *continuationFiles, name str
 				group = &store.PointBlock{}
 				groups[slot/128] = group
 			}
-			if slot == 0 {
+			if slot == 0 && f.data.windowIndex != nil {
 				f.data.windowIndex.archives[ai].base = int64(p.Time)
 			}
 			within := slot % 128

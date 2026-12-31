@@ -18,12 +18,6 @@ import urllib.parse
 import urllib.request
 
 
-def port():
-    with socket.socket() as s:
-        s.bind(('127.0.0.1', 0))
-        return s.getsockname()[1]
-
-
 def eventually(fn, timeout=30):
     deadline = time.monotonic() + timeout
     last = None
@@ -44,8 +38,8 @@ def entries(path):
             if line.startswith('{') and line.endswith('\n')]
 
 
-def metrics(p):
-    with urllib.request.urlopen(f'http://127.0.0.1:{p}/metrics', timeout=2) as response:
+def metrics(addr):
+    with urllib.request.urlopen(f'http://{addr}/metrics', timeout=2) as response:
         return dict(line.split()[:2] for line in response.read().decode().splitlines()
                     if line and not line.startswith('#') and '{' not in line)
 
@@ -56,7 +50,7 @@ def stored(http, fixture, max_index):
         name = f'example.application.component.metric_{m:02d}'
         query = urllib.parse.urlencode(dict(target=name, **{'from': fixture['base']-1,
                     'until': fixture['base']+max_index//fixture['names']+2, 'format': 'json'}))
-        with urllib.request.urlopen(f'http://127.0.0.1:{http}/render/?'+query, timeout=5) as response:
+        with urllib.request.urlopen(f'http://{http}/render/?'+query, timeout=5) as response:
             data = json.load(response)
         for series in data.get('metrics', []):
             for n, value in enumerate(series['values']):
@@ -74,7 +68,7 @@ def run(root, binary, fixtures, mode, enabled, experiment):
     root.mkdir()
     for d in ['data', 'store', 'dump', 'input-log']:
         (root/d).mkdir()
-    tcp, http, prom = port(), port(), port()
+    ephemeral = "127.0.0.1:0"
     (root/'schemas.conf').write_text('[all]\npattern = .*\nretentions = 1s:2h\n')
     config = f'''[common]
 user = ""
@@ -111,7 +105,7 @@ enabled = false
 enabled = false
 [tcp]
 enabled = true
-listen = "127.0.0.1:{tcp}"
+listen = "{{tcp}}"
 [pickle]
 enabled = false
 [grpc]
@@ -120,7 +114,7 @@ enabled = false
 enabled = false
 [carbonserver]
 enabled = true
-listen = "127.0.0.1:{http}"
+listen = "{{http}}"
 scan-frequency = "200ms"
 trie-index = true
 concurrent-index = true
@@ -134,7 +128,7 @@ glob-cache-enabled = false
 enabled = true
 [pprof]
 enabled = false
-listen = "127.0.0.1:{prom}"
+listen = "{ephemeral}"
 [dump]
 enabled = true
 path = "dump"
@@ -146,7 +140,8 @@ store-input-handoff = {str(enabled).lower()}
 enabled = true
 path = "input-log"
 '''
-    (root/'carbon.conf').write_text(config)
+    config_path = root/'carbon.conf'
+    config_path.write_text(config.format(tcp=ephemeral, http=ephemeral))
     fixture = json.loads((fixtures/'fixture.json').read_text())
     chunks = [(fixtures/mode/f'{i:03d}').read_bytes() for i in range(fixture['batches'])]
     preamble = (fixtures/'preamble').read_bytes() if mode == 'stream' else b''
@@ -157,17 +152,22 @@ path = "input-log"
         p = subprocess.Popen([str(binary), '-config', 'carbon.conf'], cwd=root,
                              stdout=log, stderr=log, start_new_session=True)
         procs.append(p)
-        eventually(lambda: any(e.get('message') == 'started' for e in entries(path)))
-        return p
+        def ready():
+            if p.poll() is not None:
+                raise RuntimeError(path.read_text())
+            return next((e for e in entries(path) if e.get('message') == 'started'), None)
+        return p, eventually(ready)
     def connect():
-        s = socket.create_connection(('127.0.0.1', tcp), timeout=2)
+        host, port = tcp.rsplit(':', 1)
+        s = socket.create_connection((host, int(port)), timeout=2)
         s.settimeout(5)
         if preamble:
             s.sendall(preamble)
         sockets.append(s)
         return s
     try:
-        old = start('old')
+        old, bound = start('old')
+        tcp, http, prom = bound['tcp_addr'], bound['carbonserver_addr'], bound['admin_addr']
         conn = connect()
         # Exact receiver count before the restart, independent of sendall.
         for data in chunks[:16]:
@@ -201,11 +201,20 @@ path = "input-log"
             finally:
                 os.killpg(old.pid, signal.SIGCONT)
         restart_errors = []
+        next_ready = threading.Event()
         def restart():
+            nonlocal tcp, http, prom
             try:
+                # Shared-store reads close before the successor starts.
+                # Only input is eligible to transfer to the successor.
+                config_path.write_text(config.format(tcp=tcp if enabled else ephemeral, http=ephemeral))
                 old.send_signal(signal.SIGUSR2)
                 old.wait(30)
-                start('next')
+                _, bound = start('next')
+                if not enabled:
+                    tcp = bound['tcp_addr']
+                http, prom = bound['carbonserver_addr'], bound['admin_addr']
+                next_ready.set()
             except BaseException as error:
                 restart_errors.append(error)
         restart_thread = threading.Thread(target=restart)
@@ -243,7 +252,7 @@ path = "input-log"
                     failed += 256
                     reconnects += 1
                     conn.close()
-                    conn = eventually(connect)
+                    conn = eventually(lambda: next_ready.is_set() and connect())
                 time.sleep(.0005)
             restart_thread.join(40)
         else:

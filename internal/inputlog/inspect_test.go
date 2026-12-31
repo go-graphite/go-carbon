@@ -26,7 +26,7 @@ func inspectionFixture(t *testing.T) ([]byte, map[string][]points.Point) {
 		t.Fatal(err)
 	}
 	defer compressor.Close()
-	data := (segmentHeader{seq: 7, salt: 39, created: 123}).append(nil)
+	data := (segmentHeader{version: segmentV1, seq: 7, salt: 39, created: 123}).append(nil)
 	for i, frame := range raw {
 		payload := compressor.EncodeAll(frame, nil)
 		// Recovery would skip the first frame; inventory must retain its names

@@ -25,6 +25,7 @@ func referenceRetainSlots(points []Point, r Retention) []Point {
 }
 
 func TestTransferScratchDifferential(t *testing.T) {
+	t.Parallel()
 	rng := rand.New(rand.NewPCG(732, 91))
 	var scratch []Point
 	for trial := range 1024 {

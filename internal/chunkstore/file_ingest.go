@@ -340,6 +340,7 @@ func (s *Store) reserveFileMetricIDs(n uint64) (uint64, error) {
 	if err := batch.Commit(pebble.Sync); err != nil {
 		return 0, err
 	}
+	s.protectUnpublishedIDs(high + 1)
 	return high + 1, nil
 }
 

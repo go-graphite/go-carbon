@@ -299,7 +299,10 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 					}
 					class.StaleEvictedPoints++
 				}
-				if !store.PreferArchiveTimestamp(p.Timestamp, old.Timestamp, archive.Retention, clock().Unix()) || old.Timestamp == p.Timestamp && !math.IsNaN(old.Value) {
+				// Only this explicit import may repair an equal-time Inf. Normal
+				// live writes and ring-owner ordering retain their precedence.
+				keepEqual := old.Timestamp == p.Timestamp && !math.IsNaN(old.Value) && !store.PreferFiniteFill(p.Value, old.Value)
+				if !store.PreferArchiveTimestamp(p.Timestamp, old.Timestamp, archive.Retention, clock().Unix()) || keepEqual {
 					continue
 				}
 			}
@@ -310,6 +313,12 @@ func (c *ContinuationCodec) PlanNativeWindowPatch(ctx context.Context, kv store.
 		for group, block := range groups {
 			if err := f.setPointBlock(continuationBodyKey(f.data.id, 'p', ai, 0, group), block); err != nil {
 				return nil, class, false, err
+			}
+			// The write observer can invalidate the slot mapping. Discard
+			// the entire overlay and let the caller rebuild from the data.
+			if f.data.windowIndex == nil {
+				class.WindowPatchIndexInvalidated = true
+				return nil, class, false, nil
 			}
 		}
 	}

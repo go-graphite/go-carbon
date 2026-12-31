@@ -19,7 +19,16 @@ import (
 
 func nativeControllerStore(t *testing.T) *store.Store {
 	t.Helper()
-	s, err := store.Open("/db", store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: func() time.Time { return time.Unix(testMetricNow, 0) }}.WithFS(vfs.NewMem()))
+	return nativeControllerStoreWithOptions(t, store.Options{})
+}
+
+func nativeControllerStoreWithOptions(t *testing.T, opts store.Options) *store.Store {
+	t.Helper()
+	opts.ExactBlocks = true
+	opts.CacheSize, opts.MemTableSize = 1<<20, 1<<20
+	opts.SyncInterval = time.Hour
+	opts.Now = func() time.Time { return time.Unix(testMetricNow, 0) }
+	s, err := store.Open("/db", opts.WithFS(vfs.NewMem()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,9 +39,13 @@ func nativeControllerStore(t *testing.T) *store.Store {
 	})
 	return s
 }
-func nativeControllerService(t *testing.T, s *store.Store) http.Handler {
+func nativeControllerService(t *testing.T, s *store.Store, secretFile ...string) http.Handler {
 	t.Helper()
-	service, err := buckyd.New(buckyd.Config{TmpDir: t.TempDir(), MaxTransfers: 2, MaxBodyBytes: 1 << 20, TransferSources: []string{"127.0.0.1"}}, s)
+	config := buckyd.Config{TmpDir: t.TempDir(), MaxTransfers: 2, MaxBodyBytes: 1 << 20, TransferSources: []string{"127.0.0.1"}}
+	if len(secretFile) > 0 {
+		config.JWTSecretFile = secretFile[0]
+	}
+	service, err := buckyd.New(config, s)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -199,7 +199,7 @@ func (j *journal) appendRow(row journalRow) error {
 	if _, err = j.file.Write(append(data, '\n')); err != nil {
 		return err
 	}
-	if err = j.file.Sync(); err != nil {
+	if err = syncStateFile(j.file); err != nil {
 		return err
 	}
 	if row.Task.End > row.Task.Start {
@@ -238,13 +238,13 @@ func syncDirectory(path string) error {
 		return err
 	}
 	defer d.Close()
-	return d.Sync()
+	return syncStateFile(d)
 }
 func (j *journal) close() { _ = j.file.Close(); _ = j.lock.Close() }
 func (j *journal) compact() error {
 	if j.preserveRows {
 		j.sinceCompact = 0
-		return j.file.Sync()
+		return syncStateFile(j.file)
 	}
 
 	temporary, err := os.OpenFile(j.path+".next", os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
@@ -286,7 +286,7 @@ func (j *journal) compact() error {
 		}
 	}
 	if err == nil {
-		err = temporary.Sync()
+		err = syncStateFile(temporary)
 	}
 	err = errors.Join(err, temporary.Close())
 	if err != nil {

@@ -3,16 +3,18 @@ package chunkstore
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestArchiveValuesCommitAtomicallyAndRemoveMergedSlots(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dir := filepath.Join(t.TempDir(), "exact")
-	db, now := openTestStore(t, dir, Options{ExactBlocks: true})
+	const dir = "/exact"
+	opts := Options{fs: vfs.NewMem(), ExactBlocks: true}
+	db, now := openTestStore(t, dir, opts)
 	defer func() { _ = db.Close() }()
 	timestamp := int64(now/60*60 - 60)
 	_, err := db.Create(ctx, MetricConfig{Name: "mirror", Retentions: []Retention{{Step: 1, Count: 3600}, {Step: 60, Count: 1440}}, AggregationMethod: Sum})
@@ -73,10 +75,7 @@ func TestArchiveValuesCommitAtomicallyAndRemoveMergedSlots(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = Open(dir, Options{ExactBlocks: true})
-	if err != nil {
-		t.Fatal(err)
-	}
+	db, _ = openTestStore(t, dir, opts)
 	snapshot, err := db.Snapshot(ctx, "mirror")
 	if err != nil {
 		t.Fatal(err)

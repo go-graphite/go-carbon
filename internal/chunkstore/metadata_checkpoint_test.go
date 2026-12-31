@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,14 +16,28 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func checkpointOptions() Options {
-	return Options{MetadataCacheSize: 2 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: func() time.Time { return time.Unix(20, 0) }}
+	// Use real paths for inspection, corruption and reopen. The checkpoint
+	// tests model crash states separately from the filesystem's sync latency.
+	return Options{fs: noSyncFS{vfs.Default}, MetadataCacheSize: 2 << 20, MetadataCacheCheckpoint: true, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour, Now: func() time.Time { return time.Unix(20, 0) }}
 }
+func memoryCheckpointOptions() Options {
+	opts := checkpointOptions()
+	opts.fs = vfs.NewMem()
+	return opts
+}
+
 func seedCheckpoint(t *testing.T, dir string) {
 	t.Helper()
-	db, err := Open(dir, checkpointOptions())
+	seedCheckpointWithOptions(t, dir, checkpointOptions())
+}
+
+func seedCheckpointWithOptions(t *testing.T, dir string, opts Options) {
+	t.Helper()
+	db, err := Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,25 +58,47 @@ func seedCheckpoint(t *testing.T, dir string) {
 }
 
 // The old format makes no claim that saved records were authoritative.
-func legacyCheckpoint(t *testing.T, dir string) {
+func legacyCheckpointOnFS(t *testing.T, fs vfs.FS) {
 	t.Helper()
-	path := filepath.Join(dir, checkpointFile)
-	data, err := os.ReadFile(path)
+	const dir = "/store"
+	data := readCheckpointFixture(t, fs, dir)
+	copy(data[:8], checkpointLegacyMagic)
+	binary.LittleEndian.PutUint32(data[48:52], crc32.ChecksumIEEE(data[:48]))
+	writeCheckpointFixture(t, fs, dir, data)
+}
+
+func readCheckpointFixture(t *testing.T, fs vfs.FS, dir string) []byte {
+	t.Helper()
+	f, err := fs.Open(fs.PathJoin(dir, checkpointFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	copy(data[:8], checkpointLegacyMagic)
-	binary.LittleEndian.PutUint32(data[48:52], crc32.ChecksumIEEE(data[:48]))
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func writeCheckpointFixture(t *testing.T, fs vfs.FS, dir string, data []byte) {
+	t.Helper()
+	f, err := fs.Create(fs.PathJoin(dir, checkpointFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func TestMetadataCheckpointValidation(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	legacyCheckpoint(t, dir)
-	opts := checkpointOptions()
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	legacyCheckpointOnFS(t, baseOpts.fs)
+	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
 	if err != nil {
@@ -170,9 +207,10 @@ func TestMetadataCheckpointCrashDivergenceAndCorruption(t *testing.T) {
 }
 
 func TestMetadataCheckpointBudgetCancelConcurrent(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	opts := checkpointOptions()
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	opts := baseOpts
 	opts.MetadataCacheSize = 1
 	db, err := Open(dir, opts)
 	if err != nil {
@@ -185,8 +223,8 @@ func TestMetadataCheckpointBudgetCancelConcurrent(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	seedCheckpoint(t, dir)
-	db, err = Open(dir, checkpointOptions())
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err = Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,8 +248,8 @@ func TestMetadataCheckpointBudgetCancelConcurrent(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A live load and ordinary readers/writers share the existing epochs.
-	seedCheckpoint(t, dir)
-	db, err = Open(dir, checkpointOptions())
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err = Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,9 +284,10 @@ func TestMetadataCheckpointBudgetCancelConcurrent(t *testing.T) {
 func TestMetadataCheckpointPreparedAndChanged(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(fmt.Sprint(changed), func(t *testing.T) {
-			dir := t.TempDir()
-			seedCheckpoint(t, dir)
-			db, err := Open(dir, checkpointOptions())
+			const dir = "/store"
+			baseOpts := memoryCheckpointOptions()
+			seedCheckpointWithOptions(t, dir, baseOpts)
+			db, err := Open(dir, baseOpts)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -266,16 +305,18 @@ func TestMetadataCheckpointPreparedAndChanged(t *testing.T) {
 			if err := db.CloseForExit(); err != nil {
 				t.Fatal(err)
 			}
-			if (db.MetadataCheckpointError() != nil) != changed {
-				t.Fatal(db.MetadataCheckpointError())
+			// A change after the save no longer discards the checkpoint:
+			// close fences the changed stripe and the loader skips it.
+			if err := db.MetadataCheckpointError(); err != nil {
+				t.Fatal(err)
 			}
-			db, err = Open(dir, checkpointOptions())
+			db, err = Open(dir, baseOpts)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer db.Close()
 			stats, err := db.LoadMetadataCheckpoint(context.Background(), nil)
-			if err != nil || stats.Valid == changed {
+			if err != nil || !stats.Valid || (stats.SkippedDirty != 0) != changed {
 				t.Fatal(stats, err)
 			}
 		})
@@ -283,9 +324,10 @@ func TestMetadataCheckpointPreparedAndChanged(t *testing.T) {
 }
 
 func TestMetadataCheckpointPrepareCancellation(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -300,7 +342,7 @@ func TestMetadataCheckpointPrepareCancellation(t *testing.T) {
 	if err := db.CloseForExit(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = Open(dir, checkpointOptions())
+	db, err = Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,9 +354,10 @@ func TestMetadataCheckpointPrepareCancellation(t *testing.T) {
 }
 
 func TestMetadataCheckpointDeleteRecreate(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,8 +390,9 @@ func TestMetadataCheckpointDeleteRecreate(t *testing.T) {
 }
 
 func TestMetadataCheckpointPrepareWithReads(t *testing.T) {
-	dir := t.TempDir()
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,9 +421,10 @@ func TestMetadataCheckpointPrepareWithReads(t *testing.T) {
 }
 
 func TestMetadataCheckpointProgress(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,31 +446,35 @@ func TestMetadataCheckpointProgress(t *testing.T) {
 }
 
 func TestMetadataCheckpointRate(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	started := time.Now()
-	stats, err := db.LoadMetadataCheckpointAfter(context.Background(), PrewarmOptions{Rate: 100})
-	if err != nil || !stats.Valid || time.Since(started) < 30*time.Millisecond {
-		t.Fatal("checkpoint bypassed configured rate", stats, err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	if _, err := db.LoadMetadataCheckpointAfter(ctx, PrewarmOptions{ByteRate: 1}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal("byte pacer did not cancel", err)
-	}
+	pebbleSynctest(t, func(t *testing.T) {
+		const dir = "/store"
+		baseOpts := memoryCheckpointOptions()
+		seedCheckpointWithOptions(t, dir, baseOpts)
+		db, err := Open(dir, baseOpts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		started := time.Now()
+		stats, err := db.LoadMetadataCheckpointAfter(context.Background(), PrewarmOptions{Rate: 100})
+		if err != nil || !stats.Valid || time.Since(started) < 30*time.Millisecond {
+			t.Fatal("checkpoint bypassed configured rate", stats, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		if _, err := db.LoadMetadataCheckpointAfter(ctx, PrewarmOptions{ByteRate: 1}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal("byte pacer did not cancel", err)
+		}
+	})
 }
 
 // Relayout uses the mutation lock without incrementing the metric revision.
 // Such a mutation must stop a later load from reinstalling the old record.
 func TestMetadataCheckpointRevisionNeutralMutation(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,8 +511,9 @@ func TestMetadataCheckpointRevisionNeutralMutation(t *testing.T) {
 func TestMetadataCheckpointParallelMatchesLazy(t *testing.T) {
 	for _, lazy := range []bool{false, true} {
 		t.Run(fmt.Sprint(lazy), func(t *testing.T) {
-			dir := t.TempDir()
-			opts := checkpointOptions()
+			const dir = "/store"
+			baseOpts := memoryCheckpointOptions()
+			opts := baseOpts
 			db, err := Open(dir, opts)
 			if err != nil {
 				t.Fatal(err)
@@ -480,7 +530,7 @@ func TestMetadataCheckpointParallelMatchesLazy(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatal(err)
 			}
-			legacyCheckpoint(t, dir)
+			legacyCheckpointOnFS(t, baseOpts.fs)
 			opts.MetadataCacheCheckpointLazy = lazy
 			db, err = Open(dir, opts)
 			if err != nil {
@@ -506,9 +556,10 @@ func TestMetadataCheckpointParallelMatchesLazy(t *testing.T) {
 
 // Trusted checkpoints must not turn the first write into a revision lookup.
 func TestMetadataCheckpointFenceNeedsNoReads(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,10 +582,11 @@ func TestMetadataCheckpointFenceNeedsNoReads(t *testing.T) {
 func TestMetadataCheckpointCannotCertifyProvisionalOrPending(t *testing.T) {
 	for _, pending := range []bool{false, true} {
 		t.Run(fmt.Sprint(pending), func(t *testing.T) {
-			dir := t.TempDir()
-			seedCheckpoint(t, dir)
-			legacyCheckpoint(t, dir)
-			opts := checkpointOptions()
+			const dir = "/store"
+			baseOpts := memoryCheckpointOptions()
+			seedCheckpointWithOptions(t, dir, baseOpts)
+			legacyCheckpointOnFS(t, baseOpts.fs)
+			opts := baseOpts
 			opts.MetadataCacheCheckpointLazy = true
 			db, err := Open(dir, opts)
 			if err != nil {
@@ -578,10 +630,11 @@ func TestMetadataCheckpointCannotCertifyProvisionalOrPending(t *testing.T) {
 }
 
 func TestMetadataCheckpointValidateNextAdmissionAndStop(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	legacyCheckpoint(t, dir)
-	opts := checkpointOptions()
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	legacyCheckpointOnFS(t, baseOpts.fs)
+	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
 	if err != nil {
@@ -629,10 +682,11 @@ func TestMetadataCheckpointValidateNextAdmissionAndStop(t *testing.T) {
 }
 
 func TestMetadataCheckpointValidateNextConcurrent(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	legacyCheckpoint(t, dir)
-	opts := checkpointOptions()
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	legacyCheckpointOnFS(t, baseOpts.fs)
+	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
 	if err != nil {
@@ -671,21 +725,16 @@ func TestMetadataCheckpointValidateNextConcurrent(t *testing.T) {
 }
 
 func TestMetadataCheckpointReplacedAfterOpen(t *testing.T) {
-	dir, other := t.TempDir(), t.TempDir()
-	seedCheckpoint(t, dir)
-	seedCheckpoint(t, other)
-	db, err := Open(dir, checkpointOptions())
+	const dir, other = "/store", "/other"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	seedCheckpointWithOptions(t, other, baseOpts)
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	data, err := os.ReadFile(filepath.Join(other, checkpointFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, checkpointFile), data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	writeCheckpointFixture(t, baseOpts.fs, dir, readCheckpointFixture(t, baseOpts.fs, other))
 	stats, err := db.LoadMetadataCheckpoint(context.Background(), nil)
 	if err == nil || stats.Valid || stats.Entries != 0 {
 		t.Fatal("replaced file trusted", stats, err)
@@ -693,9 +742,10 @@ func TestMetadataCheckpointReplacedAfterOpen(t *testing.T) {
 }
 
 func TestMetadataCheckpointStaleRevisionBreaksFence(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	opts := checkpointOptions()
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	opts := baseOpts
 	opts.MetadataCacheCheckpoint = false
 	db, err := Open(dir, opts)
 	if err != nil {
@@ -712,7 +762,7 @@ func TestMetadataCheckpointStaleRevisionBreaksFence(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	db, err = Open(dir, checkpointOptions())
+	db, err = Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -728,10 +778,11 @@ func TestMetadataCheckpointStaleRevisionBreaksFence(t *testing.T) {
 }
 
 func TestMetadataCheckpointValidateNextMutationDuringAdmission(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	legacyCheckpoint(t, dir)
-	opts := checkpointOptions()
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	legacyCheckpointOnFS(t, baseOpts.fs)
+	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
 	if err != nil {
@@ -771,9 +822,10 @@ func TestMetadataCheckpointValidateNextMutationDuringAdmission(t *testing.T) {
 // Preparation can refresh the saved clean stamp while a load waits for input.
 // The loader must keep using its immutable opening fence and reject that file.
 func TestMetadataCheckpointPrepareWhileLoadWaits(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -796,10 +848,11 @@ func TestMetadataCheckpointPrepareWhileLoadWaits(t *testing.T) {
 }
 
 func TestMetadataCheckpointConcurrentProgress(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	legacyCheckpoint(t, dir)
-	opts := checkpointOptions()
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	legacyCheckpointOnFS(t, baseOpts.fs)
+	opts := baseOpts
 	opts.MetadataCacheCheckpointLazy = true
 	db, err := Open(dir, opts)
 	if err != nil {
@@ -861,10 +914,11 @@ func TestMetadataCheckpointConcurrentProgress(t *testing.T) {
 func TestWriteoutWindowValidatesLegacyCheckpoint(t *testing.T) {
 	for _, stale := range []bool{false, true} {
 		t.Run(fmt.Sprint(stale), func(t *testing.T) {
-			dir := t.TempDir()
-			seedCheckpoint(t, dir)
-			legacyCheckpoint(t, dir)
-			opts := checkpointOptions()
+			const dir = "/store"
+			baseOpts := memoryCheckpointOptions()
+			seedCheckpointWithOptions(t, dir, baseOpts)
+			legacyCheckpointOnFS(t, baseOpts.fs)
+			opts := baseOpts
 			opts.MetadataCacheCheckpointLazy = true
 			db, err := Open(dir, opts)
 			if err != nil {
@@ -931,9 +985,10 @@ func TestWriteoutWindowValidatesLegacyCheckpoint(t *testing.T) {
 // lock nor defer accelerator completion indefinitely. Verify deadline wiring on
 // the real loader and durable lookups while the serial stream is paused.
 func TestMetadataCheckpointAdmissionDeadlineAndConcurrentAccess(t *testing.T) {
-	dir := t.TempDir()
-	seedCheckpoint(t, dir)
-	db, err := Open(dir, checkpointOptions())
+	const dir = "/store"
+	baseOpts := memoryCheckpointOptions()
+	seedCheckpointWithOptions(t, dir, baseOpts)
+	db, err := Open(dir, baseOpts)
 	if err != nil {
 		t.Fatal(err)
 	}

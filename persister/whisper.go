@@ -93,6 +93,7 @@ type Whisper struct {
 	aggregation             *WhisperAggregation
 	workersCount            int
 	rootPath                string
+	whisperNow              func() time.Time
 	created                 uint32 // counter
 	nameTooLong             uint32 // counter: points dropped for metric names the store refuses
 	nameTooLongLogged       atomic.Int64
@@ -162,8 +163,8 @@ type Whisper struct {
 			schema              uint32
 			xff                 uint32
 			aggregationMethod   uint32
-			physicalSizeChanges int64
-			logicalSizeChanges  int64
+			physicalSizeChanges atomic.Int64
+			logicalSizeChanges  atomic.Int64
 		}
 	}
 	prometheus whisperPrometheus
@@ -513,6 +514,7 @@ func (p *Whisper) compactOutOfOrderResult(w *whisper.Whisper, metric, path strin
 		FLock:      settings.flock,
 		Compressed: settings.compressed,
 		OutOfOrder: settings.outOfOrder.enabled,
+		Now:        p.whisperNow,
 	})
 	if err != nil {
 		p.logger.Error("failed to reopen whisper file after out-of-order merge failure",
@@ -623,6 +625,13 @@ func (p *Whisper) whisperPath(metric string) (string, bool) {
 	return path, true
 }
 
+func (p *Whisper) sourceTime() time.Time {
+	if p.whisperNow != nil {
+		return p.whisperNow()
+	}
+	return whisper.Now()
+}
+
 func (p *Whisper) openWhisper(path string, existingOnly bool) (*whisper.Whisper, error) {
 	settings := p.settings()
 	return whisper.OpenWithOptions(path, &whisper.Options{
@@ -631,6 +640,7 @@ func (p *Whisper) openWhisper(path string, existingOnly bool) (*whisper.Whisper,
 		Compressed:   settings.compressed,
 		OutOfOrder:   settings.outOfOrder.enabled,
 		ExistingOnly: existingOnly,
+		Now:          p.whisperNow,
 	})
 }
 
@@ -699,7 +709,7 @@ func (p *Whisper) createWhisper(metric, path string) *whisper.Whisper {
 	if compressed {
 		// Preserve CreateWithOptions' removal of an old incarnation's sidecar
 		// when initialization uses a private name instead of the final path.
-		obsolete = []string{path + ".ooo"}
+		obsolete = []string{whisper.OutOfOrderSidecarPath(path)}
 	}
 	w, err := whisperpath.Create(filepath.Dir(path), os.ModePerm, func() (*whisper.Whisper, error) {
 		return whisperpath.CreateAtomic(path, func(tmp string) (*whisper.Whisper, error) {
@@ -708,6 +718,7 @@ func (p *Whisper) createWhisper(metric, path string) *whisper.Whisper {
 				FLock:      settings.flock,
 				Compressed: compressed,
 				OutOfOrder: settings.outOfOrder.enabled,
+				Now:        p.whisperNow,
 			})
 		}, func(path string) (*whisper.Whisper, error) { return p.openWhisper(path, false) }, obsolete...)
 	})
@@ -1024,12 +1035,12 @@ func (p *Whisper) Stat(send helper.StatCallback) {
 		atomic.AddUint32(&stat.aggregationMethod, -aggregationMethod)
 		send("onlineMigration.aggregationMethod", float64(aggregationMethod))
 
-		physicalSizeChanges := atomic.LoadInt64(&stat.physicalSizeChanges)
-		atomic.AddInt64(&stat.physicalSizeChanges, -physicalSizeChanges)
+		physicalSizeChanges := stat.physicalSizeChanges.Load()
+		stat.physicalSizeChanges.Add(-physicalSizeChanges)
 		send("onlineMigration.physicalSizeChanges", float64(physicalSizeChanges))
 
-		logicalSizeChanges := atomic.LoadInt64(&stat.logicalSizeChanges)
-		atomic.AddInt64(&stat.logicalSizeChanges, -logicalSizeChanges)
+		logicalSizeChanges := stat.logicalSizeChanges.Load()
+		stat.logicalSizeChanges.Add(-logicalSizeChanges)
 		send("onlineMigration.logicalSizeChanges", float64(logicalSizeChanges))
 	}
 
@@ -1240,8 +1251,8 @@ func (p *Whisper) checkAndUpdateSchemaAndAggregation(w *whisper.Whisper, metric 
 			physicalSizeNew = stat.Blocks * 512
 		}
 
-		atomic.AddInt64(&p.onlineMigration.stat.logicalSizeChanges, virtualSizeNew-virtualSize)
-		atomic.AddInt64(&p.onlineMigration.stat.physicalSizeChanges, physicalSizeNew-physicalSize)
+		p.onlineMigration.stat.logicalSizeChanges.Add(virtualSizeNew - virtualSize)
+		p.onlineMigration.stat.physicalSizeChanges.Add(physicalSizeNew - physicalSize)
 	}
 
 	return nw, true, err

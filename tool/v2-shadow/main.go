@@ -674,6 +674,13 @@ func run() (retErr error) {
 	return nil
 }
 func main() {
+	for _, arg := range os.Args[1:] {
+		flagName := strings.TrimLeft(strings.SplitN(arg, "=", 2)[0], "-")
+		if flagName == "root" {
+			nativeMain()
+			return
+		}
+	}
 	if err := run(); err != nil {
 		emit(map[string]any{"stage": "fatal", "context": contextLoad(), "error": err.Error()})
 		os.Exit(1)

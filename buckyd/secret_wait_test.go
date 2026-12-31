@@ -44,6 +44,9 @@ func TestMissingJWTSecretKeepsManagementUnavailableUntilAuthenticated(t *testing
 		t.Fatal(err)
 	}
 	defer s.Stop()
+	// Burst requests can leave unused speculative connections in StateNew,
+	// where server shutdown waits for the header grace period.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 	url := "http://" + s.listener.Addr().String() + "/metrics"
 	request := func(authorization string) (int, error) {
 		r, err := http.NewRequest(http.MethodGet, url, http.NoBody)
@@ -51,7 +54,7 @@ func TestMissingJWTSecretKeepsManagementUnavailableUntilAuthenticated(t *testing
 			return 0, err
 		}
 		r.Header.Set(authHeader, authorization)
-		resp, err := http.DefaultClient.Do(r)
+		resp, err := client.Do(r)
 		if err != nil {
 			return 0, err
 		}

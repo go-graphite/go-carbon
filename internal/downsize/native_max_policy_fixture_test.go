@@ -14,7 +14,7 @@ import (
 // It creates no donor-floor or other superseded admission policy.
 func nativeMaxPolicyFixture(t *testing.T) (*mover, struct{ ApprovalSHA256 string }) {
 	t.Helper()
-	root := t.TempDir()
+	root := unsyncedStateDir(t)
 	p := &manifest{PlanID: strings.Repeat("a", 64), root: root,
 		Spec: specification{Cluster: "pool-f", Old: topology{Nodes: []member{{ID: "keep", Endpoint: "http://keep:4242"}, {ID: "drop", Endpoint: "http://drop:4242"}}},
 			New: topology{Nodes: []member{{ID: "keep", Endpoint: "http://keep:4242"}}}},

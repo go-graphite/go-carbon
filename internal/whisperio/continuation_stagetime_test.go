@@ -15,7 +15,7 @@ func TestContinuationUpdateRecordsStages(t *testing.T) {
 	for _, buckets := range []bool{false, true} {
 		ctx := context.Background()
 		now := time.Unix(1_700_000_100, 0)
-		db, err := openTestStore(filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, TimeBuckets: buckets, Now: func() time.Time { return now }})
+		db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, TimeBuckets: buckets, Now: func() time.Time { return now }})
 		if err != nil {
 			t.Fatal(err)
 		}

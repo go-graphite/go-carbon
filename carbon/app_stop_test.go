@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/helper/qa"
@@ -60,7 +61,8 @@ func TestRestoreStartupOrdering(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			qa.Root(t, func(root string) {
+			synctest.Test(t, func(t *testing.T) {
+				root := t.TempDir()
 				app := New(testConfig(t, root))
 				assert.NoError(t, app.ParseConfig())
 
@@ -133,8 +135,7 @@ func TestReloadAndCollectorDeadlock(t *testing.T) {
 		assert.NoError(t, app.ParseConfig())
 
 		app.Config.Grpc.Listen = "127.0.0.1:0"
-		// Each iteration forces collection to collide with reload; a large
-		// probabilistic stress loop adds no interleaving coverage.
+		// Each iteration starts collection before reload and joins it under the lock.
 		const N = 16
 		app.Config.Common.MetricInterval = &Duration{time.Hour}
 		// Keep collector output in the cache: file creation adds unrelated I/O
@@ -158,7 +159,7 @@ func TestReloadAndCollectorDeadlock(t *testing.T) {
 					close(collecting)
 					// Stop must join a real collection under the reload lock.
 					<-exit
-					collector.collect()
+					collector.collect(nil)
 				})
 				<-collecting
 				err := app.ReloadConfig()

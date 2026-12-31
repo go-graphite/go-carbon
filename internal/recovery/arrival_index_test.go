@@ -89,6 +89,7 @@ func TestMappedArrivalDuplicatesAcrossRanges(t *testing.T) {
 }
 
 func TestMappedArrivalErrorsMatchMap(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cache.test.bin")
 	compareArrivalIndex(t, path) // no companion
 	raw := appendArrival([]byte("GCAGE001"), "metric", math.MinInt64)

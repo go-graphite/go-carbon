@@ -7,11 +7,13 @@ import (
 	"math/rand"
 	"strings"
 	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestPerCallMetadataWriteThrough(t *testing.T) {
 	ctx := context.Background()
-	db, now := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, MetadataCacheSize: 64 << 20})
+	db, now := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MetadataCacheSize: 64 << 20})
 	defer closeTestStore(t, db)
 	for round := range 4 {
 		for i := range 100 {
@@ -56,7 +58,7 @@ func TestPerCallMissReasons(t *testing.T) {
 
 func TestPerCallMiscRejectedNameShape(t *testing.T) {
 	ctx := context.Background()
-	db, now := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, MetadataCacheSize: 64 << 20})
+	db, now := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MetadataCacheSize: 64 << 20})
 	defer closeTestStore(t, db)
 	// An already complete membership scan, as on the steady migrated store.
 	f := newCatalogMembership(128)

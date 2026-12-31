@@ -54,8 +54,9 @@ func seedReceiptResume(t *testing.T, s *syncer, large bool) {
 }
 
 func TestSyncReceiptResumeLegacySpill(t *testing.T) {
+	t.Parallel()
 	large := os.Getenv("STORECTL_RECEIPT_SCALE") == "1"
-	s, j := phaseResumeFixture(t)
+	s, j := phaseResumeFixture(t, t.TempDir())
 	s.o.batch = 2
 	s.o.windows = syncRanges{{"gap", syncTestNow - 7200, syncTestNow - 3600}}
 	s.o.fullHistory = false
@@ -156,7 +157,8 @@ func TestSyncReceiptResumeLegacySpill(t *testing.T) {
 }
 
 func TestSyncReceiptResumeChangedBatchAndDuplicate(t *testing.T) {
-	s, j := phaseResumeFixture(t)
+	t.Parallel()
+	s, j := phaseResumeFixture(t, t.TempDir())
 	s.sum.Discovered = 4
 	s.o.batch = 3
 	if err := os.WriteFile(s.unionPath(), []byte("a\t1\t1\nb\t1\t1\nc\t1\t1\nd\t1\t1\n"), 0600); err != nil {
@@ -177,9 +179,10 @@ func TestSyncReceiptResumeChangedBatchAndDuplicate(t *testing.T) {
 }
 
 func TestSyncReceiptResumeContradiction(t *testing.T) {
+	t.Parallel()
 	for _, verify := range []bool{false, true} {
 		t.Run(fmt.Sprint(verify), func(t *testing.T) {
-			s, j := phaseResumeFixture(t)
+			s, j := phaseResumeFixture(t, t.TempDir())
 			phase := "fill"
 			total := 1
 			if verify {
@@ -203,6 +206,7 @@ func TestSyncReceiptResumeContradiction(t *testing.T) {
 }
 
 func TestSyncReceiptSpillCorruptionFallsBack(t *testing.T) {
+	t.Parallel()
 	j, s := checkpointFixture(t)
 	defer j.close()
 	s.startVerificationCheckpoint()

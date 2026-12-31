@@ -73,6 +73,7 @@ func persist(c *Cache, names []string) {
 // Points accepted before the last sync survive a crash; once persisted, their
 // segments are reused.
 func TestInputLogCrashReplay(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	opts := inputlog.Options{SegmentSize: 64 << 10}
 	c := New()
@@ -144,6 +145,7 @@ func TestInputLogCrashReplay(t *testing.T) {
 // A failed write keeps the segments of its points, however much input
 // follows and is persisted.
 func TestInputLogRequeueKeepsSegments(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	opts := inputlog.Options{SegmentSize: 16 << 10}
 	c := New()
@@ -189,6 +191,7 @@ func TestInputLogRequeueKeepsSegments(t *testing.T) {
 // A point that stays unpersisted past MaxAge is recorded again, so it no
 // longer pins the segments behind it.
 func TestInputLogRelogsStragglers(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	opts := inputlog.Options{SegmentSize: 16 << 10, SyncInterval: time.Hour, MaxAge: 3 * time.Hour}
 	c := New()
@@ -235,6 +238,7 @@ func TestInputLogRelogsStragglers(t *testing.T) {
 // A straggler that stays queued is re-logged from its compact points, not
 // from Data, which a queued item does not hold.
 func TestInputLogRelogsQueuedStragglers(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	opts := inputlog.Options{SegmentSize: 16 << 10, SyncInterval: time.Hour, MaxAge: 3 * time.Hour}
 	c := New()
@@ -304,6 +308,7 @@ func TestInputLogRecoveredTrackedNotRecorded(t *testing.T) {
 // log buffer. Its source is removed after Sync, so replay must retain every
 // point even when restore outruns the writer and live input shares the shard.
 func TestInputLogRestoredCrashReplay(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		opts := inputlog.Options{SyncInterval: time.Hour, SegmentSize: 64 << 10}
@@ -364,15 +369,14 @@ func TestInputLogRestoredCrashReplay(t *testing.T) {
 }
 
 func TestInputLogDisableReleasesRestoredAdmission(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		c := New()
 		c.SetMaxSize(0)
 		c.EnableInputLog()
 		defer c.DisableInputLog()
 		const name = "restore.waiting.metric"
-		for i := range maxShardLogEntries {
-			c.AddPoint([]byte(name), float64(i), int64(i))
-		}
+		c.Add(&points.Points{Metric: name, Data: fullInputLogData()})
 		done := make(chan struct{})
 		go func() {
 			c.AddRestored(points.OnePoint(name, 42, 1800000000))
@@ -557,8 +561,10 @@ func TestInputLogLiveBurstCrashReplay(t *testing.T) {
 // Repeated relog/truncation must never retire the sole journal copy of a
 // large queued or in-flight batch, even when it cannot fit the staging buffer.
 func TestInputLogRelogOverflowCrashReplay(t *testing.T) {
+	t.Parallel()
 	for _, flight := range []bool{false, true} {
 		t.Run(fmt.Sprint("flight=", flight), func(t *testing.T) {
+			t.Parallel()
 			const name = "relog.large"
 			want := make([]points.Point, maxShardLogEntries+17)
 			for i := range want {
@@ -576,16 +582,18 @@ func TestInputLogRelogOverflowCrashReplay(t *testing.T) {
 			if flight {
 				c.PopNotConfirmed(name)
 			}
+			traffic := make([]string, 2000)
+			for i := range traffic {
+				traffic[i] = fmt.Sprintf("relog.traffic.%d", i)
+			}
 			for round := range 12 {
 				// Force new segments and exercise both replay-start advancement
 				// and segment recycling while the large batch stays unpersisted.
-				for i := range 2000 {
-					c.AddPoint([]byte(fmt.Sprintf("relog.traffic.%d", i)), float64(round), int64(round))
+				for _, name := range traffic {
+					c.AddPoint([]byte(name), float64(round), int64(round))
 				}
 				syncLog(t, l)
-				for i := range 2000 {
-					persist(c, []string{fmt.Sprintf("relog.traffic.%d", i)})
-				}
+				persist(c, traffic)
 			}
 			l.Kill()
 			restarted := New()
@@ -603,14 +611,16 @@ func TestInputLogRelogOverflowCrashReplay(t *testing.T) {
 // The log's timer is an hour away, so crossing the per-shard bound must request
 // pressure and wait rather than silently accepting an unjournalled suffix.
 func TestInputLogIntakeCrashDifferential(t *testing.T) {
+	t.Parallel()
+	const name = "intake.same.shard"
+	want := make([]points.Point, maxShardLogEntries+17)
+	bits := []uint64{0, 1 << 63, 0x7ff8000000000042, 0x7ff0000000000000, 0xfff0000000000000, 1, 0x7fefffffffffffff}
+	for i := range want {
+		want[i] = points.Point{Value: math.Float64frombits(bits[i%len(bits)]), Timestamp: 1700000000 + int64(i/3-i%5)}
+	}
 	for _, mode := range []string{"Add", "AddPoint", "AddPoints", "AddPointBatch", "AddPointRef", "AddStreamPointRef", "AddStreamSeries"} {
 		t.Run(mode, func(t *testing.T) {
-			const name = "intake.same.shard"
-			want := make([]points.Point, maxShardLogEntries+17)
-			bits := []uint64{0, 1 << 63, 0x7ff8000000000042, 0x7ff0000000000000, 0xfff0000000000000, 1, 0x7fefffffffffffff}
-			for i := range want {
-				want[i] = points.Point{Value: math.Float64frombits(bits[i%len(bits)]), Timestamp: 1700000000 + int64(i/3-i%5)}
-			}
+			t.Parallel()
 			c := New()
 			c.SetMaxSize(0)
 			dir := t.TempDir()
@@ -635,7 +645,7 @@ func TestInputLogIntakeCrashDifferential(t *testing.T) {
 				if mode == "AddStreamSeries" {
 					slot = c.ResolveStreamName(n)
 				}
-				for _, p := range want {
+				add := func(p points.Point) {
 					switch mode {
 					case "AddPoint":
 						c.AddPoint(n, p.Value, p.Timestamp)
@@ -644,6 +654,13 @@ func TestInputLogIntakeCrashDifferential(t *testing.T) {
 					default:
 						c.AddStreamPoint(n, p.Value, p.Timestamp, &slot)
 					}
+				}
+				// Exercise the cold path, then use a batch to fill the
+				// buffer. The warm scalar path still crosses the real limit.
+				add(want[0])
+				c.Add(&points.Points{Metric: name, Data: want[1 : maxShardLogEntries-1]})
+				for _, p := range want[maxShardLogEntries-1:] {
+					add(p)
 				}
 			}
 			syncLog(t, l)
@@ -676,7 +693,17 @@ func TestInputLogIntakeCrashDifferential(t *testing.T) {
 	}
 }
 
+func fullInputLogData() []points.Point {
+	data := make([]points.Point, maxShardLogEntries)
+	for i := range data {
+		data[i] = points.Point{Value: float64(i), Timestamp: int64(i)}
+	}
+	return data
+}
+
 func TestInputLogWaitingLiveDiversion(t *testing.T) {
+	t.Parallel()
+	data := fullInputLogData()
 	for _, mode := range []string{"point", "text", "binary", "disable"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -684,9 +711,7 @@ func TestInputLogWaitingLiveDiversion(t *testing.T) {
 				c.SetMaxSize(0)
 				c.EnableInputLog()
 				const name = "waiting.live"
-				for i := range maxShardLogEntries {
-					c.AddPoint([]byte(name), float64(i), int64(i))
-				}
+				c.Add(&points.Points{Metric: name, Data: data})
 				done := make(chan struct{})
 				go func() { c.AddPoint([]byte(name), 42, 1800000000); close(done) }()
 				synctest.Wait()
@@ -730,6 +755,7 @@ func TestInputLogWaitingLiveDiversion(t *testing.T) {
 // Independent names exercise AddPointBatch's warm lookup hints, including a
 // full shard between validation and intake; consecutive names use AddPoints.
 func TestInputLogHintBatchCrashReplay(t *testing.T) {
+	t.Parallel()
 	c := New()
 	c.SetMaxSize(0)
 	name := "hint.burst.first"

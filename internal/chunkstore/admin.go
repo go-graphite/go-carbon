@@ -307,6 +307,25 @@ func (s *Store) DeleteIfUnchanged(ctx context.Context, name string, expected Met
 	return s.deleteMetric(ctx, name, &expected)
 }
 
+// DeleteMetricsIfUnchanged is the administrative form of DeleteBatchIfUnchanged:
+// up to 512 metrics leave in one atomic commit, as expiration deletes them.
+// Like Delete, it refuses a read-only store and invalidates cached reads once
+// a metric was removed. Results follow input order: nil, ErrNotFound or
+// ErrConflict for a changed metric, which stays untouched.
+func (s *Store) DeleteMetricsIfUnchanged(ctx context.Context, expected []Metadata) ([]error, error) {
+	if s.readOnly {
+		return nil, ErrReadOnly
+	}
+	results, err := s.deleteBatchIfUnchanged(ctx, expected, nil)
+	if err != nil {
+		return nil, err
+	}
+	if slices.Contains(results, error(nil)) {
+		s.invalidateReadCache()
+	}
+	return results, nil
+}
+
 // InitializeActivity assigns an activity time to a legacy metric whose
 // revision record predates activity tracking. It only mutates the exact
 // revision observed by the caller, so an expiration scan cannot race a write.
@@ -728,8 +747,17 @@ func fillArchive(source, destination []Point, step int) ([]Point, error) {
 	if err := addFillPoints(byTime, source, step); err != nil {
 		return nil, err
 	}
-	if err := addFillPoints(byTime, destination, step); err != nil {
+	// Resolve duplicates within the target first: its last point still wins,
+	// even if that point is infinite. Only the donor may repair that winner.
+	target := make(map[int64]float64, len(destination))
+	if err := addFillPoints(target, destination, step); err != nil {
 		return nil, err
+	}
+	for timestamp, value := range target {
+		donor, exists := byTime[timestamp]
+		if !exists || !PreferFiniteFill(donor, value) {
+			byTime[timestamp] = value
+		}
 	}
 	points := make([]Point, 0, len(byTime))
 	for timestamp, value := range byTime {

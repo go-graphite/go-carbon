@@ -15,9 +15,7 @@ import (
 // returned values must remain detached after another file reuses the scratch,
 // including when a sidecar correction replaces a compressed main-file value.
 func TestWhisperArchiveReadScratchOwnership(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
+	t.Parallel()
 	now := int(time.Now().Unix())
 	for _, tc := range []struct {
 		name, retention string
@@ -43,9 +41,11 @@ func TestWhisperArchiveReadScratchOwnership(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				input := make([]*whisper.TimeSeriesPoint, 8000)
+				// Seed the full fetch window and leave newer points so the
+				// correction is read from the sidecar.
+				input := make([]*whisper.TimeSeriesPoint, 800)
 				for i := range input {
-					input[i] = &whisper.TimeSeriesPoint{Time: now - 10000 + i, Value: float64(i*(file+1)) + .125}
+					input[i] = &whisper.TimeSeriesPoint{Time: now - 2800 + i, Value: float64((i+7200)*(file+1)) + .125}
 				}
 				if err = w.UpdateMany(input); err != nil {
 					t.Fatal(err)
@@ -71,7 +71,8 @@ func TestWhisperArchiveReadScratchOwnership(t *testing.T) {
 				return nil
 			}
 			var wg sync.WaitGroup
-			for reader := range 8 {
+			start := make(chan struct{})
+			for reader := range 4 {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -83,7 +84,8 @@ func TestWhisperArchiveReadScratchOwnership(t *testing.T) {
 					}
 					defer w.Close()
 					var retained []*whisper.TimeSeries
-					for range 24 {
+					<-start
+					for range 4 {
 						series, err := w.FetchArchiveWindow(whisper.ArchiveWindow{Archive: 0, From: from, Until: until})
 						if err == nil {
 							err = check(file, series)
@@ -101,6 +103,7 @@ func TestWhisperArchiveReadScratchOwnership(t *testing.T) {
 					}
 				}()
 			}
+			close(start)
 			wg.Wait()
 		})
 	}

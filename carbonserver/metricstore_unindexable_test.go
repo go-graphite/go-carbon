@@ -17,6 +17,7 @@ import (
 // file-list cache runs whose reader rejects paths above flcv2MaxPathLen. One
 // such name used to fail every rebuild, so no new name became discoverable.
 func TestMetricStoreMappedRebuildSkipsUnindexableNames(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, IncrementalSource: root, SyncInterval: time.Hour})

@@ -24,14 +24,22 @@ func rangeFetchFixtureValues(tb testing.TB, valueAt func(int) float64) (*store.S
 }
 
 func rangeFetchFixtureSchema(tb testing.TB, valueAt func(int) float64, longRetentions bool) (*store.Store, *ContinuationCodec, int) {
+	return buildRangeFetchFixture(tb, valueAt, longRetentions, 0)
+}
+
+func buildRangeFetchFixture(tb testing.TB, valueAt func(int) float64, longRetentions bool, fineHistoryHours int) (*store.Store, *ContinuationCodec, int) {
 	tb.Helper()
 	ctx := context.Background()
 	const now = 1793664000
+	fixtureNow := func() time.Time { return time.Unix(now, 0) }
 	codec := &ContinuationCodec{}
-	db, err := store.Open(filepath.Join(tb.TempDir(), "store"), store.Options{
+	db, err := openMemoryTestStore(tb, filepath.Join(tb.TempDir(), "store"), store.Options{
 		ExactBlocks: true, TimeBuckets: true, Continuation: codec,
-		Now: func() time.Time { return time.Unix(now, 0) }, CacheSize: 8 << 20,
-		MemTableSize: 2 << 20, MetadataCacheSize: 2 << 20, FetchSharedIterator: true,
+		Now: fixtureNow, CacheSize: 8 << 20,
+		// A scheduling pause during publication can leave part of the fixture
+		// unpacked even when the cold-pack pass reports completion.
+		ColdPackPublicationNow: fixtureNow,
+		MemTableSize:           2 << 20, MetadataCacheSize: 2 << 20, FetchSharedIterator: true,
 	})
 	if err != nil {
 		tb.Fatal(err)
@@ -44,6 +52,14 @@ func rangeFetchFixtureSchema(tb testing.TB, valueAt func(int) float64, longReten
 		cfg.Retentions = []store.Retention{{Step: 60, Count: 30 * 1440}, {Step: 3600, Count: 8760}, {Step: 86400, Count: 3650}}
 		histories = []struct{ step, age, recent int }{{86400, 3650 * 86400, 365 * 86400}, {3600, 365 * 86400, 30 * 86400}, {60, 30 * 86400, 60}}
 	}
+	if fineHistoryHours != 0 {
+		// The narrow/wide fetches still hit populated fine and minute
+		// windows. Keep enough older coarse slots for a separate archive.
+		histories[0].age = 35 * 86400
+		histories[1].age = 9 * 86400
+		histories[2].age = fineHistoryHours * 3600
+	}
+
 	if _, err := db.Create(ctx, cfg); err != nil {
 		tb.Fatal(err)
 	}
@@ -83,13 +99,14 @@ func rangeFetchFixtureSchema(tb testing.TB, valueAt func(int) float64, longReten
 			tb.Fatalf("cold pack did not finish: %+v", db.ColdPackStats())
 		}
 	}
-	if db.ColdPackStats().Blocks == 0 {
-		tb.Fatal("fixture has no v9 blocks")
+	stats := db.ColdPackStats()
+	if stats.Blocks == 0 || stats.Conflicts != 0 || stats.Skipped != 0 || stats.Errors != 0 {
+		tb.Fatalf("fixture cold pack incomplete: %+v", stats)
 	}
 	if err := db.Flush(); err != nil {
 		tb.Fatal(err)
 	}
-	tb.Logf("v9 blocks=%d points=%d bytes=%d", db.ColdPackStats().Blocks, db.ColdPackStats().Points, db.ColdPackStats().OutputBytes)
+	tb.Logf("v9 blocks=%d points=%d bytes=%d", stats.Blocks, stats.Points, stats.OutputBytes)
 	return db, codec, now
 }
 

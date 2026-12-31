@@ -31,7 +31,7 @@ func TestSyncLegacyCopyReportsCommittedBatches(t *testing.T) {
 	ctx := context.WithValue(context.Background(), syncCopyProgressKey{}, func(n int) { reported = append(reported, n) })
 	// The fixture copy function does not write a journal, so all names remain
 	// residual. Progress observation must not turn them into successful names.
-	res, err := b.Copy(ctx, syncD1, syncT, []string{"a", "b", "c", "d", "e"}, t.TempDir()+"/copy.jsonl")
+	res, err := b.Copy(ctx, syncD1, syncT, []string{"a", "b", "c", "d", "e"}, unsyncedStateDir(t)+"/copy.jsonl")
 	if err != nil {
 		t.Fatal(err)
 	}

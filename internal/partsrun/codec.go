@@ -27,6 +27,11 @@ type Workspace struct {
 	payload, compressed, decoded []byte
 }
 
+// Append appends one run without requiring caller-owned scratch.
+func Append(dst []byte, clock int64, count int, at func(int) Sample) ([]byte, error) {
+	return AppendWithWorkspace(dst, clock, count, at, nil)
+}
+
 // AppendWithWorkspace appends one complete version-1 run using reusable scratch.
 // The accessor must remain stable until the call returns.
 func AppendWithWorkspace(dst []byte, clock int64, count int, at func(int) Sample, w *Workspace) ([]byte, error) {
@@ -135,6 +140,12 @@ func Inspect(value []byte, maxPoints int) (Header, error) {
 		return Header{}, errors.New("compact run count/payload mismatch")
 	}
 	return Header{Clock: int64(binary.BigEndian.Uint64(value[10:])), Count: int(n), Compressed: value[1] == 1}, nil
+}
+
+// Visit decodes straight into the consumer. The only temporary allocation is
+// the bounded compressed payload; there is no expanded row allocation.
+func Visit(encoded []byte, maxPoints int, visit func(Sample) error) error {
+	return VisitWithWorkspace(encoded, maxPoints, visit, nil)
 }
 
 // VisitWithWorkspace reuses compressed-payload scratch; samples are copied to

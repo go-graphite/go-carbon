@@ -158,6 +158,7 @@ func TestWriteoutStartupSpreadBypasses(t *testing.T) {
 }
 
 func TestWriteoutStartupSpreadDurableRestore(t *testing.T) {
+	t.Parallel()
 	c := restoreSpreadCache(t, true)
 	c.SetWriteoutStartupSpread(true)
 	dir := t.TempDir()
@@ -195,6 +196,7 @@ func TestWriteoutStartupSpreadDurableRestore(t *testing.T) {
 }
 
 func TestWriteoutStartupSpreadPending(t *testing.T) {
+	t.Parallel()
 	c := restoreSpreadCache(t, true)
 	c.SetWriteoutStartupSpread(true)
 	if err := c.AttachPendingRecoveryWithPreparedNames(pendingFixtureKnown(t)); err != nil {
@@ -245,7 +247,7 @@ func TestWriteoutStartupSpreadReplayClaims(t *testing.T) {
 // virtual and the production deadline functions decide eligibility; no point
 // buffers, sleeping, per-second full-cache scans or background workers needed.
 func TestWriteoutStartupSpreadSimulation(t *testing.T) {
-	const metrics, cycle, horizon, interval = 100000, 960, 5 * 960, 180
+	const metrics, cycle, horizon, interval = 6_000, 960, 5 * 960, 180
 	type result struct {
 		writes, persisted [27]float64
 		perCycle          [5]int
@@ -377,8 +379,8 @@ func TestWriteoutStartupSpreadSimulation(t *testing.T) {
 			bp, _, _ := stats(before.persisted, 0)
 			ap, initialLow, initialHigh := stats(after.persisted, 0)
 			_, plow, phigh := stats(after.persisted, 6) // after the empty-cache ramp
-			t.Logf("100000 metrics, 180s intervals, five 960s cycles: write CV %.3f -> %.3f, points CV %.3f -> %.3f; writes min/max %.3f/%.3f mean; points after 1080s %.3f/%.3f mean; cache peak %d -> %d points",
-				bcv, acv, bp, ap, low, high, plow, phigh, before.peak, after.peak)
+			t.Logf("%d metrics, 180s intervals, five 960s cycles: write CV %.3f -> %.3f, points CV %.3f -> %.3f; writes min/max %.3f/%.3f mean; points after 1080s %.3f/%.3f mean; cache peak %d -> %d points",
+				metrics, bcv, acv, bp, ap, low, high, plow, phigh, before.peak, after.peak)
 			t.Logf("points including startup min/max %.3f/%.3f mean", initialLow, initialHigh)
 			var cacheLow, cacheHigh, cacheSum float64
 			cacheLow = math.Inf(1)

@@ -204,8 +204,8 @@ type Kafka struct {
 	sync.RWMutex
 	out             func(*points.Points)
 	name            string // name for store metrics
-	metricsReceived uint64
-	errors          uint64
+	metricsReceived atomic.Uint64
+	errors          atomic.Uint64
 
 	waitGroup         sync.WaitGroup
 	connectOptions    optionsKafka
@@ -445,15 +445,15 @@ func (rcv *Kafka) Stop() {
 
 // Stat sends kafka receiver's internal stats to specified callback
 func (rcv *Kafka) Stat(send helper.StatCallback) {
-	metricsReceived := atomic.LoadUint64(&rcv.metricsReceived)
+	metricsReceived := rcv.metricsReceived.Load()
 	send("metricsReceived", float64(metricsReceived))
 
-	errors := atomic.LoadUint64(&rcv.errors)
+	errors := rcv.errors.Load()
 	send("errors", float64(errors))
 
 	if !rcv.statsAsCounters {
-		atomic.AddUint64(&rcv.metricsReceived, -metricsReceived)
-		atomic.AddUint64(&rcv.errors, -errors)
+		rcv.metricsReceived.Add(-metricsReceived)
+		rcv.errors.Add(-errors)
 	}
 }
 
@@ -520,7 +520,7 @@ func (rcv *Kafka) worker() {
 					payload, err = protocolParser(msg.Value)
 
 					if err != nil {
-						atomic.AddUint64(&rcv.errors, 1)
+						rcv.errors.Add(1)
 						rcv.logger.Error("failed to parse message",
 							zap.String("protocol", rcv.protocol.ToString()),
 							zap.Error(err),
@@ -535,7 +535,7 @@ func (rcv *Kafka) worker() {
 					}
 
 					atomic.StoreInt64(&rcv.kafkaState.Offset, msg.Offset)
-					atomic.AddUint64(&rcv.metricsReceived, uint64(metricsReceived))
+					rcv.metricsReceived.Add(uint64(metricsReceived))
 				default:
 					messageReceived = false
 				}

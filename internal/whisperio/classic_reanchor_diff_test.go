@@ -156,6 +156,7 @@ func classicDiffFixtures(t *testing.T) []classicDiffFixture {
 // The optimised repair must keep exactly the points the original inline repair
 // kept, in every archive, before and after a following ordinary write.
 func TestClassicReanchorMatchesReference(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	codec := &ContinuationCodec{}
 	written := [2]int{}

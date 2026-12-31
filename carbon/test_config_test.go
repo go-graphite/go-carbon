@@ -1,25 +1,45 @@
 package carbon
 
 import (
-	"bytes"
 	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
-
-	"github.com/BurntSushi/toml"
 )
 
 func testConfig(t testing.TB, root string) string {
 	t.Helper()
-	// App.Start and ReloadConfig apply common.max-cpu process-wide. A serial
-	// fixture must not leave the rest of the package on its one-CPU setting.
-	cpus := runtime.GOMAXPROCS(0)
-	t.Cleanup(func() { runtime.GOMAXPROCS(cpus) })
-	path := TestConfig(root)
-	cfg, err := ReadConfig(path)
+	path, cfg := readTestConfig(t, root)
+	writeSharedConfig(t, path, cfg)
+	return path
+}
+
+func readTestConfig(t testing.TB, root string) (string, *Config) {
+	t.Helper()
+	restoreTestMaxCPU(t)
+	cfg, err := ReadConfig("")
 	if err != nil {
 		t.Fatal(err)
 	}
+	cfg.Cache.autoMaxSize = false
+	cfg.Whisper.DataDir = root
+	cfg.Whisper.SchemasFilename = filepath.Join(root, "schemas.conf")
+	const schema = "[default]\npriority = 1\npattern = .*\nretentions = 60:43200,3600:43800\n"
+	if err := os.WriteFile(cfg.Whisper.SchemasFilename, []byte(schema), 0600); err != nil {
+		t.Fatal(err)
+	}
+	setTestListenerPorts(cfg)
+	return filepath.Join(root, "go-carbon.conf"), cfg
+}
+
+func restoreTestMaxCPU(t testing.TB) {
+	t.Helper()
+	// App.Start and ReloadConfig apply common.max-cpu process-wide.
+	cpus := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(cpus) })
+}
+
+func setTestListenerPorts(cfg *Config) {
 	cfg.Udp.Listen = "127.0.0.1:0"
 	cfg.Tcp.Listen = "127.0.0.1:0"
 	cfg.Pickle.Listen = "127.0.0.1:0"
@@ -28,12 +48,4 @@ func testConfig(t testing.TB, root string) string {
 	cfg.Carbonserver.Listen = "127.0.0.1:0"
 	cfg.Pprof.Listen = "127.0.0.1:0"
 	cfg.Buckyd.Bind = "127.0.0.1:0"
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
-		t.Fatal(err)
-	}
-	return path
 }

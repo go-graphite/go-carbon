@@ -47,6 +47,10 @@ const (
 )
 
 type Options struct {
+	// MutationProofScopeTTL defaults to 72h when nil; zero disables lazy idle
+	// expiry. Negative durations are rejected. Changes require reopening.
+	MutationProofScopeTTL *time.Duration
+
 	// ReadOnly opens existing storage without any filesystem mutations. It does
 	// not upgrade formats, move WALs, save checkpoints or run maintenance.
 	// The directory must not be open by another store; this is an offline view.
@@ -65,7 +69,7 @@ type Options struct {
 	// estimated scratch allowance, including results waiting for SST consumers.
 	// Each worker receives total/imports/workers (at least 1 GiB). Zero selects
 	// 1 import / 2 workers / 2 GiB. Changes require reopening.
-	NativeExportConcurrency int // 0..8; zero selects CPUs/8 (1..8); requires reopening
+	NativeExportConcurrency int // 0..16; zero selects CPUs/8 (1..16); requires reopening
 	NativeImportConcurrency int
 	NativeCombineWorkers    int
 	NativeCombineMemory     int64
@@ -74,7 +78,10 @@ type Options struct {
 	// gate. Nil keeps offline tools' immediate maintenance behavior.
 	MaintenanceWait func(context.Context, string) error
 	ColdPack        ColdPackOptions
-	Continuation    ContinuationCodec
+	// ColdPackPublicationNow measures elapsed time under the publication stripe.
+	// Tests can supply a clock independent of scheduling. Nil uses time.Now.
+	ColdPackPublicationNow func() time.Time
+	Continuation           ContinuationCodec
 	// TimeBuckets writes new continuation blocks to a time-partitioned key
 	// space (format v7), so compactions of recent writes stop rewriting each
 	// metric's cold history. It upgrades a v6 store's marker in place; older
@@ -165,9 +172,11 @@ type Options struct {
 	// Empty keeps them in the store directory. Open moves existing logs (by
 	// flushing them) when this changes; the directory must already exist.
 	WALDir string
-	// CacheShards sets the block cache shard count (exact stores). Zero keeps
-	// four per execution thread. More shards cut lock contention between
-	// readers and the inserts that misses cause.
+	// CacheShards sets the primary block cache shard count (exact stores).
+	// Zero chooses up to four per execution thread, targeting 4 MiB per
+	// shard for primary budgets below 1 GiB and 256 MiB for larger budgets,
+	// with at least four shards. More shards reduce contention but can prevent
+	// large indexes from fitting in any individual shard.
 	CacheShards int
 	// TableCacheShards sets the table cache shard count; zero keeps Pebble's
 	// one per execution thread.
@@ -238,8 +247,9 @@ func (o Options) WithFS(fs vfs.FS) Options {
 }
 
 type Store struct {
-	proofLineage proofLineage
-	readOnly     bool
+	mutationProofScopeTTL time.Duration
+	proofLineage          proofLineage
+	readOnly              bool
 
 	readSlots             *fifo.Semaphore
 	readQueued            atomic.Int64
@@ -252,6 +262,8 @@ type Store struct {
 	readParents           [32]context.Context
 	readParentNext        atomic.Uint64
 	nativeCounters        nativeCounters
+	proofCounters         proofCounters
+	absentMutationHistory *mutationHistoryCache
 	nativeReady           func() error // installed before listeners; native/shared ownership only
 	nativePendingSnapshot func() (map[string]struct{}, error)
 	nativePendingCheck    func(string) bool
@@ -275,6 +287,7 @@ type Store struct {
 	// Owner-driven maintenance lives until close, independently of StopBackground.
 	explicitMaintenance    operationState
 	coldPack               coldPackState
+	coldPackPublicationNow func() time.Time
 	transferPendingAny     func() bool
 	transferPending        func(string) bool
 	transferExport         transferExportCounters
@@ -337,10 +350,14 @@ type Store struct {
 	// mu serializes metric ID allocation from the catalog sequence. Mutations
 	// of one metric hold its metricMu stripe or an exact-name publication reservation;
 	// readers use consistent read views.
-	mu               sync.Mutex
-	metricMu         [metricStripes]sync.Mutex
-	importPublishing [metricStripes]map[string]pendingMutation
-	finitePatchMu    sync.Mutex
+	mu sync.Mutex
+	// Lowest import reservation made by this process, guarded by mu.
+	// Conservatively retain all later IDs during online orphan reclamation.
+	unreferencedPendingFrom uint64
+	onlineReclaim           onlineReclaimState
+	metricMu                [metricStripes]sync.Mutex
+	importPublishing        [metricStripes]map[string]pendingMutation
+	finitePatchMu           sync.Mutex
 	// mutationEpoch advances at both ends of every mutation, even without a
 	// metadata cache. Optimistic maintenance can validate its immutable view
 	// under the stripe without an LSM read. Saturation disables that shortcut.
@@ -409,6 +426,13 @@ var storeComparer = func() *pebble.Comparer {
 // Open accepts only a new directory or an explicitly identified chunk store.
 // A legacy Pebble directory is rejected before Pebble can modify its manifest.
 func Open(dir string, options Options) (*Store, error) {
+	proofTTL := DefaultMutationProofScopeTTL
+	if options.MutationProofScopeTTL != nil {
+		proofTTL = *options.MutationProofScopeTTL
+	}
+	if proofTTL < 0 {
+		return nil, errors.New("mutation proof scope TTL must be non-negative")
+	}
 	if options.NativeExportConcurrency == 0 {
 		options.NativeExportConcurrency = AutoNativeExportConcurrency()
 	}
@@ -536,10 +560,15 @@ func Open(dir string, options Options) (*Store, error) {
 		options.MemTableSize = 64 << 20
 	}
 	s := &Store{readOnly: options.ReadOnly, readSlots: fifo.NewSemaphore(readConcurrency(options.ReadConcurrency)), now: options.Now, writeOptions: pebble.Sync, exactBlocks: options.ExactBlocks, fileReadMu: new([32768]sync.RWMutex), deferredSync: deferredSync, fsStats: counting, compactionPacing: pacing}
+	s.mutationProofScopeTTL = proofTTL
 	s.initReadContexts()
 	s.readDone = make(chan struct{})
 	s.maintenanceWait = options.MaintenanceWait
 	s.maintenanceCtx, s.maintenanceStop = context.WithCancel(context.Background())
+	s.coldPackPublicationNow = options.ColdPackPublicationNow
+	if s.coldPackPublicationNow == nil {
+		s.coldPackPublicationNow = time.Now
+	}
 	// Flush pacing starts once the store is open: WAL recovery and WAL moves
 	// flush at full speed.
 	s.flushPacing = options.ExactBlocks
@@ -707,6 +736,9 @@ func Open(dir string, options Options) (*Store, error) {
 		}
 	}
 	s.db, s.dir, s.fs, s.pebbleOptions = db, dir, fs, opts.Clone().EnsureDefaults()
+	// Restore maintenance telemetry without starting a sweep. A bad optional
+	// checkpoint is reported by the admin API, never an ingestion boot failure.
+	_, _ = s.OnlineReclaimStatus()
 	if options.ReadOnly {
 		s.incrementalSource = options.IncrementalSource
 		// Sidecar readiness loading can create a durable readiness stamp.
@@ -743,6 +775,7 @@ func Open(dir string, options Options) (*Store, error) {
 	if err := s.recoverNativeCombines(); err != nil {
 		return nil, s.openFailure(db, fmt.Errorf("recover native combine: %w", err))
 	}
+	s.initMutationHistoryCache()
 	if options.IngestFileStages {
 		if s.incrementalSource == "" || s.continuation == nil {
 			return nil, s.openFailure(db, errors.New("file stage ingestion requires incremental continuation migration"))
@@ -823,9 +856,16 @@ func newExactBlockCaches(size int64, shards int) (*pebble.Cache, *pebble.Cache, 
 // Pebble's default jumps from four shards per execution thread to only four
 // shards when their individual budgets would be below 4 MiB. Choose the largest
 // affordable count instead, preserving small-cache overhead and total capacity.
+// Large caches need room for the 158 MiB top-level indexes produced by large
+// ingests: a block larger than a shard is rejected on every read. Reserve at
+// least 256 MiB per shard when the total budget can support four such shards.
 // Large range-deletion blocks keep their separate, less-partitioned cache.
 func exactBlockCacheShards(size int64, procs int) int {
-	return max(4, int(min(int64(4*max(1, procs)), size/(4<<20))))
+	minimumShard := int64(4 << 20)
+	if size >= 1<<30 {
+		minimumShard = 256 << 20
+	}
+	return max(4, int(min(int64(4*max(1, procs)), size/minimumShard)))
 }
 
 // ReadCacheEpoch identifies a process-local cache namespace. Ordinary ingestion
@@ -1256,8 +1296,10 @@ func (s *Store) close(forExit bool) error {
 		if !s.checkpoint.prepared && !forExit {
 			_ = s.PrepareMetadataCheckpoint(context.Background())
 		}
-		if s.checkpoint.prepared && s.db.VisibleSequence() != s.checkpoint.sequence {
-			s.checkpoint.saveErr = errors.New("store changed after metadata checkpoint")
+		// Every store writer has stopped: fence what changed since the save
+		// instead of discarding it (reads and stop-time tails write then).
+		if s.checkpoint.prepared && s.checkpoint.saveErr == nil {
+			s.checkpoint.saveErr = s.finishMetadataCheckpoint()
 		}
 	}
 	// All admitted reads release their views before Pebble closes. New calls
@@ -1340,6 +1382,7 @@ type CompactionKinds struct {
 }
 
 type Stats struct {
+	Proof                                                   ProofStats
 	BlockLoadCapacity, BlockLoadsInProgress, BlockLoadWaits int64
 	ReadCapacity, ReadsInProgress, ReadsQueued              int64
 
@@ -1486,6 +1529,7 @@ func (s *Store) statsFrom(m *pebble.Metrics, pacing compactionPacingStats, cold 
 	stats.IngestTables, stats.IngestEntries, stats.IngestBytes = s.ingestStats.tables.Load(), s.ingestStats.entries.Load(), s.ingestStats.bytes.Load()
 	stats.IngestL0Bytes, stats.IngestMemtableOverlaps = s.ingestStats.l0Bytes.Load(), s.ingestStats.memtableOverlaps.Load()
 	stats.TransferBatchCommits, stats.TransferBatchEntries, stats.TransferBatchBytes = s.transferBatchStats.commits.Load(), s.transferBatchStats.entries.Load(), s.transferBatchStats.bytes.Load()
+	stats.Proof = s.ProofStats()
 	stats.TransferMergeAppended, stats.TransferMergeAppendedClassic, stats.TransferMergeFallbacks = s.transferMergeStats.snapshot()
 	stats.ContinuationRangeDeletes = continuationRangeDeletes.Load()
 	stats.CompactionKinds = CompactionKinds{Default: uint64(m.Compact.DefaultCount), DeleteOnly: uint64(m.Compact.DeleteOnlyCount), ElisionOnly: uint64(m.Compact.ElisionOnlyCount),

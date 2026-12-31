@@ -60,8 +60,8 @@ func TestSnapshotOverlayUsageMatchesReference(t *testing.T) {
 	t.Parallel()
 	for _, populated := range []bool{false, true} {
 		t.Run(fmt.Sprint(populated), func(t *testing.T) {
-			fast, _, _, _ := snapshotTrieFixture(t)
-			reference, _, _, _ := snapshotTrieFixture(t)
+			fast, _ := snapshotTrieFixture(t)
+			reference, _ := snapshotTrieFixture(t)
 			for _, ti := range []*trieIndex{fast, reference} {
 				if populated {
 					paths := []string{"/new.wsp", "/new/child.wsp", "/a/branch.wsp", "/a/branch/leaf.wsp", "/é/東京/x.wsp", "/é/東京/y.wsp", "/ab/leaf.wsp", "/a/a1.wsp"}

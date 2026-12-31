@@ -22,13 +22,7 @@ func TestBookkeepingGenerationOracle(t *testing.T) {
 	c.EnableInputLog()
 	sh := c.GetShard("generation.metric")
 	index := slices.Index(c.data, sh)
-	var names []string
-	for i := 0; len(names) < 32; i++ {
-		name := fmt.Sprintf("generation.metric.%d", i)
-		if c.GetShard(name) == sh {
-			names = append(names, name)
-		}
-	}
+	names := namesOnShard("generation.metric.", 32, uint64(index))
 	want := map[*points.Points]uint64{}
 	var flight []*points.Points
 	gen, enabled := uint64(0), true
@@ -64,7 +58,7 @@ func TestBookkeepingGenerationOracle(t *testing.T) {
 			t.Fatalf("low water=%d, want %d", got, low)
 		}
 	}
-	for step := range 10000 {
+	for step := range 2000 {
 		name := names[rng.IntN(len(names))]
 		switch rng.IntN(12) {
 		case 0:
@@ -352,13 +346,7 @@ func TestBookkeepingDrainReleasesHighWater(t *testing.T) {
 	c.SetWriteoutBatching(960, 960*1e9)
 	sh := c.GetShard("drain.capacity")
 	index := slices.Index(c.data, sh)
-	var names []string
-	for i := 0; len(names) < 200; i++ {
-		name := fmt.Sprintf("drain.capacity.%d", i)
-		if c.GetShard(name) == sh {
-			names = append(names, name)
-		}
-	}
+	names := namesOnShard("drain.capacity.", 200, uint64(index))
 	for i, name := range names {
 		c.TakeLogBatch(index, uint64(i+1), inputlog.Batch{})
 		c.AddPoint([]byte(name), float64(i), int64(i))

@@ -35,7 +35,7 @@ func TestSyncFillInterruptedObservationReusesReceipt(t *testing.T) {
 		f.put(host, "metric", []syncArchive{{3600, 240}})
 	}
 	delete(f.store(syncT).points["metric"][3600], syncTestNow-5*3600)
-	o := syncOptions{to: syncT, from: []string{syncD1}, state: t.TempDir(), batch: 2, streams: 1, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
+	o := syncOptions{to: syncT, from: []string{syncD1}, state: unsyncedStateDir(t), batch: 2, streams: 1, now: func() time.Time { return time.Unix(syncTestNow, 0) }}
 	if err := runSync(ctx, o, f); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
@@ -54,6 +54,7 @@ func TestSyncFillNewFrontierHoleGetsNewImport(t *testing.T) {
 	t.Parallel()
 	for _, sameName := range []bool{false, true} {
 		t.Run(map[bool]string{false: "different name", true: "same name new mutation"}[sameName], func(t *testing.T) {
+			t.Parallel()
 			f, o := frontierFixture(t)
 			o.noCopy = false
 			o.maxRounds = 0

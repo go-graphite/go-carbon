@@ -696,8 +696,8 @@ func (s *Store) coldPackMetric(ctx context.Context, name string, request ColdPac
 		conflict = "metric stripe busy"
 		return
 	}
-	locked := time.Now()
-	defer func() { unlock(); held = time.Since(locked) }()
+	locked := s.coldPackPublicationNow()
+	defer func() { unlock(); held = s.coldPackPublicationNow().Sub(locked) }()
 	current, e := s.metadataLocked(name)
 	if errors.Is(e, ErrNotFound) || e == nil && (current.ID != meta.ID || current.Generation != meta.Generation || current.Revision != meta.Revision) {
 		stats = RepackStats{}
@@ -708,7 +708,7 @@ func (s *Store) coldPackMetric(ctx context.Context, name string, request ColdPac
 		err = e
 		return
 	}
-	if time.Since(locked) > 2*time.Millisecond {
+	if s.coldPackPublicationNow().Sub(locked) > 2*time.Millisecond {
 		stats = RepackStats{}
 		conflict = "publication validation exceeded 2ms"
 		return

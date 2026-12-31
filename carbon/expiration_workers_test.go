@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/points"
@@ -29,7 +31,7 @@ type partitionedExpirationStore struct {
 	active map[uint64]bool
 }
 
-func (s *partitionedExpirationStore) DeleteBatchIfUnchanged(ctx context.Context, batch []store.Metadata) ([]error, error) {
+func (s *partitionedExpirationStore) DeleteBatchWithExpirationReceipts(ctx context.Context, batch []store.Metadata, receipts map[string]store.ExpirationReceipt) ([]error, error) {
 	if len(batch) == 0 || len(batch) > expirationDeleteBatchSize {
 		return nil, fmt.Errorf("unbounded batch: %d", len(batch))
 	}
@@ -47,30 +49,70 @@ func (s *partitionedExpirationStore) DeleteBatchIfUnchanged(ctx context.Context,
 	s.active[key] = true
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.active, key); s.mu.Unlock() }()
-	return s.Store.DeleteBatchIfUnchanged(ctx, batch)
+	return s.Store.DeleteBatchWithExpirationReceipts(ctx, batch, receipts)
+}
+
+func seedExpirationPartitions(t *testing.T, db *store.Store, count, workers int) {
+	t.Helper()
+	partitions := make([]uint64, workers)
+	sizes := make([]int, workers)
+	const maxNames = 1 << 17
+	created := 0
+	for id := 0; id < maxNames && created < count; id++ {
+		name := "pods." + strconv.Itoa(id)
+		partition := db.ExpirationPartition(name)
+		worker := int(partition % uint64(workers))
+		if sizes[worker] >= (count+workers-1-worker)/workers {
+			continue
+		}
+		if sizes[worker] == 0 {
+			partitions[worker] = partition
+		}
+		if partitions[worker] != partition {
+			continue
+		}
+		createExpirationMetric(t, db, name)
+		sizes[worker]++
+		created++
+	}
+	if created != count {
+		t.Fatalf("seeded %d of %d expiration metrics", created, count)
+	}
 }
 
 func TestExpirationPartitionedLimitsAndTails(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
+	requireFullCarbonTest(t)
+	t.Parallel()
+	// Cross a scan page before reaching the limit, then leave a tail.
+	const limit = expirationPageSize + expirationDeleteBatchSize + 1
+	const count = limit + expirationDeleteBatchSize + 1
+	createdAt := time.Unix(100000, 0)
+	now := createdAt.Add(2 * time.Hour)
+	fs := vfs.NewMem()
+	seed := openExpirationTestDB(t, fs, "/seed", &createdAt)
+	// Give each of the 32 worker routes one partition with at least a full
+	// batch, rather than doing nearly all deletes as one-name batches.
+	const maxWorkers = 32
+	seedExpirationPartitions(t, seed, count, maxWorkers)
+	if err := seed.Flush(); err != nil {
+		t.Fatal(err)
 	}
-	for _, workers := range []int{1, 8, 32} {
+	for _, workers := range []int{1, 8, maxWorkers} {
 		t.Run(fmt.Sprint(workers), func(t *testing.T) {
-			now := time.Unix(100000, 0)
-			db := expirationTestDB(t, &now)
-			const count = 2301
-			for i := range count {
-				createExpirationMetric(t, db, fmt.Sprintf("pods.%05d", i))
+			t.Parallel()
+			// Each worker count deletes from an independent checkpoint.
+			path := fmt.Sprintf("/workers-%d", workers)
+			if err := seed.Checkpoint(path); err != nil {
+				t.Fatal(err)
 			}
-			now = now.Add(2 * time.Hour)
+			db := openExpirationTestDB(t, fs, path, &now)
 			hooks := &partitionedExpirationStore{Store: db, active: make(map[uint64]bool)}
-			r := &metricExpirer{db: hooks, now: func() time.Time { return now }, expiration: time.Hour, deleteWorkers: workers, maxDeletes: 1057, stats: &expirationStats{}}
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
+			r := &metricExpirer{db: hooks, now: func() time.Time { return now }, expiration: time.Hour, deleteWorkers: workers, maxDeletes: limit, stats: &expirationStats{}}
+			ctx := t.Context()
 			if err := r.sweep(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if r.stats.examined.Load() != count || r.stats.deleted.Load() != 1057 || r.stats.limited.Load() != count-1057 {
+			if r.stats.examined.Load() != count || r.stats.deleted.Load() != limit || r.stats.limited.Load() != count-limit {
 				t.Fatalf("examined=%d deleted=%d limited=%d", r.stats.examined.Load(), r.stats.deleted.Load(), r.stats.limited.Load())
 			}
 			r.maxDeletes = 0

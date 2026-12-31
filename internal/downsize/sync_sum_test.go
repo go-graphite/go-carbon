@@ -50,11 +50,13 @@ func (f *sumSyncFixture) SumDigest(_ context.Context, store string, names []stri
 	return out, nil
 }
 
-func TestSyncFullSumDifferential2048Names(t *testing.T) {
+func TestSyncFullSumDifferential(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
 	schema := []syncArchive{{Step: 60, Points: 240}, {Step: 3600, Points: 48}}
-	names := make([]string, 2048)
+	// Cover every value case and holder mask both with and without the peer.
+	const combinations = 8 * 7
+	names := make([]string, 2*combinations)
 	schemas := map[string][]syncArchive{}
 	for i := range names {
 		n := fmt.Sprintf("differential.%04d", i)
@@ -87,7 +89,7 @@ func TestSyncFullSumDifferential2048Names(t *testing.T) {
 				f.store(syncD1).points[n][a.Step][ts] = math.SmallestNonzeroFloat64
 			}
 		}
-		if i%17 == 0 {
+		if i >= combinations {
 			delete(f.store(syncP).archives, n)
 		}
 	}
@@ -109,7 +111,7 @@ func TestSyncFullSumDifferential2048Names(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("verdict differs: got %d holes, want %d", len(got.Holes), len(want.Holes))
 			}
-			t.Logf("2048 names, %d ordered holes identical; digest matches=%d point comparisons=%d", len(got.Holes), s.prog.digests.Load(), s.prog.reads.Load())
+			t.Logf("%d names, %d ordered holes identical; digest matches=%d point comparisons=%d", len(names), len(got.Holes), s.prog.digests.Load(), s.prog.reads.Load())
 		})
 	}
 }
@@ -423,5 +425,132 @@ func TestSyncFullAbsentLegacySourceDifferential(t *testing.T) {
 				t.Fatal("real hole did not retain target read and verdict")
 			}
 		})
+	}
+}
+
+func TestSyncFullSumPacksSparseFallback(t *testing.T) {
+	t.Parallel()
+	f := newFakeSync()
+	b := &sumSyncFixture{fakeSync: f}
+	o := syncOptions{to: syncT, from: []string{syncD1, syncD2}}
+	s := &syncer{o: o, b: b}
+	a := syncArchive{Step: 60, Points: 7 * 1440}
+	from, until := syncWindow(syncTestNow, a, 0)
+	stamp := until - a.Step
+	names := make([]string, 500)
+	for i := range names {
+		name := fmt.Sprintf("packed.%04d", i)
+		names[i] = name
+		s.masks.Store(name, uint64(3))
+		for _, host := range []string{syncT, syncD1, syncD2} {
+			store := f.store(host)
+			store.archives[name] = []syncArchive{a}
+			store.points[name] = map[int64]map[int64]float64{a.Step: {stamp: 1}}
+		}
+	}
+	// The requests span three old subdivisions. An empty matching holder, a
+	// changed value, and a real hole all retain their directional verdicts.
+	delete(f.store(syncD1).points[names[10]][a.Step], stamp)
+	delete(f.store(syncT).points[names[10]][a.Step], stamp)
+	f.store(syncD2).points[names[150]][a.Step][stamp] = 2
+	delete(f.store(syncT).points[names[350]][a.Step], stamp)
+
+	ctx := context.Background()
+	digests := s.fullArchiveDigests(ctx, names, a.Step, from, until)
+	limit := fullVerifyBatchNames(len(names), 3, a.Step, from, until, 64<<20)
+	var want, got syncRow
+	for start := 0; start < len(names); start += limit {
+		if err := s.checkFullArchiveBatch(ctx, &want, names[start:min(start+limit, len(names))], a.Step, from, until, digests); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The full method orders holes by holder, then by name.
+	if len(want.Holes) != 3 {
+		t.Fatalf("reference holes = %+v", want.Holes)
+	}
+	want.Holes[0], want.Holes[1] = want.Holes[1], want.Holes[0]
+	baselineRPCs := f.fetches.Swap(0)
+	baselineMatches := s.prog.digests.Swap(0)
+	if err := s.checkFullArchive(ctx, &got, names, a.Step, from, until); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ordered verdict changed: got %+v want %+v", got, want)
+	}
+	if matches := s.prog.digests.Load(); matches != baselineMatches {
+		t.Fatalf("digest matches = %d, want %d", matches, baselineMatches)
+	}
+	if calls := f.fetches.Load(); calls != 3 || baselineRPCs != 7 {
+		t.Fatalf("point-fetch RPCs = %d -> %d, want 7 -> 3", baselineRPCs, calls)
+	}
+}
+
+type omittedSumSource struct {
+	*sumSyncFixture
+	cacheOnly   string
+	targetReads atomic.Int64
+	targetSums  atomic.Int64
+}
+
+func (b *omittedSumSource) SumDigest(ctx context.Context, host string, names []string, step, from, until int64) (map[string][]syncDigest, error) {
+	out, err := b.sumSyncFixture.SumDigest(ctx, host, names, step, from, until)
+	if host == syncD1 {
+		delete(out, b.cacheOnly)
+	} else if host == syncT {
+		b.targetSums.Add(int64(len(names)))
+	}
+	return out, err
+}
+
+func (b *omittedSumSource) Fetch(ctx context.Context, host string, names []string, from, until int64) (map[string]syncSeries, error) {
+	if host == syncT {
+		b.targetReads.Add(int64(len(names)))
+	}
+	return b.sumSyncFixture.Fetch(ctx, host, names, from, until)
+}
+
+func TestSyncFullSumOmittedDonorReadsFirst(t *testing.T) {
+	t.Parallel()
+	f := newFakeSync()
+	b := &omittedSumSource{sumSyncFixture: &sumSyncFixture{fakeSync: f}, cacheOnly: "only.in.serving.api"}
+	a := syncArchive{Step: 60, Points: 240}
+	from, until := syncWindow(syncTestNow, a, 0)
+	stamp := until - a.Step
+	names := []string{"absent", "matched", b.cacheOnly, "present.with.hole"}
+	schemas := make(map[string][]syncArchive, len(names))
+	s := &syncer{o: syncOptions{to: syncT, from: []string{syncD1}}, b: b}
+	for _, n := range names {
+		schemas[n] = []syncArchive{a}
+		s.masks.Store(n, uint64(1))
+		st := f.store(syncT)
+		st.archives[n] = schemas[n]
+		st.points[n] = map[int64]map[int64]float64{a.Step: {}}
+		if n != "absent" {
+			sd := f.store(syncD1)
+			sd.archives[n] = schemas[n]
+			sd.points[n] = map[int64]map[int64]float64{a.Step: {stamp: 1}}
+		}
+	}
+	f.store(syncT).points["matched"][a.Step][stamp] = 1
+
+	ctx := context.Background()
+	var want, got syncRow
+	if err := s.checkFullReference(ctx, &want, names, schemas); err != nil {
+		t.Fatal(err)
+	}
+	b.targetReads.Store(0)
+	s.frontier = &syncFrontier{}
+	s.sum.Discovered, s.sum.OnTarget, s.both = len(names), len(names), 2
+	if err := s.checkFullArchive(ctx, &got, names, a.Step, from, until); err != nil {
+		t.Fatal(err)
+	}
+	if len(want.Holes) != 2 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("ordered verdict changed: got %+v want %+v", got, want)
+	}
+	if calls := b.targetSums.Load(); calls != 2 {
+		t.Fatalf("target digest reads = %d, want the two indexed donor names", calls)
+	}
+	if calls := b.targetReads.Load(); calls != 2 {
+		t.Fatalf("target point reads = %d, want the two actual donors with holes", calls)
 	}
 }

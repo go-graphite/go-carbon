@@ -64,7 +64,6 @@ func TestDiscoveryCacheTTLRefreshesNewMetrics(t *testing.T) {
 	for _, protocol := range []string{"http-json", "http-v2", "http-v3", "grpc", "render-globs"} {
 		for _, empty := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/empty=%t", protocol, empty), func(t *testing.T) {
-				t.Parallel()
 				synctest.Test(t, func(t *testing.T) {
 					listener := newDiscoveryCacheTestListener(t)
 					if err := listener.SetDiscoveryCacheTTLs(map[string]time.Duration{"aggregations.secondly._meta": time.Second}); err != nil {

@@ -205,7 +205,7 @@ func TestClassicGroupSkipMatchesProbing(t *testing.T) {
 		t.Run(fmt.Sprintf("v7=%v", buckets), func(t *testing.T) {
 			open := func() *store.Store {
 				db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "shared"), store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: &ContinuationCodec{ReuseBlockKeys: true},
-					Now: func() time.Time { return time.Unix(int64(oracleNow), 0) }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 16 << 20})
+					Now: func() time.Time { return time.Unix(int64(oracleNow), 0) }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 16 << 20, FetchSharedIterator: true})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -237,7 +237,7 @@ func TestClassicGroupSkipMatchesProbing(t *testing.T) {
 					}
 					batches, at = append(batches, pts), append(at, min(ts+6*3600, start))
 				}
-				flushAt, stream := sc.e.batches(rand.New(rand.NewSource(int64(i))), start)
+				flushAt, stream := sc.e.batchesFor(rand.New(rand.NewSource(int64(i))), start, oracleReplayDuration)
 				batches, at = append(batches, stream...), append(at, flushAt...)
 				for u, b := range batches {
 					oracleNow = at[u]

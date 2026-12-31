@@ -10,7 +10,7 @@ import (
 )
 
 func TestStopBackgroundThenRunColdPack(t *testing.T) {
-	db, err := store.Open(filepath.Join(t.TempDir(), "store"), coldOptions(&ContinuationCodec{}))
+	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "store"), coldOptions(&ContinuationCodec{}))
 	if err != nil {
 		t.Fatal(err)
 	}

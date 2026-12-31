@@ -122,37 +122,17 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 		{"successor never asks", true, true, false, "silent", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Capability probes and connected clients have wall-clock bounds.
-			// Keep unrelated storage startups outside this handoff interval.
-			if isolatedTestProcessSerial(t) {
+			if isolatedLifecycleCase(t) {
 				return
 			}
 			defer zapwriter.Test()()
 			if tc.successor == "silent" {
 				saved := inputHandoffTimeout
-				inputHandoffTimeout = time.Second
+				inputHandoffTimeout = 150 * time.Millisecond
 				t.Cleanup(func() { inputHandoffTimeout = saved })
 			}
 			root := t.TempDir()
-			cfg := handoffTestConfig(t, root)
-			// A converted store as in production: incremental migration over
-			// an exact shared store, conversion paused.
-			cfg.Whisper.StorageBackend = "pebble-chunk"
-			cfg.Whisper.StoreEncoding = "exact"
-			cfg.Whisper.StoreIncrementalMigration = true
-			cfg.Whisper.FLock = true
-			cfg.Whisper.StoreDir = t.TempDir()
-			cfg.Whisper.StoreCacheSize = 8 << 20
-			cfg.Whisper.StoreMemTableSize = 8 << 20
-			cfg.Whisper.StoreMigrationWorkers = 1
-			cfg.Whisper.StoreMigrationMinFreeBytes = 0
-			cfg.Whisper.StoreMigrationBytesInFlight = 8 << 20
-			cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, "migration-control.json")
-			cfg.Buckyd.Enabled = false
-			if err := os.MkdirAll(cfg.Whisper.DataDir, 0750); err != nil {
-				t.Fatal(err)
-			}
-			incrementalLease(t, cfg, 1, 0)
+			cfg := incrementalHandoffTestConfig(t, root, "1s:1h")
 			cfg.Dump.StoreInputHandoff = tc.enabled
 			if tc.direct {
 				cfg.InputLog.Enabled = true
@@ -166,17 +146,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 			if first.MetricStore == nil || first.Config.Whisper.StoreMirrorFiles {
 				t.Fatal("not a shared store")
 			}
-			deadline := time.Now().Add(5 * time.Second)
-			// A catalog index can checkpoint its heap overlay, but a file
-			// index needs a mapped generation. The initial heap trie can be
-			// published before that generation is ready under a busy scan.
-			for first.Carbonserver.CurrentFileIndex() == nil ||
-				!first.Carbonserver.UsesSharedCatalogIndex() && !first.Carbonserver.HasMappedIndex() {
-				if time.Now().After(deadline) {
-					t.Fatal("initial index did not complete", zapwriter.TestString())
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
+			awaitHandoffSnapshot(t, first)
 			var directCapture *startupInput
 			if tc.direct {
 				directCapture = installDirectCaptureForTest(t, first)
@@ -185,6 +155,11 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 			next := New(filepath.Join(root, "go-carbon.conf"))
 			nextConfig := *cfg
 			nextConfig.Cache.MaxSize = handoffRecoveryCacheSize
+			// A shared-store restart closes reads before the successor starts.
+			nextConfig.Carbonserver.Listen = "127.0.0.1:0"
+			if !tc.handedOver {
+				nextConfig.Tcp = first.Config.Tcp
+			}
 			next.Config = &nextConfig
 			defer next.Stop()
 			nextStarted := make(chan error, 1)
@@ -241,7 +216,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 
 			// Keep all connections and the 32-point post-stop suffix; sequence
 			// length does not control a capacity or admission boundary here.
-			const clients, perClient = 6, 128
+			const clients, perClient = 6, 48
 			base := time.Now().Unix() - perClient - 10
 			var wg sync.WaitGroup
 			var failed sync.Map
@@ -249,7 +224,11 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 			last := map[int]int{}
 			finishWriting := make(chan struct{})
 			finishClients := sync.OnceFunc(func() { close(finishWriting) })
-			t.Cleanup(finishClients)
+			t.Cleanup(func() {
+				finishClients()
+				wg.Wait()
+			})
+			checkpointInput := restartInputAtCheckpoint(t, first, clients, perClient-33, base)
 			for c := range clients {
 				conn, err := net.Dial("tcp", cfg.Tcp.Listen)
 				if err != nil {
@@ -258,6 +237,9 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 				wg.Go(func() {
 					defer conn.Close()
 					for seq := range perClient {
+						if seq == 1 {
+							<-checkpointInput
+						}
 						if seq == perClient-32 {
 							<-finishWriting
 						}
@@ -269,11 +251,11 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 						lastMu.Lock()
 						last[c] = seq
 						lastMu.Unlock()
-						time.Sleep(2 * time.Millisecond)
 					}
+					recordHandoffClose(t, &failed, c, finishHandoffClient(conn, tc.handedOver), tc.handedOver)
 				})
 			}
-			deadline = time.Now().Add(5 * time.Second)
+			deadline := time.Now().Add(5 * time.Second)
 			for {
 				indexed := true
 				for c := range clients {
@@ -285,7 +267,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatal("initial input metrics were not indexed", zapwriter.TestString())
 				}
-				time.Sleep(10 * time.Millisecond)
+				time.Sleep(2 * time.Millisecond)
 			}
 			stopped := make(chan error, 1)
 			go func() {
@@ -348,11 +330,12 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 				t.Fatal("input handed over without support", logs)
 			}
 
+			readAddr := next.Carbonserver.HTTPListener().Addr().String()
 			deadline = time.Now().Add(20 * time.Second)
 			for c := range clients {
 				sent := last[c]
 				for {
-					got := readSeries(t, cfg.Carbonserver.Listen, fmt.Sprintf("client%d.metric", c), base-1, base+perClient)
+					got := readSeries(t, readAddr, fmt.Sprintf("client%d.metric", c), base-1, base+perClient)
 					// Every point up to the newest one stored is there, so
 					// nothing read before input closed or moved was lost.
 					newest, missing := -1, 0
@@ -376,7 +359,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 					if time.Now().After(deadline) {
 						t.Fatalf("client %d: %d of %d points missing below the newest stored (%d of %d sent)", c, missing, newest+1, newest, sent)
 					}
-					time.Sleep(50 * time.Millisecond)
+					time.Sleep(5 * time.Millisecond)
 				}
 			}
 			if !tc.handedOver {
@@ -396,7 +379,7 @@ func testSharedStoreRestartHandsInputOver(t *testing.T) {
 func testDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
 	for _, early := range []bool{true, false} {
 		t.Run(fmt.Sprintf("early=%v", early), func(t *testing.T) {
-			if isolatedTestProcess(t) {
+			if isolatedLifecycleCase(t) {
 				return
 			}
 			defer zapwriter.Test()()
@@ -405,43 +388,44 @@ func testDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
 			t.Cleanup(func() { earlyPersisterStop = saved; checkpointWarmHook = nil })
 			root := t.TempDir()
 			cfg := handoffTestConfig(t, root)
+			cfg.Carbonserver.ScanFrequency = &Duration{time.Hour}
 			app := New(filepath.Join(root, "go-carbon.conf"))
 			app.Config = cfg
 			if err := app.Start(); err != nil {
 				t.Fatal(err)
 			}
 			defer app.Stop()
-			deadline := time.Now().Add(5 * time.Second)
-			for !app.Carbonserver.HasMappedIndex() {
-				if time.Now().After(deadline) {
-					t.Fatal("snapshot did not complete")
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			var stoppedDuringWarmup bool
+			awaitHandoffSnapshot(t, app)
+			const stoppedLog = "persister stopped with input active"
+			const warmedLog = "pending checkpoint names warmed with input active"
+			warmupTimedOut := false
 			checkpointWarmHook = func() {
-				// Hold the warmup until the persister stop is logged, or 2 s.
-				end := time.Now().Add(2 * time.Second)
-				for time.Now().Before(end) {
-					if strings.Contains(zapwriter.TestString(), "persister stopped with input active") {
-						stoppedDuringWarmup = true
-						return
+				if early {
+					// Keep the warmup open until the real persister has stopped.
+					deadline := time.Now().Add(2 * time.Second)
+					for !strings.Contains(zapwriter.TestString(), stoppedLog) {
+						if time.Now().After(deadline) {
+							warmupTimedOut = true
+							return
+						}
+						time.Sleep(5 * time.Millisecond)
 					}
-					time.Sleep(5 * time.Millisecond)
 				}
 			}
 			if err := app.DumpStop(); err != nil {
 				t.Fatal(err)
 			}
-			if stoppedDuringWarmup != early {
-				t.Fatalf("persister stopped during warmup = %v, want %v", stoppedDuringWarmup, early)
-			}
-
 			logs := zapwriter.TestString()
-			for _, want := range []string{"persister stopped with input active", "pending checkpoint names warmed with input active", "grace stop with dump inited"} {
+			if warmupTimedOut {
+				t.Fatal("persister did not stop during warmup", logs)
+			}
+			for _, want := range []string{stoppedLog, warmedLog, "grace stop with dump inited"} {
 				if !strings.Contains(logs, want) {
 					t.Fatalf("missing %q: %s", want, logs)
 				}
+			}
+			if stoppedFirst := strings.Index(logs, stoppedLog) < strings.Index(logs, warmedLog); stoppedFirst != early {
+				t.Fatalf("persister stopped before warmup finished = %v, want %v:\n%s", stoppedFirst, early, logs)
 			}
 			app.ReleaseForHandoff()
 		})

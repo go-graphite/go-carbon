@@ -11,7 +11,7 @@ import (
 
 func TestCandidatePreservesIdentityAndStagedPaths(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := unsyncedStateDir(t)
 	path := filepath.Join(root, "candidate.toml")
 	manifest := &storecopy.Manifest{Metadata: map[string]any{"node": "old-host", "hash": "carbon", "replicas": float64(1), "nodes": []any{"old-host", "other"}, "encoding": "exact", "incremental": false}}
 	text := "[buckyd]\nnode='old-host'\nnodes=['old-host','other']\n[whisper]\nstore-encoding='exact'\nstore-dir='" + filepath.Join(root, "store") + "'\n[input-log]\npath='" + filepath.Join(root, "input-log") + "'\n"

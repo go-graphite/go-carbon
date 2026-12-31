@@ -6,9 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"reflect"
-	"sort"
 	"testing"
 	"time"
 )
@@ -32,30 +30,16 @@ func (f *boundedProofFixture) WindowProofs(_ context.Context, host string, names
 		}
 		hash := sha256.New()
 		fmt.Fprintln(hash, f.incarnation, host, n, from, until, f.store(host).archives[n])
-		var steps []int64
-		for step := range f.store(host).points[n] {
-			steps = append(steps, step)
-		}
-		sort.Slice(steps, func(i, j int) bool { return steps[i] < steps[j] })
-		for _, step := range steps {
-			var times []int64
-			for ts := range f.store(host).points[n][step] {
-				if ts >= from && ts < until {
-					times = append(times, ts)
-				}
-			}
-			sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
-			for _, ts := range times {
-				fmt.Fprintln(hash, step, ts, math.Float64bits(f.store(host).points[n][step][ts]))
-			}
-		}
+		_, _ = hash.Write(proofFixturePoints(f.store(host).points[n], from, until))
 		out[i] = hex.EncodeToString(hash.Sum(nil))
 	}
 	return out, nil
 }
 func TestSyncBoundedProofRetainsCleanNamesAfterRestartAndLaterWrite(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"clean_restart", "later_write", "historical_write", "unknown_name", "broken_lineage", "old_endpoint"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			base, o := frontierFixture(t)
 			f := &boundedProofFixture{proofFixture: base, incarnation: "durable-store"}
 			if e := runSync(context.Background(), o, f); !errors.Is(e, ErrSyncResidual) {
@@ -96,6 +80,7 @@ func TestSyncBoundedProofRetainsCleanNamesAfterRestartAndLaterWrite(t *testing.T
 	}
 }
 func TestSyncBoundedProofRestartDuringVerification(t *testing.T) {
+	t.Parallel()
 	base, o := frontierFixture(t)
 	f := &boundedProofFixture{proofFixture: base, incarnation: "stable"}
 	base.mutate = func(string, int64) { base.mu.Lock(); f.incarnation = "unknown-successor"; base.mu.Unlock() }
@@ -115,6 +100,7 @@ func TestSyncBoundedProofRestartDuringVerification(t *testing.T) {
 }
 
 func TestSyncBoundedProofHistoryOnlyForSampledNames(t *testing.T) {
+	t.Parallel()
 	base, _ := frontierFixture(t)
 	f := &boundedProofFixture{proofFixture: base, incarnation: "durable"}
 	s := &syncer{b: f, o: syncOptions{windows: syncRanges{{Name: "window", From: syncTestNow - 6*3600, Until: syncTestNow}}, fullHistory: true, sampleEvery: 2, now: func() time.Time { return time.Unix(syncTestNow, 0) }}}

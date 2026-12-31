@@ -41,6 +41,7 @@ func TestAutoCacheLimit(t *testing.T) {
 }
 
 func TestCacheMaxSizeAutoOnlyWhenUnset(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	write := func(body string) *Config {
 		path := filepath.Join(dir, "c.conf")
@@ -60,11 +61,7 @@ func TestCacheMaxSizeAutoOnlyWhenUnset(t *testing.T) {
 	app := &App{}
 	core := cache.New()
 	defer core.Stop()
-	data := make([]points.Point, autoCacheMinMeasuredPoints)
-	for i := range data {
-		data[i] = points.Point{Value: float64(i), Timestamp: int64(i)}
-	}
-	core.Add(&points.Points{Metric: "m", Data: data})
+	core.Add(&points.Points{Metric: "m", Data: make([]points.Point, autoCacheMinMeasuredPoints)})
 	app.resolveCacheLimit(auto, core)
 	limit := app.cacheLimit.Load()
 	if total, err := availableMemory(); err == nil && total > 0 {

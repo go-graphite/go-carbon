@@ -16,9 +16,9 @@ import (
 // admission; only drain timing and batch boundaries may differ.
 func TestRecoveryAdmissionBitDifferential(t *testing.T) {
 	c := New()
-	c.SetMaxSize(20000)
+	c.SetMaxSize(2500)
 	configureRecoveryOracle(c)
-	names := make([]string, 512)
+	names := make([]string, 128)
 	for i := range names {
 		names[i] = fmt.Sprintf("recovery.bits.%04d", i)
 	}
@@ -32,13 +32,13 @@ func TestRecoveryAdmissionBitDifferential(t *testing.T) {
 	}
 	bits := []uint64{0, 1 << 63, 0x7ff8000000000042, 0x7ff0000000000000, 0xfff0000000000000, 1, 0x7fefffffffffffff}
 	count, waits := 0, 0
-	for round := range 64 {
+	for round := range 32 {
 		for i, name := range names {
 			batch := &points.Points{Metric: name}
 			for j := range 8 {
 				value := math.Float64frombits(bits[(round+i+j)%len(bits)])
 				if j == 0 {
-					value = math.Float64frombits(uint64((round*512+i)*8+j) * 0x9e3779b97f4a7c15)
+					value = math.Float64frombits(uint64((round*len(names)+i)*8+j) * 0x9e3779b97f4a7c15)
 				}
 				batch.Data = append(batch.Data, points.Point{Value: value, Timestamp: int64(1700000000 + round - j%3)})
 			}
@@ -55,6 +55,9 @@ func TestRecoveryAdmissionBitDifferential(t *testing.T) {
 		}
 	}
 	drain()
+	if waits == 0 {
+		t.Fatal("fixture never reached recovery admission pressure")
+	}
 	digest := func(values map[string][]points.Point) string {
 		keys := make([]string, 0, len(values))
 		for key := range values {

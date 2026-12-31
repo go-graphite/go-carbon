@@ -36,7 +36,10 @@ type digestArrival struct {
 }
 
 func (e digestEmitter) batches(rng *rand.Rand, start int) (flushAt []int, batches [][]store.Point) {
-	const duration = 86400
+	return e.batchesFor(rng, start, 24*3600)
+}
+
+func (e digestEmitter) batchesFor(rng *rand.Rand, start, duration int) (flushAt []int, batches [][]store.Point) {
 	var arrivals []digestArrival
 	for ts := start + rng.Intn(e.cadence); ts < start+duration; ts += e.cadence {
 		stamp := ts + e.skew

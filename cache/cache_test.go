@@ -4,9 +4,22 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/points"
 )
+
+// The single-channel test helpers exercise the unreserved plan in isolation.
+// Restart dispatch tests consume WriteoutQueue to exercise both lanes.
+func (c *Cache) makeQueue() chan string {
+	q, _ := c.makeQueueAt(time.Now())
+	return q
+}
+
+func (c *Cache) makeQueueAt(now time.Time) (chan string, time.Time) {
+	plan, next := c.makeQueuePlan(now, false)
+	return plan.ordinary, next
+}
 
 func TestCacheHas(t *testing.T) {
 	c := New()

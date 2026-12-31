@@ -570,6 +570,10 @@ func (io *continuationIO) Delete(key []byte) error {
 }
 
 func (io *continuationIO) DeletePrefix(prefix []byte) error {
+	return io.deletePrefixWithLimit(prefix, continuationPointDeleteLimit)
+}
+
+func (io *continuationIO) deletePrefixWithLimit(prefix []byte, limit int) error {
 	io.clearSlots()
 	if err := io.writable(); err != nil {
 		return err
@@ -593,7 +597,7 @@ func (io *continuationIO) DeletePrefix(prefix []byte) error {
 		v.mutable().deletePrefix(prefix)
 	}
 	start := io.key(prefix)
-	if keys, ok, err := io.visibleKeysUpTo(start, continuationPointDeleteLimit); err != nil {
+	if keys, ok, err := io.visibleKeysUpTo(start, limit); err != nil {
 		return err
 	} else if ok {
 		for _, key := range keys {

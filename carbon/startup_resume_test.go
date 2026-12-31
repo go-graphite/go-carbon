@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
-
 	"github.com/go-graphite/go-carbon/cache"
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-carbon/receiver/tcp"
 	"github.com/klauspost/compress/zstd"
@@ -74,15 +73,26 @@ func TestStartupHistoryReleaseWhileReplayIncomplete(t *testing.T) {
 }
 
 func TestStartupResumeGracefulPartialHistoryBitExact(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { startupResumeGracefulPartialHistory(t, false) })
-	t.Run("inputlog", func(t *testing.T) { startupResumeGracefulPartialHistory(t, true) })
+	requireFullCarbonTest(t, "graceful restart from partial legacy and input-log history")
+	t.Parallel()
+	oracle := releaseCrashOracle(t)
+	t.Run("legacy", func(t *testing.T) { startupResumeGracefulPartialHistory(t, false, oracle) })
+	t.Run("inputlog", func(t *testing.T) { startupResumeGracefulPartialHistory(t, true, oracle) })
 }
-func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
-	s, _ := captureFixture(t)
+
+// Resume cases use a handful of frames. A two-shard fixture keeps the real
+// pause, checkpoint and reopen paths without host-sized append/read buffers.
+func resumeCaptureFixture(t *testing.T) (*startupInput, string) {
+	t.Helper()
+	return captureFixtureWithPolicy(t, func(string) startupCapturePolicy {
+		return chooseStartupPolicy(2, 8<<20, 1<<30)
+	})
+}
+
+func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool, oracle store.Snapshot) {
+	t.Parallel()
+	s, _ := resumeCaptureFixture(t)
+	root := filepath.Dir(s.path)
 	want := releaseCrashPoints()
 	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
 	if err != nil {
@@ -168,37 +178,22 @@ func startupResumeGracefulPartialHistory(t *testing.T, newFormat bool) {
 		t.Fatal("second graceful restart re-replayed history", last.historyPoints.Load())
 	}
 	assertReleaseReplayBits(t, final.Get(want.Metric), want.Data)
-	db := releaseCrashStore(t, filepath.Join(t.TempDir(), "resumed"))
+	dbDir := filepath.Join(root, "resumed")
+	db := releaseCrashStore(t, dbDir)
 	defer db.Close()
-	ref := releaseCrashStore(t, filepath.Join(t.TempDir(), "reference"))
-	defer ref.Close()
 	batch, ok := final.PopNotConfirmed(want.Metric)
 	if !ok {
 		t.Fatal("missing restored batch")
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	if err = db.UpdateMany(ctx, want.Metric, batch.Data); err != nil {
 		t.Fatal(err)
 	}
-	if err = ref.UpdateMany(ctx, want.Metric, want.Data); err != nil {
-		t.Fatal(err)
-	}
-	a, err := db.Snapshot(ctx, want.Metric)
+	got, err := db.Snapshot(ctx, want.Metric)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := ref.Snapshot(ctx, want.Metric)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, archive := range a.Archives {
-		for j, p := range archive.Points {
-			q := b.Archives[i].Points[j]
-			if p.Timestamp != q.Timestamp || math.Float64bits(p.Value) != math.Float64bits(q.Value) {
-				t.Fatal("stored values differ after resume", i, j)
-			}
-		}
-	}
+	assertReleaseArchiveBits(t, got, oracle)
 }
 
 func resumeTestReceiver(t *testing.T, s *startupInput) {
@@ -229,7 +224,7 @@ func TestStartupHistoryDurabilityCrashProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := releaseCrashPoints()
-	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,16 +336,12 @@ func TestStartupHistoryDurabilityCrashProcess(t *testing.T) {
 }
 
 func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
-	// One fixture process owns the matrix; every stage still crashes a fresh
-	// child and recovers independent files. Avoid an extra wrapper per stage.
-	if isolatedTestProcess(t) {
-		return
-	}
+	parallelTestMatrix(t) // Each crash stage owns independent files and globals.
+	oracle := releaseCrashOracle(t)
 	for _, stage := range []string{"before_replay", "after_replay", "after_confirm", "before_store_sync", "after_store_sync", "after_unlink", "after_directory_sync", "after_unlock", "after_prefix_advance", "snapshot_synced", "cursor_synced", "cursor_renamed", "cursor_committed"} {
 		t.Run(stage, func(t *testing.T) {
-			if isolatedTestProcess(t) {
-				return
-			}
+			parallelTestMatrix(t)
+			limitCrashTest(t)
 			root := t.TempDir()
 			ctx := t.Context()
 			cmd := testCommand(t, "-test.run=^TestStartupHistoryDurabilityCrashProcess$")
@@ -396,37 +387,19 @@ func TestStartupHistoryDurabilityCrashBitDifferential(t *testing.T) {
 			if err = db.Sync(); err != nil {
 				t.Fatal(err)
 			}
-			ref := releaseCrashStore(t, filepath.Join(t.TempDir(), "reference"))
-			defer ref.Close()
-			if err = ref.UpdateMany(ctx, want.Metric, want.Data); err != nil {
-				t.Fatal(err)
-			}
 			a, err := db.Snapshot(ctx, want.Metric)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b, err := ref.Snapshot(ctx, want.Metric)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for i, archive := range a.Archives {
-				for j, p := range archive.Points {
-					q := b.Archives[i].Points[j]
-					if p.Timestamp != q.Timestamp || math.Float64bits(p.Value) != math.Float64bits(q.Value) {
-						t.Fatal("crash changed stored bits", i, j)
-					}
-				}
-			}
+			assertReleaseArchiveBits(t, a, oracle)
 		})
 	}
 }
 
 func TestStartupResumeGracefulLiveShard(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
-	s, _ := captureFixture(t)
+	requireFullCarbonTest(t)
+	t.Parallel()
+	s, _ := resumeCaptureFixture(t)
 	core := cache.New()
 	core.SetMaxSize(2)
 	app := New("")
@@ -473,7 +446,7 @@ func TestStartupResumeSelectsCursorWithoutOriginalManifest(t *testing.T) {
 		return
 	}
 	defer zapwriter.Test()()
-	s, _ := captureFixture(t)
+	s, _ := resumeCaptureFixture(t)
 	core := cache.New()
 	core.AddRecovered(points.OnePoint("resume.saved", 7, 1700000000))
 	app := New("")
@@ -512,11 +485,13 @@ func TestStartupResumeSelectsCursorWithoutOriginalManifest(t *testing.T) {
 }
 
 func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
-	s, _ := captureFixture(t)
+	requireFullCarbonTest(t)
+	t.Parallel()
+	s, _ := captureFixtureWithPolicy(t, func(string) startupCapturePolicy {
+		// The input is two legacy records in one file. One appender
+		// suffices, but DumpStop still needs the inherited receiver.
+		return chooseStartupPolicy(1, 8<<20, 1<<30)
+	})
 	want := releaseCrashPoints()
 	var raw []byte
 	for _, data := range [][]points.Point{want.Data[:32], want.Data[32:]} {
@@ -591,14 +566,11 @@ func TestStartupResumeGracefulLegacyRecords(t *testing.T) {
 	app3.Config, app3.Cache, app3.startupInput = NewConfig(), cache.New(), last
 	app3.finishStartupInput(app3.Cache)
 	awaitCapture(t, func() bool { return last.historyReady.Load() })
-
 }
 
 func TestStartupResumePartialJournalSnapshot(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	defer zapwriter.Test()()
+	requireFullCarbonTest(t)
+	t.Parallel()
 	cfg := NewConfig()
 	cfg.InputLog.Enabled = true
 	cfg.InputLog.Path = filepath.Join(t.TempDir(), "journal")
@@ -616,7 +588,7 @@ func TestStartupResumePartialJournalSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer.closeInputLog()
-	s, _ := captureFixture(t)
+	s, _ := resumeCaptureFixture(t)
 	app := New("")
 	app.Config, app.Cache, app.startupInput = cfg, cache.New(), s
 	app.Cache.SetMaxSize(1)

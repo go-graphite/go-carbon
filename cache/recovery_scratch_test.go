@@ -11,6 +11,7 @@ import (
 )
 
 func TestPendingRecoveryEncoderScratchOwnership(t *testing.T) {
+	t.Parallel()
 	for _, count := range []int{257, 10000} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			// Odd lengths exercise the unfinished encoder word. Special float
@@ -19,7 +20,7 @@ func TestPendingRecoveryEncoderScratchOwnership(t *testing.T) {
 			for i := range data {
 				data[i] = points.Point{Timestamp: int64(i*i - 100), Value: math.Float64frombits(uint64(i) * 0x9e3779b97f4a7c15)}
 			}
-			names := 3000
+			names := 384
 			if count > maxClaimScratch {
 				names = 5
 			}
@@ -48,8 +49,15 @@ func TestPendingRecoveryEncoderScratchOwnership(t *testing.T) {
 					shard.claimEncoded[:cap(shard.claimEncoded)][i] = 0xa5
 				}
 			}
+			prefix := strings.Repeat("long_prefix.", 30)
+			shards := make(map[*Shard]bool)
+			reusedShard := false
 			for i := range names {
-				got := c.Get(fmt.Sprintf("synthetic.restore.%s%012d", strings.Repeat("long_prefix.", 30), i))
+				name := fmt.Sprintf("synthetic.restore.%s%012d", prefix, i)
+				shard := c.GetShard(name)
+				reusedShard = reusedShard || shards[shard]
+				shards[shard] = true
+				got := c.Get(name)
 				if len(got) != len(data) {
 					t.Fatalf("count %d: %d", i, len(got))
 				}
@@ -58,6 +66,9 @@ func TestPendingRecoveryEncoderScratchOwnership(t *testing.T) {
 						t.Fatalf("point %d/%d changed", i, j)
 					}
 				}
+			}
+			if count <= maxClaimScratch && !reusedShard {
+				t.Fatal("fixture did not exercise repeat claims on one shard")
 			}
 		})
 	}

@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+// Tests may replace this once at startup to elide device flushes for their own
+// state directories. The writes, renames, and locking still use real files.
+var syncStateFile = (*os.File).Sync
+
 func lockResumeState(path string) (*os.File, error) {
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -32,6 +36,7 @@ type syncDiscoveryCheckpoint struct {
 	UnionBytes                               int64             `json:"union_bytes"`
 	MissingBytes                             int64             `json:"missing_bytes"`
 	Names, Missing, NotOwned, OnTarget, Both int
+	Unchanged                                int `json:",omitempty"`
 }
 
 func cloneCursors(m map[string]string) map[string]string {
@@ -67,7 +72,7 @@ func (t *syncTSV) durableOffset() (int64, error) {
 	if err := t.w.Flush(); err != nil {
 		return 0, err
 	}
-	if err := t.file.Sync(); err != nil {
+	if err := syncStateFile(t.file); err != nil {
 		return 0, err
 	}
 	return t.file.Seek(0, 1)
@@ -89,7 +94,7 @@ func atomicStateJSON(path string, value any) error {
 		return err
 	}
 	_, werr := f.Write(append(data, '\n'))
-	err = errors.Join(werr, f.Sync(), f.Close())
+	err = errors.Join(werr, syncStateFile(f), f.Close())
 	if err != nil {
 		return err
 	}
@@ -100,43 +105,57 @@ func atomicStateJSON(path string, value any) error {
 }
 
 type progressSnapshot struct {
-	LegacyAdopted         int64                `json:"legacy_observation_adopted"`
-	LegacyReverified      int64                `json:"legacy_observation_reverified"`
-	AmbiguousReceiptNames int64                `json:"ambiguous_receipt_names"`
-	ReceiptContradictions int64                `json:"receipt_contradictions"`
-	PhaseRegressions      int64                `json:"phase_regressions"`
-	LegacyRevalidated     int64                `json:"legacy_revalidated_names"`
-	RedoNames             map[string]int64     `json:"redo_names,omitempty"`
-	Quarantined           int64                `json:"quarantined"`
-	PolicySkipped         int64                `json:"policy_skipped"`
-	RepairFailedNames     int64                `json:"repair_failed_names"`         // distinct names still missing after an accepted fill
-	NextVerifyNames       *int64               `json:"next_verify_names,omitempty"` // distinct names after this fill; nil until planned
-	WaitingForStore       bool                 `json:"waiting_for_store"`
-	FreshDoneAvailable    bool                 `json:"fresh_done_available"` // controller supplied fresh work counter
-	FreshDone             int64                `json:"fresh_done"`           // excludes journal replay and discovery
-	Done                  int64                `json:"done"`
-	Total                 int64                `json:"total"`
-	Effective             *effectiveSyncPolicy `json:"effective,omitempty"`
-	Phase                 string               `json:"phase"`
-	Round                 int                  `json:"round"`
-	Cursors               map[string]string    `json:"cursors"`
-	Discovered            int64                `json:"names_discovered"`
-	Verified              int64                `json:"names_verified"`
-	Filled                int64                `json:"names_filled"`
-	Copied                int64                `json:"names_copied"`
-	Holes                 int64                `json:"holes"` // cumulative hole point observations across rounds
-	Rate                  float64              `json:"names_per_second"`
-	Updated               time.Time            `json:"last_update"`
-	Status                string               `json:"status"`
-	Error                 string               `json:"error,omitempty"`
+	WaitingForTargetHealth   bool                 `json:"waiting_for_target_health"`
+	TargetHealthPauseSeconds float64              `json:"target_health_pause_seconds"`
+	LegacyAdopted            int64                `json:"legacy_observation_adopted"`
+	LegacyReverified         int64                `json:"legacy_observation_reverified"`
+	AmbiguousReceiptNames    int64                `json:"ambiguous_receipt_names"`
+	ReceiptContradictions    int64                `json:"receipt_contradictions"`
+	PhaseRegressions         int64                `json:"phase_regressions"`
+	LegacyRevalidated        int64                `json:"legacy_revalidated_names"`
+	RedoNames                map[string]int64     `json:"redo_names,omitempty"`
+	Quarantined              int64                `json:"quarantined"`
+	PolicySkipped            int64                `json:"policy_skipped"`
+	OwnershipExcluded        int64                `json:"ownership_excluded"`
+	UnchangedSince           int64                `json:"names_unchanged_since,omitempty"`
+	RepairFailedNames        int64                `json:"repair_failed_names"`         // distinct names still missing after an accepted fill
+	NextVerifyNames          *int64               `json:"next_verify_names,omitempty"` // distinct names after this fill; nil until planned
+	WaitingForStore          bool                 `json:"waiting_for_store"`
+	FreshDoneAvailable       bool                 `json:"fresh_done_available"` // controller supplied fresh work counter
+	FreshDone                int64                `json:"fresh_done"`           // excludes journal replay and discovery
+	Done                     int64                `json:"done"`
+	Total                    int64                `json:"total"`
+	Effective                *effectiveSyncPolicy `json:"effective,omitempty"`
+	Phase                    string               `json:"phase"`
+	Round                    int                  `json:"round"`
+	Cursors                  map[string]string    `json:"cursors"`
+	Discovered               int64                `json:"names_discovered"`
+	Verified                 int64                `json:"names_verified"`
+	Filled                   int64                `json:"names_filled"`
+	Copied                   int64                `json:"names_copied"`
+	Holes                    int64                `json:"holes"` // cumulative hole point observations across rounds
+	Rate                     float64              `json:"names_per_second"`
+	// Copied batch bytes in this phase and round; observational only. A resume
+	// of the same phase continues the count saved here (older files: zero).
+	BytesDone            int64              `json:"bytes_done"`
+	BytesPerSecond       float64            `json:"bytes_per_second"`
+	BytesLeftEstimate    int64              `json:"bytes_left_estimate"` // names left x recent bytes/name; -1 unknown
+	BytesPerName         float64            `json:"bytes_per_name,omitempty"`
+	BytesPerNameBySource map[string]float64 `json:"bytes_per_name_by_source,omitempty"`
+	Updated              time.Time          `json:"last_update"`
+	Status               string             `json:"status"`
+	Error                string             `json:"error,omitempty"`
 }
 
 func (p *progressSnapshot) apply(r syncRow) {
 	if r.Discovery != nil {
 		p.Cursors = r.Discovery.Cursors
 		p.Discovered = int64(r.Discovery.Names)
+		p.UnchangedSince = int64(r.Discovery.Unchanged)
 	}
 	switch r.Kind {
+	case "ownership-scope":
+		p.OwnershipExcluded = int64(r.NotOwned)
 	case "ambiguous-receipt":
 		p.AmbiguousReceiptNames += int64(r.Names)
 	case "receipt-contradiction":
@@ -154,6 +173,7 @@ func (p *progressSnapshot) apply(r syncRow) {
 		p.RedoNames[r.Phase] += int64(r.Names)
 	case "discovered":
 		p.Discovered = int64(r.Names)
+		p.UnchangedSince = int64(r.Unchanged)
 	case "verified":
 		p.LegacyAdopted += int64(r.LegacyAdopted)
 		p.LegacyReverified += int64(r.LegacyReverified)
@@ -191,7 +211,7 @@ func startProgressFile(ctx context.Context, path string, snapshot func() progres
 		}
 		p.Rate = rate.observe(p.Updated, p)
 		if status != "running" {
-			p.Rate = 0
+			p.Rate, p.BytesPerSecond = 0, 0
 		}
 		outputMu.Lock()
 		if progressObserver != nil {

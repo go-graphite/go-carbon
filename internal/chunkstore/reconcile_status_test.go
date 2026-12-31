@@ -5,12 +5,14 @@ import (
 	"errors"
 	"math"
 	"testing"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
 func TestReconcileStatusMatchesIndependentSnapshotOracle(t *testing.T) {
 	t.Parallel()
 	for _, exact := range []bool{false, true} {
-		db, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: exact})
+		db, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: exact})
 		ctx := context.Background()
 		r := Retention{Step: 2, Count: 512}
 		base := Snapshot{Metadata: Metadata{MetricConfig: MetricConfig{Name: "status", Retentions: []Retention{r}, AggregationMethod: Last, XFilesFactor: .5}}, Archives: []Archive{{Retention: r, Points: []Point{{Timestamp: 256, Value: math.Copysign(0, -1)}, {Timestamp: 512, Value: math.Float64frombits(0x7ff8000000001234)}, {Timestamp: 1152, Value: 9}}}}}
@@ -55,7 +57,7 @@ func TestReconcileStatusMatchesIndependentSnapshotOracle(t *testing.T) {
 func TestReconcileStatusRequiresReadbackAfterChanges(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	db, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: true})
+	db, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true})
 	defer closeTestStore(t, db)
 	r := Retention{Step: 1, Count: 256}
 	source := Snapshot{Metadata: Metadata{MetricConfig: MetricConfig{Name: "status", Retentions: []Retention{r}, AggregationMethod: Last}}, Archives: []Archive{{Retention: r, Points: []Point{{Timestamp: 128, Value: 1}}}}}

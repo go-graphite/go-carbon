@@ -46,7 +46,7 @@ func TestConvertedActivityUsesFinestPhysicalArchive(t *testing.T) {
 			if err := os.Chtimes(path, conversion, conversion); err != nil {
 				t.Fatal(err)
 			}
-			db, err := store.Open(filepath.Join(root, "store"), store.Options{ExactBlocks: true, IngestFileStages: tc.ingest, IngestLinger: time.Millisecond, TimeBuckets: tc.buckets, Continuation: &ContinuationCodec{}, IncrementalSource: source, Now: clock, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+			db, err := openMemoryTestStore(t, filepath.Join(root, "store"), store.Options{ExactBlocks: true, IngestFileStages: tc.ingest, IngestLinger: time.Millisecond, TimeBuckets: tc.buckets, Continuation: &ContinuationCodec{}, IncrementalSource: source, Now: clock, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 			if err != nil {
 				t.Fatal(err)
 			}

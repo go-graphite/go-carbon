@@ -91,7 +91,9 @@ func TestFileListCacheV2(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const total = 409600
+	// Span several gzip/DEFLATE windows and include both short and long
+	// decimal suffixes without making the round trip a throughput test.
+	const total = 4096
 	entryAt := func(i int64) FLCEntry {
 		return FLCEntry{
 			Path:         fmt.Sprintf("sys/app/cpu/core-%d/system.wsp", i),
@@ -113,26 +115,24 @@ func TestFileListCacheV2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var v2data []*FLCEntry
+	defer flcv2r.Close()
+	var read int64
 	for {
 		entry, err := flcv2r.Read()
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				t.Error(err)
-			}
+		if errors.Is(err, io.EOF) {
 			break
 		}
-
-		v2data = append(v2data, entry)
-	}
-	flcv2r.Close()
-
-	if len(v2data) != total {
-		t.Fatalf("read %d entries, want %d", len(v2data), total)
-	}
-	for i, entry := range v2data {
-		if want := entryAt(int64(i)); *entry != want {
-			t.Fatalf("entry %d differs: %s", i, cmp.Diff(want, *entry))
+		if err != nil {
+			t.Fatal(err)
 		}
+		if read < total {
+			if want := entryAt(read); *entry != want {
+				t.Fatalf("entry %d differs: %s", read, cmp.Diff(want, *entry))
+			}
+		}
+		read++
+	}
+	if read != total {
+		t.Fatalf("read %d entries, want %d", read, total)
 	}
 }

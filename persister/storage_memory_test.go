@@ -9,29 +9,33 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-// Logical parity fixtures keep independent handles, sidecars and rename/remove
-// semantics without device I/O. Each fixture is used by one test goroutine.
-type storageMemoryFS map[string]*[]byte
-
-var storageMemoryCases = make(chan struct{}, 8)
+// Bound the number of open storage fixtures across test matrices.
+var storageCases = make(chan struct{}, 8)
 
 func parallelStorageCase(t *testing.T) {
 	t.Helper()
 	t.Parallel()
-	storageMemoryCases <- struct{}{}
-	t.Cleanup(func() { <-storageMemoryCases })
+	storageCases <- struct{}{}
+	t.Cleanup(func() { <-storageCases })
 }
 
 func newStorageMemoryBackend(t *testing.T, kind string, now *atomic.Int64) *storageBackend {
-	s := newStorageBackend(t, kind, now)
-	if s.db == nil {
-		s.files = make(storageMemoryFS)
-	}
+	// Whisper's overlapping-batch scratch is process-wide and keyed by the
+	// file path. Distinct in-memory filesystems still need distinct paths.
+	dir := filepath.Join("/fixture", t.Name(), kind)
+	s := &storageBackend{kind: kind, dir: dir, now: now, fs: vfs.NewMem(), files: make(storageMemoryFS)}
+	storageMust(t, s.open())
+	t.Cleanup(func() { storageMust(t, s.close()) })
 	return s
 }
+
+// Logical parity fixtures keep independent handles, sidecars and rename/remove
+// semantics without device I/O. Each fixture is used by one test goroutine.
+type storageMemoryFS map[string]*[]byte
 
 func (fs storageMemoryFS) OpenFile(name string, flags int, _ os.FileMode) (whisper.StorageFile, error) {
 	data, exists := fs[name]

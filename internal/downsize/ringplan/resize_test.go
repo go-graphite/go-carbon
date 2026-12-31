@@ -17,6 +17,7 @@ import (
 )
 
 func TestResizeMixedPlanAndReplacementDigest(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	s := fixtureSpec(root, 3)
 	s.New.Nodes = append([]member(nil), s.Old.Nodes[:2]...)
@@ -80,8 +81,10 @@ func TestResizeMixedPlanAndReplacementDigest(t *testing.T) {
 }
 
 func TestResizePostCutoverSurvivorNames(t *testing.T) {
+	t.Parallel()
 	for _, misplaced := range []bool{false, true} {
 		t.Run(fmt.Sprint("misplaced=", misplaced), func(t *testing.T) {
+			t.Parallel()
 			root := t.TempDir()
 			s := fixtureSpec(root, 3)
 			old, err := newRing(&s.Old)
@@ -137,6 +140,7 @@ func TestResizePostCutoverSurvivorNames(t *testing.T) {
 }
 
 func TestResizeSameIdentitySkipsInventory(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("unchanged identities should not inventory")
 		http.Error(w, "unexpected", 500)
@@ -167,6 +171,7 @@ func TestResizeSameIdentitySkipsInventory(t *testing.T) {
 }
 
 func TestResizeCrossClusterSingletonMergesEveryName(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	s := fixtureSpec(root, 1)
 	s.Cluster, s.TargetCluster = "source", "destination"

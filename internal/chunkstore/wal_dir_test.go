@@ -94,25 +94,24 @@ func TestCacheShardOptions(t *testing.T) {
 // CompactOnce runs a full compaction once per token and records it.
 func TestCompactOnceRunsOncePerToken(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	s, _ := openTestStore(t, dir, Options{})
+	const dir = "/store"
+	fs := vfs.NewMem()
+	s, _ := openTestStore(t, dir, Options{fs: fs})
 	for i := range 20 {
 		createTestMetric(t, s, fmt.Sprintf("compact.metric%02d", i))
 	}
 	closeTestStore(t, s)
 	wait := func(s *Store) {
-		deadline := time.Now().Add(30 * time.Second)
-		for s.Stats().CompactOnceRunning {
-			if time.Now().After(deadline) {
-				t.Fatal("compaction did not finish")
-			}
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-s.compactOnce.done:
+		case <-time.After(30 * time.Second):
+			t.Fatal("compaction did not finish")
 		}
 		if msg := s.compactOnce.err.Load(); msg != nil {
 			t.Fatal(*msg)
 		}
 	}
-	s, _ = openTestStore(t, dir, Options{CompactOnce: "t1"})
+	s, _ = openTestStore(t, dir, Options{fs: fs, CompactOnce: "t1"})
 	wait(s)
 	if token, err := readStoreMarker(s.fs, dir, compactOnceMarker); err != nil || token != "t1" {
 		t.Fatalf("marker %q, %v", token, err)
@@ -121,7 +120,7 @@ func TestCompactOnceRunsOncePerToken(t *testing.T) {
 		t.Fatal("full compaction left nothing in the bottom level")
 	}
 	closeTestStore(t, s)
-	s, _ = openTestStore(t, dir, Options{CompactOnce: "t1"})
+	s, _ = openTestStore(t, dir, Options{fs: fs, CompactOnce: "t1"})
 	defer closeTestStore(t, s)
 	if s.Stats().CompactOnceRunning {
 		t.Fatal("finished token compacted again")

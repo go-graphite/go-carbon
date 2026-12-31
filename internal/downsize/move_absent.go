@@ -134,7 +134,7 @@ func (m *mover) skipAbsentSource(ctx context.Context, batch task, names []string
 	if _, err := m.journal.file.Write(append(data, '\n')); err != nil {
 		return err
 	}
-	if err := m.journal.file.Sync(); err != nil {
+	if err := syncStateFile(m.journal.file); err != nil {
 		return err
 	}
 	m.journal.absent[s.key()] = s

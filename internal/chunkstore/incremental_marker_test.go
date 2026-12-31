@@ -154,7 +154,8 @@ func TestIncrementalMarkerNativeReadOnlySource(t *testing.T) {
 	if identity.stable == "" {
 		t.Skip("filesystem has no birth time")
 	}
-	opts := Options{ExactBlocks: true, IncrementalSource: source}
+	fs := noSyncFS{vfs.Default}
+	opts := Options{fs: fs, MemTableSize: 1 << 20, ExactBlocks: true, IncrementalSource: source}
 	s, err := Open(filepath.Join(root, "store"), opts)
 	if err != nil {
 		t.Fatal(err)
@@ -166,7 +167,7 @@ func TestIncrementalMarkerNativeReadOnlySource(t *testing.T) {
 	}
 	// A legacy binding must also upgrade without writing to this source.
 	old := incrementalMarkerLegacy + source + "\n" + identity.legacy
-	if err := writeStoreMarker(vfs.Default, filepath.Join(root, "store"), incrementalMarker, old); err != nil {
+	if err := writeStoreMarker(fs, filepath.Join(root, "store"), incrementalMarker, old); err != nil {
 		t.Fatal(err)
 	}
 	s, err = Open(filepath.Join(root, "store"), opts)

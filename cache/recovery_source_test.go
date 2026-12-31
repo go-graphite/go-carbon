@@ -115,3 +115,35 @@ func TestIndependentCaptureDoesNotPinOrRelogOlderJournal(t *testing.T) {
 		t.Fatal("source/generation not released")
 	}
 }
+
+func TestPendingRecoveryRetainsLoggedCorrectionsUntilRetirement(t *testing.T) {
+	c := New()
+	c.EnableInputLog()
+	if err := c.AttachPendingRecovery(pendingFixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	c.RetainPendingInputLog()
+	c.Add(points.OnePoint("metric", 9, 1))
+	for i := range c.data {
+		c.TakeLogEntries(i, 1, nil)
+	}
+	if err := c.RecoverPending(make(chan struct{}), 0); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"metric", "other"} {
+		p, ok := c.PopNotConfirmed(name)
+		if !ok {
+			t.Fatal(name)
+		}
+		c.Confirm(p)
+	}
+	if low := c.LogLowWater(); low != 0 {
+		t.Fatalf("log advanced before checkpoint retirement: %d", low)
+	}
+	if err := c.FinishPendingRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	if low := c.LogLowWater(); low != 1 {
+		t.Fatalf("log still retained after checkpoint retirement: %d", low)
+	}
+}

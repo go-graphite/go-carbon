@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/internal/restartcpu"
 )
 
@@ -20,11 +21,15 @@ func (maintenanceCodec) Repack(ctx context.Context, io ContinuationIO, r ColdPac
 func TestStoreMaintenanceAdmissionAndShutdown(t *testing.T) {
 	for _, shutdown := range []bool{false, true} {
 		t.Run(map[bool]string{false: "warm-complete", true: "shutdown"}[shutdown], func(t *testing.T) {
-			dir := t.TempDir()
+			const dir = "/store"
 			opts := checkpointOptions()
+			opts.fs = vfs.NewMem()
 			opts.ExactBlocks, opts.TimeBuckets = true, true
 			opts.Continuation = maintenanceCodec{}
-			opts.IncrementalSource = t.TempDir()
+			opts.IncrementalSource = "/originals"
+			if err := opts.fs.MkdirAll(opts.IncrementalSource, 0750); err != nil {
+				t.Fatal(err)
+			}
 			s, err := Open(dir, opts)
 			if err != nil {
 				t.Fatal(err)
@@ -89,6 +94,9 @@ func TestStoreMaintenanceAdmissionAndShutdown(t *testing.T) {
 				return
 			}
 			close(release)
+			// Waking the worker exercises admission without waiting for its
+			// normal startup timer after the readiness gate opens.
+			s.coldPack.wake <- struct{}{}
 			if err := <-purged; err != nil {
 				t.Fatal(err)
 			}
@@ -158,7 +166,7 @@ func TestMaintenanceCancellationPrecedesJoins(t *testing.T) {
 
 func TestStoreMaintenanceOpenFailureCancelsWaiters(t *testing.T) {
 	dir := t.TempDir()
-	opts := Options{ExactBlocks: true, TimeBuckets: true, Continuation: maintenanceCodec{}, IncrementalSource: t.TempDir(), CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
+	opts := Options{fs: noSyncFS{vfs.Default}, ExactBlocks: true, TimeBuckets: true, Continuation: maintenanceCodec{}, IncrementalSource: t.TempDir(), CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
 	s, err := Open(dir, opts)
 	if err != nil {
 		t.Fatal(err)

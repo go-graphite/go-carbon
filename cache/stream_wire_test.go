@@ -25,6 +25,21 @@ import (
 // STREAM_REPLAY_OUTPUT records the complete canonical transcript for cmp, rather
 // than just comparing a checksum or decoding floating point values numerically.
 func TestStreamWireDifferential(t *testing.T) {
+	transcriptPath := os.Getenv("STREAM_REPLAY_OUTPUT")
+	connections, burstNames := 4, 64
+	const growthShard = 0
+	var growthNames []string
+	switch {
+	case transcriptPath != "":
+		// Preserve the full trace for comparisons across revisions.
+		connections, burstNames = 140, 4096
+	default:
+		if testing.Short() {
+			burstNames = 24
+		}
+		// Concentrate definitions so the smaller replays still grow the index.
+		growthNames = namesOnShard("stream.replay.growth.", 16, growthShard)
+	}
 	var transcript []byte
 	for _, mode := range []string{"plain", "quota", "tags", "recovery"} {
 		for _, flags := range []byte{0, codec.FlagZstd} {
@@ -59,31 +74,38 @@ func TestStreamWireDifferential(t *testing.T) {
 							})
 						}
 					}
-					// Exercise the capped replacement path in every replay,
-					// rather than only small, partially populated indexes.
-					// Unrelated hashes must never resolve to this identity.
+					// Exercise replacement at capacity on the two names present in
+					// every epoch. Other shards still exercise lazy index growth.
 					seed := &StreamSeries{name: "unrelated.index.entry", cache: cs[1], hash: 1}
 					ref := weak.Make(seed)
-					for _, sh := range cs[1].data {
+					for _, name := range []string{"metric", "other"} {
+						sh := cs[1].GetShard(name)
 						sh.streamSeries = make([]seriesSlot, maxStreamSeriesSlots)
 						for i := range sh.streamSeries {
 							sh.streamSeries[i] = seriesSlot{1, ref}
 						}
+						sh.streamSeriesUsed = len(sh.streamSeries)
 						sh.streamSeriesBytes.Store(int64(maxStreamSeriesSlots) * 16)
 					}
 
-					const connections = 140
 					es, ds := make([]*codec.Encoder, connections), make([]*codec.Decoder, connections)
 					resolved, defined := 0, 0
 					resolve := func(name []byte) any { resolved++; return cs[1].ResolveStreamName(name) }
+					// Each peer defines only a fraction of the generated names.
+					const dictionaryBytes = 1 << 20
+					options := codec.Options{
+						Flags:               flags,
+						MaxRows:             1024,
+						DictionaryBytes:     dictionaryBytes,
+						PeerDictionaryBytes: dictionaryBytes,
+					}
 					for i := range es {
-						o := codec.Options{Flags: flags, MaxRows: 1024}
 						var err error
-						es[i], err = codec.NewEncoder(o)
+						es[i], err = codec.NewEncoder(options)
 						if err != nil {
 							t.Fatal(err)
 						}
-						ds[i], err = codec.NewDecoder(o)
+						ds[i], err = codec.NewDecoder(options)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -117,8 +139,13 @@ func TestStreamWireDifferential(t *testing.T) {
 					}
 					bits := []uint64{0, 1, 0x8000000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000001234, 0xfff8000000005678, 0x0010000000000000, 0x3ff8000000000000}
 					names := []string{"metric", "other"}
-					for i := range 4096 {
-						name := fmt.Sprintf("stream.replay.%04d", i)
+					for i := range burstNames {
+						var name string
+						if i < len(growthNames) {
+							name = growthNames[i]
+						} else {
+							name = fmt.Sprintf("stream.replay.%04d", i)
+						}
 						if mode == "tags" {
 							name += ";z=last;a=first"
 						}
@@ -155,7 +182,7 @@ func TestStreamWireDifferential(t *testing.T) {
 					}
 					for epoch := range 3 {
 						if epoch > 0 {
-							for i := 2048; i < 4096; i++ {
+							for i := burstNames / 2; i < burstNames; i++ {
 								names[i+2] = fmt.Sprintf("stream.hour.%d.%04d", epoch, i)
 								if mode == "tags" {
 									names[i+2] += ";z=last;a=first"
@@ -177,6 +204,10 @@ func TestStreamWireDifferential(t *testing.T) {
 								flush(peer)
 							}
 							checkpoint()
+						}
+						if epoch == 0 && len(growthNames) != 0 && mode != "tags" &&
+							len(cs[1].data[growthShard].streamSeries) <= len(growthNames) {
+							t.Fatal("wire definitions did not grow the stream-series index")
 						}
 						// Writeout both evicts and replaces items while wire ids remain alive.
 						for i, name := range names {
@@ -207,13 +238,17 @@ func TestStreamWireDifferential(t *testing.T) {
 						for peer := range es {
 							// Reconnection/handoff state must preserve predictor state and bind
 							// each inherited name exactly once, even without emitting a point.
-							if peer%17 == 0 {
+							reconnect := peer == 0 || peer == connections-1
+							if transcriptPath != "" {
+								reconnect = peer%17 == 0
+							}
+							if reconnect {
 								state, err := ds[peer].Snapshot(nil)
 								if err != nil {
 									t.Fatal(err)
 								}
 								ds[peer].Close()
-								ds[peer], err = codec.NewDecoder(codec.Options{Flags: flags})
+								ds[peer], err = codec.NewDecoder(options)
 								if err != nil {
 									t.Fatal(err)
 								}
@@ -265,8 +300,8 @@ func TestStreamWireDifferential(t *testing.T) {
 		}
 	}
 	t.Logf("transcript %d bytes sha256 %x", len(transcript), sha256.Sum256(transcript))
-	if path := os.Getenv("STREAM_REPLAY_OUTPUT"); path != "" {
-		if err := os.WriteFile(path, transcript, 0600); err != nil {
+	if transcriptPath != "" {
+		if err := os.WriteFile(transcriptPath, transcript, 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -300,8 +335,20 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 	c := New()
 	c.SetMaxSize(0)
 	const writers, names, perWriter = 8, 64, 4000
-	var wg sync.WaitGroup
-	done := make(chan struct{})
+	var keys [names]string
+	var wireNames [names][]byte
+	for i := range keys {
+		keys[i] = fmt.Sprintf("stream.concurrent.%d", i)
+		wireNames[i] = []byte(keys[i])
+	}
+	// Keep one popped batch in flight while writers recreate its item.
+	// The bounded scans below continue to evict the other names.
+	firstSlot := c.ResolveStreamName(wireNames[0])
+	c.AddStreamPoint(wireNames[0], 0, 0, &firstSlot)
+	held, ok := c.PopNotConfirmed(keys[0])
+	if !ok {
+		t.Fatal("missing initial stream batch")
+	}
 	var persisted int
 	seen := make([]bool, writers*perWriter)
 	collect := func(p *points.Points) {
@@ -311,7 +358,7 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 				t.Errorf("unexpected point %+v", point)
 				continue
 			}
-			if p.Metric != fmt.Sprintf("stream.concurrent.%d", (i+w)%names) {
+			if p.Metric != keys[(i+w)%names] {
 				t.Errorf("point routed to %s", p.Metric)
 			}
 			key := w*perWriter + i
@@ -322,41 +369,48 @@ func TestStreamSeriesConcurrentEviction(t *testing.T) {
 			persisted++
 		}
 	}
-	wg.Go(func() {
-		cycles := 0
-		for {
-			select {
-			case <-done:
-				return
-			default:
-			}
-			cycles++
-			if cycles%16 == 0 {
+	// Start one eviction pass and all writers together in each round.
+	// This bounds the scans independently of how the scheduler runs them.
+	const batch = 250
+	for first := 0; first < perWriter; first += batch {
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Go(func() {
+			<-start
+			if first%(4*batch) == 0 {
 				runtime.GC()
 			}
-			for i := range names {
-				if p, ok := c.PopNotConfirmed(fmt.Sprintf("stream.concurrent.%d", i)); ok {
+			for _, name := range keys[1:] {
+				if p, ok := c.PopNotConfirmed(name); ok {
 					collect(p)
 					c.Confirm(p)
 				}
 			}
-		}
-	})
-	var producers sync.WaitGroup
-	for w := range writers {
-		producers.Go(func() {
-			for i := range perWriter {
-				name := fmt.Appendf(nil, "stream.concurrent.%d", (i+w)%names)
-				slot := c.ResolveStreamName(name)
-				c.AddStreamPoint(name, float64(w), int64(i), &slot)
-			}
 		})
+		for w := range writers {
+			wg.Go(func() {
+				<-start
+				begin := first
+				if first == 0 && w == 0 {
+					begin++ // The held batch contains this writer's first point.
+				}
+				for i := begin; i < min(first+batch, perWriter); i++ {
+					name := wireNames[(i+w)%names]
+					slot := c.ResolveStreamName(name)
+					c.AddStreamPoint(name, float64(w), int64(i), &slot)
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
 	}
-	producers.Wait()
-	close(done)
-	wg.Wait()
-	for i := range names {
-		if p, ok := c.Pop(fmt.Sprintf("stream.concurrent.%d", i)); ok {
+	if persisted == 0 {
+		t.Fatal("no points evicted during the writer rounds")
+	}
+	collect(held)
+	c.Confirm(held)
+	for _, name := range keys {
+		if p, ok := c.Pop(name); ok {
 			collect(p)
 		}
 	}

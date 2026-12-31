@@ -17,16 +17,20 @@ import (
 )
 
 func nativeFrame(input io.Reader) ([]byte, error) {
-	var n uint64
-	if err := binary.Read(input, binary.BigEndian, &n); err != nil {
+	var size [8]byte
+	if read, err := io.ReadFull(input, size[:]); err != nil {
+		if read > 0 && errors.Is(err, io.EOF) {
+			return nil, io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
+	n := binary.BigEndian.Uint64(size[:])
 	if n == 0 || n > 64<<20 {
 		return nil, errors.New("digest frame exceeds 64MiB")
 	}
 	raw := make([]byte, n)
 	_, err := io.ReadFull(input, raw)
-	if err == io.EOF {
+	if errors.Is(err, io.EOF) {
 		err = io.ErrUnexpectedEOF
 	}
 	return raw, err

@@ -2,6 +2,7 @@ package carbonserver
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"math"
@@ -74,8 +75,11 @@ func incrementalWireReply(t *testing.T, l *CarbonserverListener, c incrementalWi
 }
 
 func TestIncrementalMixedAPIAndMappedIndexSurviveReclamation(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires converting and reclaiming Whisper files across an index rebuild")
+	}
 	t.Parallel()
-	cachePath, root, entries := snapshotFixture(t)
+	cachePath, root, entries := mutableSnapshotFixture(t)
 	now := time.Now().Unix()
 	var names []string
 	for _, entry := range entries {
@@ -311,17 +315,26 @@ func TestIncrementalIndexMergesMoreRunsThanOpenReaderBudget(t *testing.T) {
 	t.Parallel()
 	directory := t.TempDir()
 	var runs []string
-	const count = 75
+	var compressed bytes.Buffer
+	zip := gzip.NewWriter(&compressed)
+	writer := &fileListCacheV2{fileListCacheCommon: &fileListCacheCommon{writer: zip}}
+	const count = incrementalIndexFanIn + 1
 	for i := count - 1; i >= 0; i-- {
 		path := filepath.Join(directory, fmt.Sprintf("run-%d.flc", i))
-		writer, err := NewFileListCache(path, FLCVersion2, 'w')
-		if err != nil {
+		// The merge needs complete independent gzip files. Reuse the
+		// encoder and write each fixture without syncing its publication.
+		compressed.Reset()
+		zip.Reset(&compressed)
+		if _, err := zip.Write([]byte(version2MagicString)); err != nil {
 			t.Fatal(err)
 		}
 		if err := writer.Write(&FLCEntry{Path: fmt.Sprintf("/run/%03d.wsp", i)}); err != nil {
 			t.Fatal(err)
 		}
-		if err := writer.Close(); err != nil {
+		if err := zip.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, compressed.Bytes(), 0600); err != nil {
 			t.Fatal(err)
 		}
 		runs = append(runs, path)

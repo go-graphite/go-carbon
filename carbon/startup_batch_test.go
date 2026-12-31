@@ -14,13 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
-
-	store "github.com/go-graphite/go-carbon/internal/chunkstore"
-
 	"github.com/go-graphite/go-carbon/cache"
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/recovery"
+	"github.com/go-graphite/go-carbon/internal/recovery/capturetest"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/klauspost/compress/zstd"
 )
@@ -30,42 +28,52 @@ func batchReplayOwner() *startupInput {
 }
 
 func TestCaptureBatchStoredDifferential(t *testing.T) {
-	t.Parallel() // Children own isolated processes in the bounded storage pool.
+	t.Parallel()
 	t.Run("legacy", func(t *testing.T) { captureStoredDifferential(t, false) })
 	t.Run("inputlog", func(t *testing.T) { captureStoredDifferential(t, true) })
 }
 func captureStoredDifferential(t *testing.T, newFormat bool) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	enc, _ := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
 	defer enc.Close()
 	bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000042, 0x3ff0000000000001}
 	var epochs [3][]byte
+	var journalFrames [len(epochs)][][]byte
 	wants := map[string][]points.Point{}
-	for i := range 192 {
-		var raw []byte
-		for j := range 6 {
-			name := fmt.Sprintf("batch.metric.%d", j)
-			canonical := name
-			if j >= 4 {
-				canonical = "batch.alias;a=1;b=2"
-				name = canonical
-				if j == 4 {
-					name = "batch.alias;b=2;a=1"
+	// Close one epoch exactly on a second 32-frame boundary and the next
+	// two with one leftover frame after a complete batch.
+	epochSizes := [...]int{64, 33, 33}
+	i := 0
+	for epoch, size := range epochSizes {
+		for range size {
+			n := 0
+			var raw []byte
+			for j := range 6 {
+				name := fmt.Sprintf("batch.metric.%d", j)
+				canonical := name
+				if j >= 4 {
+					canonical = "batch.alias;a=1;b=2"
+					name = canonical
+					if j == 4 {
+						name = "batch.alias;b=2;a=1"
+					}
 				}
+				p := points.OnePoint(name, math.Float64frombits(bits[(i+j)%len(bits)]), 1700000000+int64(i%23))
+				// Include multi-point records and same-record corrections too.
+				if i%5 == 0 {
+					p.Add(math.Float64frombits(bits[(i+j+1)%len(bits)]), p.Data[0].Timestamp)
+				}
+				wants[canonical] = append(wants[canonical], p.Data...)
+				n += len(p.Data)
+				raw = p.AppendBinary(raw)
 			}
-			p := points.OnePoint(name, math.Float64frombits(bits[(i+j)%len(bits)]), 1700000000+int64(i%23))
-			// Include multi-point records and same-record corrections too.
-			if i%5 == 0 {
-				p.Add(math.Float64frombits(bits[(i+j+1)%len(bits)]), p.Data[0].Timestamp)
+			epochs[epoch] = append(epochs[epoch], capturetest.Encode(enc, raw, nil, n)...)
+			if newFormat {
+				journalFrames[epoch] = append(journalFrames[epoch], raw)
 			}
-			wants[canonical] = append(wants[canonical], p.Data...)
-			raw = p.AppendBinary(raw)
+			i++
 		}
-		n := 0
-		_ = points.ReadBinaryBytesBorrowed(raw, func(_ []byte, p []points.Point) { n += len(p) })
-		epochs[i/64] = append(epochs[i/64], capturetest.Encode(enc, raw, nil, n)...)
 	}
 	fast, ref := cache.New(), cache.New()
 	fast.SetTagsEnabled(true)
@@ -74,7 +82,10 @@ func captureStoredDifferential(t *testing.T, newFormat bool) {
 	fast.SetRecoveryMemory(func() (uint64, bool) { return 1 << 30, true })
 	ref.SetMaxSize(0)
 	var fastStream, refStream cache.RecoveryStream
-	for _, epoch := range epochs {
+	owner := batchReplayOwner()
+	// The tiny frames reach the frame-count limit well before the byte cap.
+	owner.policy.readBuffer = 64 << 10
+	for i, epoch := range epochs {
 		sink := &startupSink{admission: fast, add: fast.AddRecoveredFrom, groupedAdd: fast.AddRecoveryMetric}
 		source := fastStream.Next()
 		cursor := int64(0)
@@ -87,12 +98,7 @@ func captureStoredDifferential(t *testing.T, newFormat bool) {
 		length := len(epoch)
 		var err error
 		if newFormat {
-			var frames [][]byte
-			_, err = recovery.ReadCaptureFrames(bytes.NewReader(epoch), func(raw []byte, _ int) error { frames = append(frames, bytes.Clone(raw)); return nil })
-			if err != nil {
-				t.Fatal(err)
-			}
-			wire := inputlogCaptureFixture(t, frames...)
+			wire := inputlogCaptureFixture(t, journalFrames[i]...)
 			f, e := os.CreateTemp(t.TempDir(), "capture")
 			if e != nil {
 				t.Fatal(e)
@@ -102,11 +108,11 @@ func captureStoredDifferential(t *testing.T, newFormat bool) {
 			}
 			seg := &startupSegment{file: f, source: source}
 			seg.size.Store(int64(len(wire)))
-			_, err = batchReplayOwner().replayInputSegment(seg, sink, 0, advance)
+			_, err = owner.replayInputSegment(seg, sink, 0, advance)
 			_ = f.Close()
 			length = len(wire)
 		} else {
-			_, err = batchReplayOwner().replayCaptureBatches(bytes.NewReader(epoch), source, sink, advance)
+			_, err = owner.replayCaptureBatches(bytes.NewReader(epoch), source, sink, advance)
 		}
 		if err != nil || cursor != int64(length) {
 			t.Fatal("replay/source frontier", cursor, err, source.Pending())
@@ -120,9 +126,7 @@ func captureStoredDifferential(t *testing.T, newFormat bool) {
 			t.Fatal(err)
 		}
 	}
-	for name, want := range wants {
-		assertDirectStoreDifferential(t, fast, ref, name, want)
-	}
+	assertDirectStoreDifferentials(t, fast, ref, wants)
 }
 
 func TestCaptureBatchTagAliasOrder(t *testing.T) {
@@ -200,11 +204,13 @@ func TestCaptureBatchCrashProcess(t *testing.T) {
 }
 
 func TestCaptureBatchCrashMidFrameStoredDifferential(t *testing.T) {
-	t.Run("legacy", func(t *testing.T) { captureCrashMidFrame(t, false) })
-	t.Run("inputlog", func(t *testing.T) { captureCrashMidFrame(t, true) })
+	runLifecycleMatrix(t, "mid-frame capture crash recovery", func(t *testing.T) {
+		t.Run("legacy", func(t *testing.T) { captureCrashMidFrame(t, false) })
+		t.Run("inputlog", func(t *testing.T) { captureCrashMidFrame(t, true) })
+	})
 }
 func captureCrashMidFrame(t *testing.T, newFormat bool) {
-	if isolatedTestProcess(t) {
+	if isolatedCrashTestProcess(t) {
 		return
 	}
 	root := t.TempDir()

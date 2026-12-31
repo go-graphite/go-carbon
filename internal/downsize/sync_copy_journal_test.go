@@ -10,7 +10,7 @@ import (
 func TestSyncChangedWaveKeepsPartialCopyJournal(t *testing.T) {
 	t.Parallel()
 	for _, legacyWindow := range []bool{false, true} {
-		s := &syncer{o: syncOptions{state: t.TempDir()}, legacyCopyReceipts: legacyWindow}
+		s := &syncer{o: syncOptions{state: unsyncedStateDir(t)}, legacyCopyReceipts: legacyWindow}
 		if legacyWindow {
 			s.o.windows = syncRanges{{Name: "gap", From: 1, Until: 2}}
 		}

@@ -30,7 +30,9 @@ func TestV2StopSignals(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cfg.V2.Enabled = true
+			if _, err := toml.Decode("[v2]\nenabled = true\nid-keys = true\n", cfg); err != nil {
+				t.Fatal(err)
+			}
 			cfg.V2.Path = filepath.Join(root, "v2")
 			cfg.V2.L0Dir = filepath.Join(root, "l0")
 			cfg.V2.Producers, cfg.V2.Shards = 2, 2
@@ -73,7 +75,7 @@ func TestV2StopSignals(t *testing.T) {
 			for scanner.Scan() {
 				line := scanner.Text()
 				log.WriteString(line + "\n")
-				if !ready && strings.HasSuffix(line, "\tstarted") {
+				if !ready && (strings.HasSuffix(line, "\tstarted") || strings.Contains(line, "\tstarted\t")) {
 					ready = true
 					if err := cmd.Process.Signal(sig); err != nil {
 						t.Fatal(err)

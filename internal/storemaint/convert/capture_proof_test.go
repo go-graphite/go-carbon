@@ -10,6 +10,7 @@ import (
 )
 
 func TestCaptureProofCrashBetweenCopyAndReplacement(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	id := identity{Source: "/original", Copy: "/retained", SourceID: "verified-id", Destination: dir, Live: true}
 	if err := publishCaptureReceipt(dir, id, "test verified baseline", 0); err != nil {

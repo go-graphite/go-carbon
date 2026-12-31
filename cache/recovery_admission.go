@@ -55,31 +55,47 @@ func (c *Cache) HasRecoveryCapacityFor(name string, count int) bool {
 // successful/small record cannot clear another worker's pressure; it expires
 // 10s after the LAST denial. No capture-specific callback is required.
 func (c *Cache) RecoveryBlocked() bool {
-	until := c.recoveryBlockedUntil.Load()
+	return recoveryBlocked(&c.recoveryBlockedUntil)
+}
+
+func (c *Cache) recoveryCeilingBlocked() bool {
+	return recoveryBlocked(&c.recoveryCeilingUntil)
+}
+
+func recoveryBlocked(lease *atomic.Int64) bool {
+	until := lease.Load()
 	if until == 0 {
 		return false
 	}
 	if until > time.Now().UnixNano() {
 		return true
 	}
-	c.recoveryBlockedUntil.CompareAndSwap(until, 0)
+	lease.CompareAndSwap(until, 0)
 	return false
 }
 
-func (c *Cache) recordRecoveryAdmission(allowed bool) {
+func (c *Cache) recordRecoveryAdmission(allowed, ceiling bool) {
 	if allowed {
 		return
 	}
 	c.recoveryRejections.Add(1)
 	now := time.Now()
 	until := now.Add(2 * recoveryMemoryInterval).UnixNano()
-	previous := c.recoveryBlockedUntil.Load()
-	for previous < until && !c.recoveryBlockedUntil.CompareAndSwap(previous, until) {
-		previous = c.recoveryBlockedUntil.Load()
+	blocked := extendRecoveryLease(&c.recoveryBlockedUntil, until) <= now.UnixNano()
+	if ceiling {
+		blocked = extendRecoveryLease(&c.recoveryCeilingUntil, until) <= now.UnixNano() || blocked
 	}
-	if previous <= now.UnixNano() {
+	if blocked {
 		c.writeoutQueue.notifyAt(now)
 	}
+}
+
+func extendRecoveryLease(lease *atomic.Int64, until int64) int64 {
+	previous := lease.Load()
+	for previous < until && !lease.CompareAndSwap(previous, until) {
+		previous = lease.Load()
+	}
+	return previous
 }
 
 func (c *Cache) refreshRecoveryMemory(a *recoveryAdmission, now time.Time) {
@@ -157,14 +173,15 @@ func (c *Cache) admitRecoveryBytes(a *recoveryAdmission, count int, overhead int
 	c.refreshRecoveryMemory(a, now)
 	now = time.Now()
 	l := a.limits.Load()
-	allowed := false
-	defer func() { c.recordRecoveryAdmission(allowed) }()
+	allowed, occupancy := false, false
+	defer func() { c.recordRecoveryAdmission(allowed, occupancy) }()
 	if count < 0 || overhead < 0 || l == nil || now.Sub(l.at) > 2*recoveryMemoryInterval {
 		return false
 	}
 	s := c.settings.Load().(*cacheSettings)
 	upper := c.approxSize() + shardCount*sizeSlackFor(0)
 	if s.maxSize > 0 && upper+int64(count) > s.maxSize && c.Size()+int64(count) > s.maxSize {
+		occupancy = true
 		return false
 	}
 
@@ -177,6 +194,7 @@ func (c *Cache) admitRecoveryBytes(a *recoveryAdmission, count int, overhead int
 		ceiling = min(ceiling, s.maxBytes)
 	}
 	if c.stat.bytes.Load()+shardCount*byteSlackFor(0)+c.queueMemory() > ceiling-cost && c.EstimatedBytes() > ceiling-cost {
+		occupancy = true
 		return false
 	}
 	for {

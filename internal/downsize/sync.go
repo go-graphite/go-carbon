@@ -16,8 +16,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/go-graphite/go-carbon/internal/downsize/ringplan"
 )
 
 // storectl sync brings one target store to complete history from every
@@ -31,8 +29,8 @@ import (
 //  3. verify: every name present on both sides, every archive. A hole is a
 //     timestamp where a source has a finite point and the target has none.
 //  4. fill: re-pull names with holes from each source that has the points
-//     (the importer keeps existing target points), then re-verify only them.
-//  5. repeat 3-4 while verification makes progress.
+//     (the importer keeps finite target points), then re-verify only them.
+//  5. report remaining holes after the repair verification (two rounds by default).
 //
 // Every phase is journaled under --state; --resume restores the saved run.
 // The stores are reached through syncBackend so the copy engine and the read
@@ -74,7 +72,7 @@ type syncCopyResult struct {
 
 // syncBackend is everything sync needs from the stores. Info and Fetch omit
 // names the store does not know; Copy pulls names from source into target
-// with existing target points winning, journaled at journal.
+// with finite target points winning, journaled at journal.
 type syncBackend interface {
 	List(ctx context.Context, store, prefix, after string, limit int) ([]string, error)
 	Info(ctx context.Context, store string, names []string) (map[string][]syncArchive, error)
@@ -86,8 +84,12 @@ type syncBackend interface {
 }
 
 type syncOptions struct {
+	retryWindowSelections bool
+	retryQuarantine       bool
+
 	issues           *syncIssues
 	noCopy, noVerify bool
+	noReleaseProofs  bool
 	restartWindow    bool // known restart: prior history is already proven
 	verifyStreams    int
 	policy           *effectiveSyncPolicy
@@ -101,9 +103,12 @@ type syncOptions struct {
 	streams          int
 	batch            int
 	maxRounds        int
+	rescanAll        bool // opt in to full-catalog convergence with a mutation frontier
 	settle           time.Duration
 	windows          syncRanges
+	changedSince     int64 // --changed-since: scope only names a donor wrote at or after this Unix time
 	readyFrontier    bool
+	sourceScope      bool // verify only names a source held at discovery (READY off, the default)
 	sampleEvery      int
 	includeShort     bool
 	fullHistory      bool
@@ -170,7 +175,20 @@ type syncInvalidation struct {
 	Windows syncRanges `json:"windows,omitempty"` // empty means the entire verified scope
 }
 
+// syncDonorStep records a deliberate per-donor comparison exclusion. It is
+// evidence, not a failed name or a proof of finer-resolution coverage.
+type syncDonorStep struct {
+	Name       string `json:"name"`
+	Source     string `json:"source"`
+	Window     string `json:"window"`
+	SourceStep int64  `json:"source_step"`
+	TargetStep int64  `json:"target_step"`
+	Reason     string `json:"reason"`
+}
+
 type syncRow struct {
+	DonorSteps            []syncDonorStep          `json:"donor_steps,omitempty"`
+	WindowEvidence        []syncWindowEvidence     `json:"window_evidence,omitempty"`
 	MutationObserved      bool                     `json:"mutation_observed,omitempty"`
 	LegacyExpiry          map[string]int64         `json:"legacy_expiration_receipts,omitempty"`
 	LegacyDonorProofs     map[string]string        `json:"legacy_donor_proofs,omitempty"`
@@ -191,6 +209,7 @@ type syncRow struct {
 	Resolved              []syncSkip               `json:"resolved,omitempty"`
 	Discovery             *syncDiscoveryCheckpoint `json:"discovery,omitempty"`
 	Selected              []string                 `json:"selected,omitempty"`
+	OwnershipScoped       bool                     `json:"ownership_scoped,omitempty"`
 	SelectionComplete     bool                     `json:"selection_complete,omitempty"`
 	Kind                  string                   `json:"kind"`
 	Identity              string                   `json:"identity,omitempty"`
@@ -212,6 +231,7 @@ type syncRow struct {
 	OnTarget              int                      `json:"on_target,omitempty"`
 	Both                  int                      `json:"both,omitempty"`
 	NotOwned              int                      `json:"not_owned,omitempty"`
+	Unchanged             int                      `json:"unchanged_since,omitempty"` // discovered: names no donor wrote since --changed-since
 	Time                  string                   `json:"time"`
 }
 
@@ -252,32 +272,10 @@ func openSyncJournal(path, identity string, checkpointOptions ...string) (*syncJ
 		f.Close()
 		return nil, err
 	}
-	reader := bufio.NewReaderSize(f, 1<<20)
-	for {
-		line, err := reader.ReadBytes('\n')
-		if errors.Is(err, io.EOF) {
-			break // a torn final line is truncated below
-		}
-		if err != nil {
-			f.Close()
-			return nil, err
-		}
-		var row syncRow
-		if err := json.Unmarshal(line, &row); err != nil {
-			f.Close()
-			return nil, fmt.Errorf("journal %s: corrupt row at byte %d: %w", path, good, err)
-		}
-		good += int64(len(line))
-		if len(j.rows) == 0 && (row.Kind != "header" || row.Identity != identity) {
-			f.Close()
-			return nil, fmt.Errorf("journal %s: missing or invalid sync header; refusing fresh start", path)
-		}
-		if row.Kind == "header" && row.Identity != identity {
-			f.Close()
-			return nil, fmt.Errorf("journal %s belongs to another sync (%s); use a new --state", path, row.Identity)
-		}
-		j.rows = append(j.rows, row)
-		j.progress.apply(row)
+	good, err = replaySyncJournal(f, path, identity, good, j)
+	if err != nil {
+		f.Close()
+		return nil, err
 	}
 	if err := f.Truncate(good); err != nil {
 		f.Close()
@@ -322,7 +320,7 @@ func (j *syncJournal) append(row syncRow) error {
 	j.rows = append(j.rows, row)
 	j.progress.apply(row)
 	j.observePhase(row, len(j.rows))
-	return j.file.Sync()
+	return syncStateFile(j.file)
 }
 
 func (j *syncJournal) find(match func(syncRow) bool) []syncRow {
@@ -353,6 +351,7 @@ type syncPhase struct {
 
 type syncSummary struct {
 	Discovered, OnTarget, Missing, NotOwned, Short  int
+	Unchanged                                       int // donor names out of scope: unchanged since --changed-since
 	Copied, CopyFailed                              int
 	Verified, HoleNames, HolePoints                 int
 	Filled, Residual, ResidualPoints, ResidualNames int
@@ -368,7 +367,8 @@ type syncResidual struct {
 }
 
 type syncer struct {
-	phaseMu              sync.Mutex // phase entry and progress publication are one transition
+	phaseMu              sync.Mutex  // phase entry and progress publication are one transition
+	pipeMu               *sync.Mutex // overlapping copy waves: held except around I/O (syncWavePipe)
 	resume               syncPhasePosition
 	phaseJournal         bool
 	newScope             []string
@@ -377,6 +377,7 @@ type syncer struct {
 	frontier             *syncFrontier
 	windowRetryCopyError error // selection waits must not hide rejected repairs
 	legacyCopyReceipts   bool  // keep the selection and transport of old window campaigns
+	fullVerifyBudget     int64 // optional working-set budget for full-history fallback
 	verificationBase     int   // append fresh rounds after a terminal residual verdict
 	o                    syncOptions
 	b                    syncBackend
@@ -392,6 +393,7 @@ type syncer struct {
 	down                 sync.Map        // store -> reason: unavailable for --host-wait
 	expectedAbsences     sync.Map        // current invocation, never historical exclusions
 	digests              sync.Map        // store -> bool: serves /v1/transfer/digest
+	changedFallback      sync.Map        // store -> true: lists no activity, full scope
 	prog                 syncProgress
 }
 
@@ -399,6 +401,9 @@ func syncIdentity(o syncOptions) (string, error) {
 	identityFields := map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "windows": o.windows.String(), "sample_every": o.sampleEvery}
 	if o.restartWindow {
 		identityFields["restart_window"] = true
+	}
+	if o.changedSince > 0 {
+		identityFields["changed_since"] = o.changedSince
 	}
 	if o.namesHash != "" {
 		identityFields["names_sha256"] = o.namesHash
@@ -440,7 +445,12 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 	}
 
 	defer func() { result = errors.Join(result, o.issues.checkpoint()) }()
+	if err := retryQuarantinedWindows(ctx, o, b); err != nil {
+		return err
+	}
 	s := &syncer{o: o, b: b, j: j, forbid: map[string]bool{}, failedCp: map[string]bool{}, copied: map[string]bool{}, started: time.Now()}
+	// Read the previous progress file before any phase begins or rewrites it.
+	s.prog.bytes = newByteProgress(filepath.Join(o.state, "progress.json"))
 	if err := s.preserveWindowRetryProgress(); err != nil {
 		return err
 	}
@@ -452,16 +462,17 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 	if err := s.prepareVerificationRetry(); err != nil {
 		return err
 	}
-	if o.ring != "" {
-		if s.owner, err = ringplan.TargetOwner(o.ring, o.to); err != nil {
-			return err
-		}
+	if err := s.initOwnership(); err != nil {
+		return err
 	}
 	// Authorization is live configuration. A source rejected by a previous
 	// invocation must be probed again after its allowlist has been repaired.
-	event("sync_start", map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "state": o.state, "streams": o.streams, "verify_batch": o.batch, "max_rounds": o.maxRounds, "windows": o.windows.String(), "sample_every": o.sampleEvery, "resumed_rows": len(j.rows) - 1, "effective": o.policy})
+	event("sync_start", map[string]any{"to": o.to, "from": o.from, "ring": o.ring, "prefix": o.prefix, "state": o.state, "streams": o.streams, "verify_batch": o.batch, "max_rounds": o.maxRounds, "round_limit": o.roundLimit(), "rescan_all": o.rescanAll, "windows": o.windows.String(), "sample_every": o.sampleEvery, "resumed_rows": len(j.rows) - 1, "effective": o.policy})
 	ctx, cancelFile := context.WithCancelCause(ctx)
 	defer cancelFile(nil)
+	// Nested copies report committed batch bytes; a resume continues the count.
+	copiedBytes := s.prog.bytes
+	ctx = withCopyBytes(ctx, copiedBytes.observe)
 	progressCtx, stopProgress := context.WithCancel(ctx)
 	go s.progressLoop(progressCtx, o.progress)
 	var progressJournalErr error
@@ -494,6 +505,7 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 		s.prog.mu.Unlock()
 		if live, ok := s.b.(*syncLiveBackend); ok {
 			snap.WaitingForStore = live.waiting.Load() > 0
+			snap.WaitingForTargetHealth, snap.TargetHealthPauseSeconds = live.health.snapshot()
 		}
 		snap.Quarantined, snap.PolicySkipped = o.issues.counts()
 		snap.Effective = o.policy
@@ -518,6 +530,7 @@ func runSync(ctx context.Context, o syncOptions, b syncBackend) (result error) {
 			snap.PhaseRegressions = j.progress.PhaseRegressions
 			j.mu.Unlock()
 		}
+		copiedBytes.fill(&snap)
 		return snap
 	}, cancelFile)
 	err = s.run(ctx)
@@ -769,8 +782,33 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 	}
 	source := s.o.from[src]
 	original := append([]string(nil), names...)
+	retained := map[string]bool{}
+	if s.owner != nil && phase == "fill" && !s.windowOnly() {
+		// Keep the historical parent identity. If an old broad transport was
+		// interrupted, carry its completed owned imports into the narrowed
+		// selection before creating any new transport journal.
+		journal, err := s.namesFile("fill-"+repair, round, src, append([]string(nil), original...))
+		if err != nil {
+			return syncCopyResult{}, err
+		}
+		pending, err := copyJournalFailures(journal, source, original)
+		if err != nil {
+			return syncCopyResult{}, err
+		}
+		for _, n := range original {
+			if s.owner(n) {
+				retained[n] = true
+			}
+		}
+		for _, n := range pending {
+			delete(retained, n)
+		}
+	}
 	eligible := make([]string, 0, len(names))
 	for _, n := range names {
+		if s.owner != nil && !s.owner(n) || retained[n] {
+			continue
+		}
 		skip, e := s.excludePolicy(n, phase)
 		if e != nil {
 			return syncCopyResult{}, e
@@ -779,13 +817,23 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 			eligible = append(eligible, n)
 		}
 	}
-	excluded, err := s.expectedAbsent(ctx, eligible)
+	var excluded map[string]bool
+	var err error
+	// Target and donor expiration evidence only reads the stores.
+	s.ioUnlocked(func() { excluded, err = s.expectedAbsent(ctx, eligible) })
 	if err != nil {
 		return syncCopyResult{}, err
 	}
 	var resolved []syncSkip
 	var selected []string
 	for _, n := range names {
+		if s.owner != nil && !s.owner(n) {
+			resolved = append(resolved, syncSkip{n, "outside_ring_ownership"})
+			continue
+		}
+		if retained[n] {
+			continue
+		}
 		skip, e := s.excludePolicy(n, phase)
 		if e != nil {
 			return syncCopyResult{}, e
@@ -812,10 +860,14 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 		copyPhase = fmt.Sprintf("%s-policy-%x", copyPhase, hash[:8])
 	}
 	if len(names) == 0 {
-		if err := s.j.append(syncRow{Kind: "copied", Identity: repair, Phase: phase, Round: round, Source: source, First: original[0], Last: original[len(original)-1], Names: len(original), Selected: original, Resolved: resolved, SelectionComplete: s.windowOnly()}); err != nil {
+		if err := s.j.append(syncRow{Kind: "copied", Identity: repair, Phase: phase, Round: round, Source: source, First: original[0], Last: original[len(original)-1], Names: len(original), Copied: len(retained), Selected: original, Resolved: resolved, SelectionComplete: s.windowOnly()}); err != nil {
 			return syncCopyResult{}, err
 		}
-		return syncCopyResult{ExpectedAbsent: original}, nil
+		res := syncCopyResult{Copied: len(retained)}
+		for _, r := range resolved {
+			res.ExpectedAbsent = append(res.ExpectedAbsent, r.Name)
+		}
+		return res, nil
 	}
 	// The caller owns phase progress; a source batch must not reset its totals
 	// or replace a stable phase with an immutable per-batch journal identity.
@@ -823,7 +875,7 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 	if err != nil {
 		return syncCopyResult{}, err
 	}
-	if err := s.redoImport(source, names, phase); err != nil {
+	if err := s.redoImport(ctx, source, names, phase, round); err != nil {
 		return syncCopyResult{}, err
 	}
 	event("sync_copy", map[string]any{"phase": phase, "round": round, "source": source, "names": len(names), "journal": journal})
@@ -844,11 +896,15 @@ func (s *syncer) copyFrom(ctx context.Context, phase string, round, src int, nam
 		if phase == "fill" {
 			ctx = context.WithValue(ctx, syncCopyProgressKey{}, s.prog.copyCommitted)
 		}
-		res, err = s.b.Copy(ctx, source, s.o.to, names, journal)
+		if phase == "missing-batch" {
+			ctx = context.WithValue(ctx, syncAbsentCopyKey{}, true)
+		}
+		s.ioUnlocked(func() { res, err = s.b.Copy(ctx, source, s.o.to, names, journal) })
 	}
 	if err != nil {
 		return res, err
 	}
+	res.Copied += len(retained)
 	if res.Forbidden {
 		s.forbid[source] = true
 		event("sync_source_forbidden", map[string]any{"level": "error", "source": source, "target": s.o.to, "hint": "the target transfer-sources allowlist does not list this source; continuing with the others"})
@@ -883,6 +939,9 @@ func (s *syncer) sourcesOf(mask uint64) string {
 }
 
 func (s *syncer) addResidual(h syncHole, reason string) {
+	if s.owner != nil && !s.owner(h.Name) {
+		return
+	}
 	s.sum.residual = append(s.sum.residual, syncResidual{h, reason})
 }
 
@@ -890,9 +949,9 @@ type syncKey struct{ name, source string }
 
 // verifyAndFill runs verify/fill rounds. Round 1 verifies every name present
 // on the target and on at least one source; later rounds only names filled
-// or not yet indexed in the previous round. A mutation frontier checks metadata
-// for the whole catalog, reading data only for dirty names. Closed windows
-// retain clean data proofs while rechecking repairs and changed mutation fences.
+// or not yet indexed in the previous round, plus skipped names. Full-catalog
+// convergence requires rescanAll. Entered legacy rounds >=2 switch to the
+// preceding round's repair set without replaying the union.
 func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 	if err := s.prepareWindowRepairVerification(); err != nil {
 		return err
@@ -911,7 +970,7 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 	}
 	defer func() {
 		if s.frontier != nil {
-			err = errors.Join(err, s.frontier.file.Sync(), s.frontier.file.Close())
+			err = errors.Join(err, syncStateFile(s.frontier.file), s.frontier.file.Close())
 		}
 	}()
 	filledBefore := map[syncKey]bool{}
@@ -923,12 +982,38 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 	pending := map[string]bool{}
 	skippedLast := map[string]string{} // name -> reason of its latest skip
 	previousScore := int64(-1)
-	for round := 1; ; round++ {
+	firstRound := 1
+	currentRound := s.resume.Round - s.verificationBase
+	set, switched, err := s.prepareLegacyRepair(set, scopedResume, filledBefore)
+	if err != nil {
+		return err
+	}
+	if switched {
+		scopedResume = true
+		firstRound = currentRound
+	}
+	if limit := s.o.roundLimit(); !switched && s.resume.Phase == "verify" && limit > 0 && currentRound >= limit && currentRound > 1 {
+		fullUnion, err := s.roundUsesUnion(currentRound, scopedResume)
+		if err != nil {
+			return err
+		}
+		if fullUnion {
+			// This union replaces every earlier observation, and the limit
+			// prevents another fill. Earlier fill history cannot affect the
+			// verdict, so do not reconstruct ambiguous completed receipts.
+			firstRound = currentRound
+			event("sync_replay_skipped", map[string]any{"round": s.resume.Round, "round_limit": limit, "completed_rounds": currentRound - 1, "reason": "terminal union verification supersedes completed rounds"})
+		}
+	}
+	for round := firstRound; ; round++ {
 		s.sum.Rounds = round
 		var names syncNameSource
-		// A mutation frontier must not expand an authenticated sparse resume back
-		// into the union catalog, including its following convergence rounds.
-		if (s.frontier == nil || scopedResume) && round > 1 || round == 1 && (scopedResume || len(s.newScope) > 0) {
+		journalRound := round + s.verificationBase
+		fullUnion, e := s.roundUsesUnion(round, scopedResume)
+		if e != nil {
+			return e
+		}
+		if !fullUnion {
 			if names, err = s.setSource(set); err != nil {
 				return err
 			}
@@ -938,6 +1023,11 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		holes, unindexed, skipped, err := s.verifyRound(ctx, round, names)
 		if err != nil {
 			return fmt.Errorf("verify round %d: %w", round, err)
+		}
+		if fullUnion {
+			latest = map[string][]syncHole{}
+			pending = map[string]bool{}
+			skippedLast = map[string]string{}
 		}
 		for _, n := range set {
 			delete(latest, n)
@@ -955,7 +1045,7 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		}
 		// This is cumulative proof of this exact scope, including sparse repair
 		// rounds. A later window import invalidates only its named members.
-		if s.windowOnly() {
+		if s.windowOnly() && !s.phaseBeforeResume("verify", journalRound) {
 			dirty := map[string]bool{}
 			for n := range latest {
 				dirty[n] = true
@@ -977,6 +1067,7 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		next := map[string]bool{}
 		fillable := 0
 		for _, h := range holes {
+			next[h.Name] = true
 			k := syncKey{h.Name, h.Source}
 			if s.forbid[h.Source] || failedAttempts[k] >= 3 || (s.windowOnly() && filledBefore[k]) {
 				continue
@@ -996,7 +1087,11 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		for _, k := range skipped { // retried once more in the next round
 			next[k.Name] = true
 		}
-		event("sync_round", map[string]any{"round": round, "verified": len(set), "holes": len(holes), "fillable": fillable, "unindexed": len(unindexed), "skipped": len(skipped)})
+		verifiedNames := names.total
+		for _, r := range s.j.find(func(r syncRow) bool { return r.Kind == "ownership-scope" && r.Round == journalRound }) {
+			verifiedNames = r.Names
+		}
+		event("sync_round", map[string]any{"round": round, "verified": verifiedNames, "catalog_candidates": names.total, "full_union": fullUnion, "holes": len(holes), "fillable": fillable, "unindexed": len(unindexed), "skipped": len(skipped)})
 		score := int64(len(unindexed) + len(skipped))
 		for _, h := range holes {
 			score += int64(max(1, h.Points))
@@ -1014,7 +1109,12 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 			}
 		}
 		previousScore = score
-		if s.o.noCopy || (fillable == 0 && len(next) == 0) || (stalled && !retryFailed) || (s.o.maxRounds > 0 && round == s.o.maxRounds) {
+		// Replay every already-entered fill before applying a new scheduling
+		// limit. In particular, upgrading during round N must not stop while
+		// replaying round 2 or abandon an interrupted fill.
+		mustReplayFill := (s.resume.Phase == "verify" || s.resume.Phase == "fill") && phaseOrder("fill", journalRound) <= phaseOrder(s.resume.Phase, s.resume.Round)
+		limit := s.o.roundLimit()
+		if !mustReplayFill && (s.o.noCopy || (fillable == 0 && len(unindexed) == 0 && len(skipped) == 0) || (stalled && !retryFailed) || (limit > 0 && round >= limit)) {
 			break
 		}
 		retryFailed = false
@@ -1129,11 +1229,17 @@ func (s *syncer) verifyAndFill(ctx context.Context) (err error) {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	native, _ := s.b.(interface{ windowFailureReason(string) string })
 	for _, n := range names {
 		for _, h := range latest[n] {
 			reason := "copy_failed"
-			if s.o.maxRounds > 0 && s.sum.Rounds >= s.o.maxRounds {
+			if limit := s.o.roundLimit(); limit > 0 && s.sum.Rounds >= limit {
 				reason = "round_limit"
+			}
+			if native != nil {
+				if why := native.windowFailureReason(n); why != "" {
+					reason = "native window copy unconverged: " + why
+				}
 			}
 			switch {
 			case s.forbid[h.Source]:
@@ -1177,12 +1283,36 @@ func (s *syncer) sourceIndex(source string) int {
 }
 
 // verifyRound compares the names in batches of --verify-batch with --streams
-// workers. Completed batches are journaled with their holes; a resumed round
-// replays them instead of reading again (batch boundaries are deterministic).
+// workers. Completed batches retain their observations. Entered legacy union
+// rounds adopt durable traversal ranges; modern rounds retain proof validation.
 func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource) ([]syncHole, []string, []syncSkip, error) {
 	journalRound := round + s.verificationBase
-	if s.phaseBeforeResume("verify", journalRound) {
+	if s.phaseBeforeResume("verify", journalRound) && !(journalRound == s.resume.Round && s.adoptingLegacyRound()) {
+		if s.owner != nil && !s.o.restartWindow && !s.windowOnly() && !s.o.rescanAll {
+			if err := s.loadLegacyInvalidations(); err != nil {
+				set.close()
+				return nil, nil, nil, err
+			}
+			if len(s.legacyInvalidations) == 0 {
+				return s.replayOwnedRound(ctx, journalRound, set)
+			}
+		}
 		return s.replayVerifyRound(ctx, journalRound, set)
+	}
+	repairScope := s.legacyRepairScope(journalRound)
+	var legacy *legacyRoundProgress
+	var err error
+	if repairScope != nil && !s.o.rescanAll {
+		legacy, err = s.legacyRoundReceipts(journalRound, true, true)
+		if err == nil {
+			legacy = legacy.restrict(repairScope.Selected)
+		}
+	} else {
+		legacy, err = s.legacyRoundProgress(journalRound)
+	}
+	if err != nil {
+		set.close()
+		return nil, nil, nil, err
 	}
 	if s.frontier == nil {
 		if err := s.openFrontier(ctx); err != nil {
@@ -1191,6 +1321,24 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 		}
 	}
 	if err := s.loadLegacyInvalidations(); err != nil {
+		set.close()
+		return nil, nil, nil, err
+	}
+	// A ring-scope upgrade retains every completed observation in the current
+	// round. Keep original traversal membership for old receipts; new sparse
+	// receipts retain ring-filtered range membership. Destructive invalidations use
+	// the existing selective revalidation path.
+	if s.owner != nil && journalRound == s.resume.Round && !s.windowOnly() && !s.o.restartWindow && !s.o.rescanAll && len(s.legacyInvalidations) == 0 {
+		legacy, err = s.legacyRoundReceipts(journalRound, true, false, true)
+		if err == nil && repairScope != nil {
+			legacy = legacy.restrict(repairScope.Selected)
+		}
+		if err != nil {
+			set.close()
+			return nil, nil, nil, err
+		}
+	}
+	if err := s.narrowOwnedRound(ctx, journalRound, &set, legacy); err != nil {
 		set.close()
 		return nil, nil, nil, err
 	}
@@ -1206,8 +1354,8 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 	frontierReused := 0
 	holeNames := map[string]bool{}
 	// Receipts can overlap after a resumed run changes batch boundaries. Only
-	// matching batches below prove progress in the current name stream; summing
-	// old rows can exceed the catalog and hide hours of fresh verification.
+	// matching batches below prove modern progress. Legacy ranges are counted by
+	// streaming membership once, so overlapping receipts cannot inflate progress.
 	if err := s.beginPhase("verify", journalRound, set.total); err != nil {
 		set.close()
 		return nil, nil, nil, err
@@ -1237,6 +1385,7 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 			}
 		}
 	}
+	legacy.observations(collect)
 	type job struct {
 		ids   []int64
 		names []string
@@ -1273,10 +1422,26 @@ func (s *syncer) verifyRound(ctx context.Context, round int, set syncNameSource)
 						row, err = s.verifyBatch(workCtx, journalRound, jb.names)
 					}
 				}
+				// A read's own budget can expire while the pass remains live.
+				// Metadata/proof reads sit outside verifyBatch's split path;
+				// retain these uncertain names as residuals instead of aborting
+				// the rest of an otherwise finishable round.
+				if errors.Is(err, context.DeadlineExceeded) && workCtx.Err() == nil {
+					row = syncRow{Kind: "verified", Round: journalRound, First: jb.names[0], Last: jb.names[len(jb.names)-1], Names: len(jb.names)}
+					for _, n := range jb.names {
+						row.Skipped = append(row.Skipped, syncSkip{n, err.Error()})
+					}
+					event("sync_verification_read_timeout", map[string]any{"round": journalRound, "first": row.First, "names": row.Names, "error": err.Error()})
+					err = nil
+				}
 				for _, n := range jb.names {
 					s.masks.Delete(n)
 				}
 				if err == nil {
+					if repairScope != nil && !s.o.rescanAll {
+						row.Selected, row.SelectionComplete = jb.names, true
+					}
+					row.OwnershipScoped = s.owner != nil && !row.SelectionComplete
 					row.Work = s.redo.cleanWork(workCtx, row)
 					err = s.j.append(row)
 				}
@@ -1300,6 +1465,9 @@ feed:
 	for {
 		var chunk job
 		for len(chunk.names) < s.o.batch {
+			if ctx.Err() != nil {
+				break feed
+			}
 			name, mask, err := set.next()
 			if errors.Is(err, io.EOF) {
 				break
@@ -1307,6 +1475,20 @@ feed:
 			if err != nil {
 				feedErr = err
 				break feed
+			}
+			if legacy.contains(name, mask) {
+				s.prog.done.Add(1)
+				s.prog.replayed.Add(1)
+				resumed++
+				fed++
+				// Keep new range receipts from crossing an older observation.
+				if len(chunk.names) > 0 {
+					break
+				}
+				continue
+			}
+			if !s.ownsSyncName(name, mask) {
+				continue
 			}
 			skip, e := s.excludePolicy(name, "verify")
 			if e != nil {
@@ -1346,6 +1528,9 @@ feed:
 	if feedErr != nil {
 		return nil, nil, nil, feedErr
 	}
+	if legacy != nil {
+		event("sync_legacy_round_adopted", map[string]any{"round": journalRound, "names": resumed, "receipts": len(legacy.rows), "reason": "retain entered legacy round observations and traversal cursors"})
+	}
 	points := 0
 	for _, h := range holes {
 		points += h.Points
@@ -1370,6 +1555,7 @@ feed:
 	}
 	event("sync_verified", map[string]any{"round": round, "names": fed - frontierReused, "candidate_names": fed, "proof_reused": frontierReused, "resumed": resumed, "hole_names": len(holeNames), "hole_points": points, "unindexed": len(unindexed), "skipped": len(skipped),
 		"compared_by_digest": s.prog.digests.Load(), "read_point_by_point": s.prog.reads.Load()})
+	holes, unindexed, skipped = s.ownedResults(journalRound, holes, unindexed, skipped)
 	return holes, unindexed, skipped, nil
 }
 
@@ -1457,11 +1643,14 @@ func (s *syncer) summary(err error) {
 		residual = residual[:shown]
 	}
 	fields := map[string]any{
-		"to": s.o.to, "discovered": s.sum.Discovered, "on_target_at_start": s.sum.OnTarget, "missing": s.sum.Missing,
-		"short_skipped": s.sum.Short, "not_owned": s.sum.NotOwned, "copied": s.sum.Copied, "copy_failed": s.sum.CopyFailed,
+		"to": s.o.to, "discovered": s.sum.Discovered, "on_target_at_start": s.sum.OnTarget, "target_only_skipped": s.targetOnlySkipped(), "missing": s.sum.Missing,
+		"short_skipped": s.sum.Short, "not_owned": s.sum.NotOwned, "copied": s.sum.Copied, "copy_failed": s.sum.CopyFailed, "unchanged_since": s.sum.Unchanged,
 		"verified": s.sum.Verified, "hole_names": s.sum.HoleNames, "hole_points": s.sum.HolePoints, "filled": s.sum.Filled,
 		"rounds": s.sum.Rounds, "residual": s.sum.Residual, "residual_names": s.sum.ResidualNames, "residual_points": points,
 		"pending_selections": pendingSelections, "residual_detail": residual, "forbidden_sources": forbidden, "phases": phases, "seconds": time.Since(s.started).Seconds(),
+	}
+	if live, ok := s.b.(*syncLiveBackend); ok {
+		_, fields["target_health_pause_seconds"] = live.health.snapshot()
 	}
 	fields["quarantined"], fields["policy_skipped"] = s.o.issues.counts()
 	if err != nil {
@@ -1486,6 +1675,13 @@ func (s *syncer) summary(err error) {
 	fields["resolved_empty"] = len(resolved)
 	expected := 0
 	s.expectedAbsences.Range(func(_, _ any) bool { expected++; return true })
+	for _, item := range resolved {
+		if item.Reason == "expected_absent_source_window" {
+			if _, counted := s.expectedAbsences.Load(item.Name); !counted {
+				expected++
+			}
+		}
+	}
 	fields["expected_absent"] = expected
 	if err := atomicStateJSON(filepath.Join(s.o.state, "resolved.json"), resolved); err != nil {
 		event("sync_resolution_error", map[string]any{"error": err.Error()})

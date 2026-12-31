@@ -1,0 +1,32 @@
+{
+  "resourceMetrics": [
+    {
+      "scopeMetrics": [
+        {
+          "metrics": [
+            {
+              "name": "http.requests",
+              "sum": {
+                "isMonotonic": true,
+                "dataPoints": [
+                  {
+                    "timeUnixNano": "1700000000123456789",
+                    "asDouble": 7.5,
+                    "attributes": [
+                      {
+                        "key": "route.path",
+                        "value": {
+                          "stringValue": "/cart"
+                        }
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

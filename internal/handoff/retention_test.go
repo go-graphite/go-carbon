@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,11 +20,8 @@ func TestInputRetentionDeadline(t *testing.T) {
 	savedWindow, savedPeer := InputRetentionTimeout, PeerExecutable
 	InputRetentionTimeout = 100 * time.Millisecond
 	t.Cleanup(func() { InputRetentionTimeout, PeerExecutable = savedWindow, savedPeer })
-	unsupported := protocolScript(t, "")
-	stalledProbe := filepath.Join(t.TempDir(), "probe")
-	if err := os.WriteFile(stalledProbe, []byte("#!/bin/sh\nexec sleep 5\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
+	unsupported := protocolPeer(t, "unsupported")
+	stalledProbe := protocolPeer(t, "stalled")
 	for _, mode := range []string{"absent", "silent", "input_request", "payload", "descriptor_ack", "commit_ack", "crash_loop", "incompatible", "probe"} {
 		t.Run(mode, func(t *testing.T) {
 			var attempts atomic.Int32

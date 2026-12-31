@@ -731,11 +731,14 @@ func TestConcurrentUpdatesHaveConsistentFetchMetadata(t *testing.T) {
 }
 
 func openTestStore(t *testing.T, dir string, opts Options) (*Store, int) {
+	t.Helper()
 	// Local fixtures need only a tiny reserve; production defaults to 200 GiB.
 	if opts.RelayoutMinFreeBytes == 0 {
 		opts.RelayoutMinFreeBytes = 1
 	}
-	t.Helper()
+	if opts.MemTableSize == 0 {
+		opts.MemTableSize = 1 << 20
+	}
 	if opts.fs == nil {
 		opts.fs = noSyncFS{FS: vfs.Default}
 	}
@@ -885,8 +888,9 @@ func TestFetchSnapshotsReleasedBeforeClose(t *testing.T) {
 func TestWALSyncCoalescesConcurrentRequests(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	dir := t.TempDir()
-	s, _ := openTestStore(t, dir, Options{ExactBlocks: true, SyncInterval: time.Hour})
+	const dir = "/store"
+	fs := vfs.NewMem()
+	s, _ := openTestStore(t, dir, Options{fs: fs, ExactBlocks: true, SyncInterval: time.Hour})
 	var wg sync.WaitGroup
 	for i := range 64 {
 		wg.Add(1)
@@ -911,7 +915,7 @@ func TestWALSyncCoalescesConcurrentRequests(t *testing.T) {
 	if err := s.syncWAL(); err == nil {
 		t.Fatal("sync accepted after close")
 	}
-	s, _ = openTestStore(t, dir, Options{ExactBlocks: true})
+	s, _ = openTestStore(t, dir, Options{fs: fs, ExactBlocks: true})
 	defer closeTestStore(t, s)
 	if _, err := s.Metadata(ctx, "sync.63.19"); err != nil {
 		t.Fatalf("synced metric lost across reopen: %v", err)

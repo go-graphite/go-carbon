@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
@@ -97,7 +98,7 @@ func mustAtoi(t *testing.T, s string) int {
 // running the full list.
 func TestSyncLiveCopyForbiddenProbe(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "fill-r1-s0.jsonl")
 	if err := os.WriteFile(filepath.Join(dir, "fill-r1-s0.names"), []byte("a\nb\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -180,7 +181,7 @@ func TestSyncListTruncatedPage(t *testing.T) {
 func TestSyncCopyTransferControls(t *testing.T) {
 	t.Parallel()
 	b := newSyncLiveBackend(syncLiveOptions{copyBytes: 16 << 20, copyIdle: 80 * time.Second})
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "fill-r1-s0.jsonl")
 	if err := os.WriteFile(filepath.Join(dir, "fill-r1-s0.names"), []byte("a\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -215,7 +216,7 @@ func TestSyncCopyRealEngine(t *testing.T) {
 	t.Parallel()
 	_, src, dst := newFakeCopy(t, []string{"a", "b"})
 	b := newSyncLiveBackend(syncLiveOptions{copyBytes: 16 << 20, copyIdle: 80 * time.Second, copyAttempts: 1, copyStreams: 1})
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "fill-r1-s0.jsonl")
 	if err := os.WriteFile(filepath.Join(dir, "fill-r1-s0.names"), []byte("a\nb\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -228,7 +229,7 @@ func TestSyncCopyRealEngine(t *testing.T) {
 
 func TestSyncLiveCopyFinalSkipsAreNotEngineAborts(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := unsyncedStateDir(t)
 	journal := filepath.Join(dir, "copy.jsonl")
 	if err := os.WriteFile(filepath.Join(dir, "copy.names"), []byte("a\nb\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -352,36 +353,38 @@ func (f syncInfoRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { 
 
 func TestSyncInfoAdaptiveSingleAndCancel(t *testing.T) {
 	t.Parallel()
-	for _, canceled := range []bool{false, true} {
-		b := newSyncLiveBackend(syncLiveOptions{hostWait: -time.Second, carbonPort: 8080})
-		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-		calls := 0
-		b.client.Transport = syncInfoRoundTrip(func(*http.Request) (*http.Response, error) {
-			calls++
+	synctest.Test(t, func(t *testing.T) {
+		for _, canceled := range []bool{false, true} {
+			b := newSyncLiveBackend(syncLiveOptions{hostWait: -time.Second, carbonPort: 8080})
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			calls := 0
+			b.client.Transport = syncInfoRoundTrip(func(*http.Request) (*http.Response, error) {
+				calls++
+				if canceled {
+					cancel()
+				}
+				return nil, io.EOF
+			})
+			names := []string{"a"}
 			if canceled {
-				cancel()
+				names = []string{"a", "b", "c"}
 			}
-			return nil, io.EOF
-		})
-		names := []string{"a"}
-		if canceled {
-			names = []string{"a", "b", "c"}
+			got, err := b.Info(ctx, "http://source:4242", names)
+			cancel()
+			wantCalls := 2 // one immediate restart retry, then wait for cancellation
+			if canceled {
+				wantCalls = 1
+			}
+			if err == nil || len(got) != 0 || calls != wantCalls {
+				t.Fatalf("got=%v err=%v calls=%d", got, err, calls)
+			}
+			if !canceled && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("lost cancellation error: %v", err)
+			}
+			limit, _ := b.infoLimits.Load("http://source:4242")
+			if limit.(*atomic.Int64).Load() != 0 {
+				t.Fatal("reduced single-name request")
+			}
 		}
-		got, err := b.Info(ctx, "http://source:4242", names)
-		cancel()
-		wantCalls := 2 // one immediate restart retry, then wait for cancellation
-		if canceled {
-			wantCalls = 1
-		}
-		if err == nil || len(got) != 0 || calls != wantCalls {
-			t.Fatalf("got=%v err=%v calls=%d", got, err, calls)
-		}
-		if !canceled && !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("lost cancellation error: %v", err)
-		}
-		limit, _ := b.infoLimits.Load("http://source:4242")
-		if limit.(*atomic.Int64).Load() != 0 {
-			t.Fatal("reduced single-name request")
-		}
-	}
+	})
 }

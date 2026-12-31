@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -175,26 +176,23 @@ func TestClassicReanchorPacerBudget(t *testing.T) {
 // no token refills however slowly the runner admits, and then advances half a
 // token per read, so the sweep waits for budget before every repair.
 func TestClassicReanchorSweepDrains(t *testing.T) {
-	const rate, n = 2000.0, 200
-	clock := &fakePaceClock{t: time.Unix(1_000_000, 0)}
-	pacer := newClassicReanchorPacer(rate, time.Hour, clock.now)
-	pacer.tokens = 0
-	ctx := context.Background()
-	for i := 0; i < n; i++ {
-		if pacer.admit(ctx, fmt.Sprintf("m%03d", i), 0) {
-			t.Fatal("admitted with an empty bucket")
+	synctest.Test(t, func(t *testing.T) {
+		const rate, n = 2000.0, 200
+		clock := &fakePaceClock{t: time.Unix(1_000_000, 0)}
+		pacer := newClassicReanchorPacer(rate, time.Hour, clock.now)
+		pacer.tokens = 0
+		ctx := context.Background()
+		for i := 0; i < n; i++ {
+			if pacer.admit(ctx, fmt.Sprintf("m%03d", i), 0) {
+				t.Fatal("admitted with an empty bucket")
+			}
 		}
-	}
-	start := clock.now()
-	clock.setStep(time.Duration(float64(time.Second) / rate / 2))
-	var order []string
-	var elapsed time.Duration
-	drained := make(chan struct{})
-	sweepCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
+		start := clock.now()
+		clock.setStep(time.Duration(float64(time.Second) / rate / 2))
+		var order []string
+		var elapsed time.Duration
+		sweepCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
 		pacer.Sweep(sweepCtx, nil, func(ctx context.Context, name string) error {
 			if !classicReanchorGranted(ctx) {
 				t.Error("sweep repair without grant")
@@ -203,30 +201,24 @@ func TestClassicReanchorSweepDrains(t *testing.T) {
 			pacer.repaired(ctx, name)
 			if len(order) == n {
 				elapsed = clock.peek().Sub(start)
-				close(drained)
+				cancel()
 			}
 			return nil
 		})
-	}()
-	select {
-	case <-drained:
-	case <-done:
-	}
-	cancel()
-	<-done
-	st := pacer.Stats()
-	if st.Backlog != 0 || st.Swept != n || len(order) != n {
-		t.Fatalf("stats %+v, swept %d", st, len(order))
-	}
-	for i, name := range order {
-		if name != fmt.Sprintf("m%03d", i) {
-			t.Fatalf("sweep order %d: %s", i, name)
+		st := pacer.Stats()
+		if st.Backlog != 0 || st.Swept != n || len(order) != n {
+			t.Fatalf("stats %+v, swept %d", st, len(order))
 		}
-	}
-	// n repairs from an empty bucket need n tokens: n/rate of clock time.
-	if budget := time.Duration(n / rate * float64(time.Second)); elapsed < budget {
-		t.Fatalf("sweep drained in %v of clock time, faster than the %v budget", elapsed, budget)
-	}
+		for i, name := range order {
+			if name != fmt.Sprintf("m%03d", i) {
+				t.Fatalf("sweep order %d: %s", i, name)
+			}
+		}
+		// n repairs from an empty bucket need n tokens: n/rate of clock time.
+		if budget := time.Duration(n / rate * float64(time.Second)); elapsed < budget {
+			t.Fatalf("sweep drained in %v of clock time, faster than the %v budget", elapsed, budget)
+		}
+	})
 }
 
 func TestClassicReanchorPacerDisabled(t *testing.T) {

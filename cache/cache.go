@@ -60,8 +60,9 @@ type Cache struct {
 	startupAt            atomic.Pointer[time.Time]
 	recoveryAdmission    atomic.Pointer[recoveryAdmission]
 	recoveryBlockedUntil atomic.Int64
+	recoveryCeilingUntil atomic.Int64
 	recoveryRejections   atomic.Uint64
-	recoveryDrain        atomic.Bool
+	recoveryDrain        atomic.Uint32
 
 	writeoutEpoch   time.Time
 	writeoutStateMu sync.Mutex
@@ -72,6 +73,8 @@ type Cache struct {
 	queueChannelBytes atomic.Int64
 
 	data []*Shard
+
+	observeAdmission func(string, []points.Point)
 
 	writeStrategy WriteStrategy
 	writeoutQueue *WriteoutQueue
@@ -98,6 +101,7 @@ type Cache struct {
 		invalidTagPoints    atomic.Uint64
 		xlogFailedPoints    atomic.Uint64
 		nameTooLong         atomic.Uint64 // points refused because the name exceeds points.MaxMetricNameBytes
+		divertThrottled     atomic.Uint64
 
 		droppedRealtimeIndex uint32 // new metrics failed to be indexed in realtime
 	}
@@ -113,6 +117,7 @@ type Cache struct {
 	restartEnd       func()
 
 	throttleWithHash func(ps *points.Points, inCache bool, hash uint64, state *any) bool
+	creationThrottle func(ps *points.Points, inCache bool) bool
 }
 
 type indexFilter struct {
@@ -300,6 +305,12 @@ func (c *Cache) SetBloomSize(bloomSize uint64) {
 		})
 		c.newMetricCf.Store(&indexFilter{SyncFilter: filter, generation: c.filterGeneration.Add(1), capacity: bloomSize})
 	}
+}
+
+// SetAdmissionObserver installs an optional tap before receivers start. It
+// borrows the data and must never wait for I/O or call back into the cache.
+func (c *Cache) SetAdmissionObserver(observe func(string, []points.Point)) {
+	c.observeAdmission = observe
 }
 
 func (c *Cache) SetTagsEnabled(value bool) {
@@ -649,6 +660,12 @@ func (c *Cache) Add(p *points.Points) {
 	c.add(p, false, false)
 }
 
+// AddInternal admits daemon-generated telemetry through the classic cache
+// without feeding it back into the shadow mirror.
+func (c *Cache) AddInternal(p *points.Points) {
+	c.addWaiting(p, false, false, nil, true)
+}
+
 // AddPoint adds one point. name may alias a buffer the caller reuses: unlike
 // Add, appending to a cached metric copies and allocates nothing.
 func (c *Cache) AddPoint(name []byte, value float64, timestamp int64) {
@@ -718,6 +735,9 @@ func (c *Cache) addPointLocked(shard *Shard, s *cacheSettings, values *item, has
 		shard.items.pointBytes += int64(cap(values.compact.buf) - capacity)
 		c.syncMemoryLocked(shard)
 	}
+	if c.observeAdmission != nil {
+		c.observeAdmission(values.Metric, []points.Point{{Timestamp: timestamp, Value: value}})
+	}
 	shard.livePoints++
 	if shard.livePoints&63 == 0 {
 		shard.livePointsPublished.Store(shard.livePoints)
@@ -757,7 +777,7 @@ func (c *Cache) addRestored(p *points.Points, immediate bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	for wait := c.addWithRestore(p, true, false, immediate, nil, nil); wait != nil; wait = c.addWithRestore(p, true, false, immediate, nil, nil) {
+	for wait := c.addWithRestore(p, true, false, immediate, nil); wait != nil; wait = c.addWithRestore(p, true, false, immediate, nil) {
 		// Adjacent dump records can fill one shard, even for short metrics. Ask
 		// the journal owner to collect now, rather than one buffer per
 		// periodic sync tick. No I/O runs under a cache shard lock.
@@ -777,14 +797,14 @@ func (c *Cache) AddRecovered(p *points.Points) {
 }
 
 func (c *Cache) add(p *points.Points, restored, recovered bool) {
-	c.addWaiting(p, restored, recovered, nil)
+	c.addWaiting(p, restored, recovered, nil, false)
 }
 
 // addWaiting reserves bounded journal space before accepting live input. A
 // completed Sync covers every accepted point; pressure requests an early cycle.
-func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *streamPointHint) {
+func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *streamPointHint, internal bool) {
 	for {
-		wait := c.addWithRestore(p, restored, recovered, false, series, nil)
+		wait := c.addWithRestoreHashed(p, restored, recovered, false, series, nil, nil, internal)
 		if wait == nil {
 			return
 		}
@@ -792,7 +812,7 @@ func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *s
 			batch := *p
 			for start := 0; start < len(p.Data); start += maxShardLogEntries {
 				batch.Data = p.Data[start:min(start+maxShardLogEntries, len(p.Data))]
-				c.addWaiting(&batch, restored, recovered, series)
+				c.addWaiting(&batch, restored, recovered, series, internal)
 			}
 			return
 		}
@@ -804,11 +824,11 @@ func (c *Cache) addWaiting(p *points.Points, restored, recovered bool, series *s
 	}
 }
 
-func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource) (wait <-chan struct{}) {
-	return c.addWithRestoreHashed(p, restored, recovered, immediate, series, source, nil)
+func (c *Cache) addWithRestore(p *points.Points, restored, recovered, immediate bool, source *RecoverySource) (wait <-chan struct{}) {
+	return c.addWithRestoreHashed(p, restored, recovered, immediate, nil, source, nil, false)
 }
 
-func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource, metric *RecoveryMetric) (wait <-chan struct{}) {
+func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, immediate bool, series *streamPointHint, source *RecoverySource, metric *RecoveryMetric, internal bool) (wait <-chan struct{}) {
 	s := c.settings.Load().(*cacheSettings)
 
 	// Every new name reaches the cache here: the fast paths only append to
@@ -816,12 +836,6 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	if len(p.Metric) > points.MaxMetricNameBytes {
 		c.recordUnshardedInput(p, restored || recovered)
 		c.rejectNameTooLong(p)
-		return nil
-	}
-
-	if s.xlog != nil {
-		c.recordUnshardedInput(p, restored || recovered)
-		c.divert(s.xlog, p)
 		return nil
 	}
 
@@ -836,15 +850,27 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 		}
 	}
 
+	if s.xlog != nil {
+		c.recordUnshardedInput(p, restored || recovered)
+		checkCreation := !restored && !recovered || source != nil && source.captured
+		inCache := checkCreation && c.creationThrottle != nil && c.Has(p.Metric)
+		c.divert(s.xlog, p, checkCreation, inCache, internal)
+		return nil
+	}
+
 	// Get map shard.
 	var hash uint64
+	slotHint := -1
 	if metric != nil && metric.name == p.Metric {
 		hash = metric.hash
+		slotHint = metric.slotHint - 1
 	} else {
 		hash = xxh3.HashString(p.Metric)
 	}
 	shard := c.data[hash&(shardCount-1)]
-	shard.mu.Lock()
+	if shard.lockForInsert(hash, p.Metric) {
+		c.syncMemoryLocked(shard)
+	}
 	accepted := false
 	defer func() {
 		if wait == nil {
@@ -861,7 +887,8 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	// behind the shard dump. Recheck under the same lock so it cannot miss both
 	// the dump and the input log.
 	if current := c.settings.Load().(*cacheSettings); current.xlog != nil {
-		c.divert(current.xlog, p)
+		checkCreation := !restored && !recovered || source != nil && source.captured
+		c.divert(current.xlog, p, checkCreation, shard.items.getHashed(hash, p.Metric) != nil, internal)
 		return nil
 	}
 	if !recovered {
@@ -880,7 +907,17 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	// readers may wait for the cache to drain.
 	spreadRestore := restored && !recovered && !immediate && s.writeoutRestoreSpread && s.batching() && shard.log.first != nil
 
-	values, slot := shard.items.getHashedSlot(hash, p.Metric)
+	var values *item
+	slot := slotHint
+	if uint(slot) < uint(len(shard.items.slots)) {
+		it := shard.items.slots[slot].item
+		if it != nil && it.hash == hash && it.Metric == p.Metric {
+			values = it
+		}
+	}
+	if values == nil {
+		values, slot = shard.items.getHashedSlot(hash, p.Metric)
+	}
 	exists := values != nil
 	if !exists {
 		if r := c.pending.Load(); r != nil {
@@ -900,9 +937,17 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	// just as the old post-insertion lookup did.
 	if series != nil && exists && hash == series.hash && p.Metric == series.name {
 		shard.bindStreamHint(series.hint, values, slot)
+		bindStreamItem(series.series, values)
 	}
 	var throttleState any
 	liveAdmission := !recovered && (!restored || !immediate)
+	// Capture files contain raw input, unlike the post-admission journal.
+	// Durability must not exempt a previously unseen name from storage quotas.
+	// Keep recovery's capacity/source tracking and avoid charging throughput again.
+	if recovered && source != nil && source.captured && c.creationThrottle != nil && c.creationThrottle(p, exists) {
+		shard.throttledPoints.Store(shard.throttledPoints.Load() + uint64(len(p.Data)))
+		return nil
+	}
 	if liveAdmission && c.throttleWithHash != nil {
 		if exists {
 			shard.throttleScratch = values.throttleState()
@@ -998,6 +1043,9 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 		shard.items.pointBytes += int64(cap(values.compact.buf) - capacity)
 		c.syncMemoryLocked(shard)
 	}
+	if c.observeAdmission != nil && !internal && (!restored && !recovered || source != nil && source.captured) {
+		c.observeAdmission(values.Metric, p.Data)
+	}
 	if !restored && !recovered {
 		accepted = true
 		shard.livePoints += uint64(count)
@@ -1009,6 +1057,7 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 	values.Arrival.Store(arrivalNanos(values.firstArrival))
 	if series != nil && !exists && hash == series.hash && p.Metric == series.name {
 		shard.bindStreamHint(series.hint, values, slot)
+		bindStreamItem(series.series, values)
 	}
 	return nil
 }
@@ -1226,8 +1275,8 @@ func (c *Cache) DivertToPointWriter(write func(*points.Points) error) {
 	go c.wakeLogAdmission()
 }
 
-// SetRestartOrder serves the oldest eligible queued points during restart.
-// The configured strategy resumes when active returns false.
+// SetRestartOrder serves eligible batches by age during restart, with a share
+// reserved for larger batches. The configured strategy resumes when inactive.
 func (c *Cache) SetRestartOrder(active func() bool) {
 	c.mu.Lock()
 	c.restartOrder = active

@@ -14,7 +14,7 @@ import (
 
 func TestSnapshotQueryMatchesTrie(t *testing.T) {
 	t.Parallel()
-	cache, root, entries := snapshotFixture(t)
+	cache, root, entries := readOnlySnapshotFixture(t)
 	s, err := openIndexSnapshot(cache, root)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestSnapshotQueryMatchesTrie(t *testing.T) {
 
 func TestSnapshotQuotaPrefixSums(t *testing.T) {
 	t.Parallel()
-	cache, root, entries := snapshotFixture(t)
+	cache, root, entries := readOnlySnapshotFixture(t)
 	s, err := openIndexSnapshot(cache, root)
 	if err != nil {
 		t.Fatal(err)
@@ -172,7 +172,7 @@ func TestSnapshotGeneratedGlobParity(t *testing.T) {
 
 func TestSnapshotNamespaceExistsMatchesFiles(t *testing.T) {
 	t.Parallel()
-	cache, root, entries := snapshotFixture(t)
+	cache, root, entries := readOnlySnapshotFixture(t)
 	s, err := openIndexSnapshot(cache, root)
 	if err != nil {
 		t.Fatal(err)

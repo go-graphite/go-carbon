@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -26,12 +25,9 @@ func TestSyncWindowRejectedBatchResume(t *testing.T) {
 			t.Parallel()
 			ctx := context.Background()
 			source, target, oracle := nativeControllerStore(t), nativeControllerStore(t), nativeControllerStore(t)
-			// Eight names still force two recursive split levels and retain
-			// overlap, signed zero, a rejected singleton, and clean siblings.
-			names := []string{"a.new", "b.overlap", "c.conflict", "d.new"}
-			for i := 0; i < 4; i++ {
-				names = append(names, fmt.Sprintf("extra.%02d", i))
-			}
+			// Five names split into two and three, so the three-name child
+			// still splits. The conflict descends to a rejected singleton.
+			names := []string{"a.new", "b.overlap", "c.conflict", "d.new", "e.new"}
 			for _, n := range names {
 				addPoints(t, source, n, math.Copysign(0, -1))
 			}
@@ -68,10 +64,10 @@ func TestSyncWindowRejectedBatchResume(t *testing.T) {
 			if status == http.StatusConflict {
 				good = slices.Delete(good, 2, 3)
 			}
-			if res, err := backend.CopyWindow(ctx, donor.URL, reference.URL, good, filepath.Join(t.TempDir(), "oracle"), windows); err != nil || res.Copied != len(good) {
+			if res, err := backend.CopyWindow(ctx, donor.URL, reference.URL, good, filepath.Join(unsyncedStateDir(t), "oracle"), windows); err != nil || res.Copied != len(good) {
 				t.Fatal(res, err)
 			}
-			path := filepath.Join(t.TempDir(), "copy")
+			path := filepath.Join(unsyncedStateDir(t), "copy")
 			for run := range 2 {
 				before := accepted.Load()
 				res, err := backend.CopyWindow(ctx, donor.URL, dst.URL, names, path, windows)
@@ -132,13 +128,21 @@ func TestSyncWindowRejectedBatchDoesNotSplitTransportFailure(t *testing.T) {
 	dst := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/native/pull" {
 			var req struct{ Range store.NativeRange }
-			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
-				pulls.Add(1)
-				if !slices.Equal(req.Range.Names, []string{"one", "two"}) {
-					split.Store(true)
-				}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				http.Error(w, "invalid pull", http.StatusBadRequest)
+				return
 			}
-			http.Error(w, "lost acknowledgement", 503)
+			if !slices.Equal(req.Range.Names, []string{"one", "two"}) {
+				split.Store(true)
+			}
+			if pulls.Add(1) > 1 {
+				// An immediate retry may start before the test observes the
+				// wait state. Keep it in flight until cancellation.
+				<-r.Context().Done()
+				return
+			}
+			http.Error(w, "lost acknowledgement", http.StatusServiceUnavailable)
 			return
 		}
 		handler.ServeHTTP(w, r)
@@ -149,7 +153,7 @@ func TestSyncWindowRejectedBatchDoesNotSplitTransportFailure(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := backend.CopyWindow(ctx, donor.URL, dst.URL, []string{"one", "two"}, filepath.Join(t.TempDir(), "copy"), syncRanges{{From: testMetricNow - 10, Until: testMetricNow}})
+		_, err := backend.CopyWindow(ctx, donor.URL, dst.URL, []string{"one", "two"}, filepath.Join(unsyncedStateDir(t), "copy"), syncRanges{{From: testMetricNow - 10, Until: testMetricNow}})
 		done <- err
 	}()
 	for backend.waiting.Load() == 0 && ctx.Err() == nil {

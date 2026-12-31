@@ -36,7 +36,12 @@ func readyScopeKey(o syncOptions, r syncReadyOptions) (string, error) {
 			return "", err
 		}
 	}
-	return gapfillKey([]any{identity, ring, r.scope, r.period, r.carbonAPI, r.gapsComplete, o.settle, o.noCopy, o.noVerify})
+	key := []any{identity, ring, r.scope, r.period, r.carbonAPI, r.gapsComplete, o.settle, o.noCopy, o.noVerify}
+	// A newly declared open gap blocks reuse of a completed standalone proof.
+	if len(r.openGaps) != 0 {
+		key = append(key, r.openGaps)
+	}
+	return gapfillKey(key)
 }
 
 func inspectReadyResume(ctx context.Context, o syncOptions, r syncReadyOptions, b syncReadyBackend) (out readyResume, err error) {
@@ -196,6 +201,9 @@ func readyFrontier(ctx context.Context, o syncOptions, b syncBackend, seal bool)
 		return false, nil, nil
 	}
 	s := &syncer{o: o, b: b}
+	if err := s.initOwnership(); err != nil {
+		return false, nil, err
+	}
 	f := &syncFrontier{}
 	path := filepath.Join(o.state, "verification-scope.json")
 	if err := readReadyObservationJSON(path, &f.scope); err != nil {
@@ -239,14 +247,14 @@ func readyFrontier(ctx context.Context, o syncOptions, b syncBackend, seal bool)
 		var names []string
 		var ids []int64
 		for len(names) < o.batch {
-			name, _, e := source.next()
+			name, mask, e := source.next()
 			if errors.Is(e, io.EOF) {
 				break
 			}
 			if e != nil {
 				return false, nil, e
 			}
-			if o.issues.excluded(name) {
+			if !s.ownsSyncName(name, mask) || o.issues.excluded(name) {
 				continue
 			}
 			names = append(names, name)
@@ -281,7 +289,7 @@ func readyFrontier(ctx context.Context, o syncOptions, b syncBackend, seal bool)
 		}
 	}
 	if seal {
-		if err = f.file.Sync(); err != nil {
+		if err = syncStateFile(f.file); err != nil {
 			return false, nil, err
 		}
 		if err = f.file.Close(); err != nil {

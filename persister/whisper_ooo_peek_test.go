@@ -40,6 +40,7 @@ func newSidecarHandle(tb testing.TB) (*Whisper, *whisper.Whisper, string) {
 // The stat skip only peeks at the rate budget: tokens are consumed exactly
 // when a size-eligible sidecar is checked.
 func TestOutOfOrderCompactionPeekKeepsTokenUse(t *testing.T) {
+	t.Parallel()
 	p, w, path := newSidecarHandle(t)
 	const metric = "test.peek"
 

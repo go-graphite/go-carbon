@@ -112,7 +112,7 @@ func TestSyncResumeLegacyUpgradeAndRejectsWrongArgv(t *testing.T) {
 
 func TestSyncResumeRetainsRingAndNamesWithoutOriginalFiles(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := unsyncedStateDir(t)
 	ring, names, state := filepath.Join(root, "ring.json"), filepath.Join(root, "names"), filepath.Join(root, "state")
 	if err := os.WriteFile(ring, []byte(`{"hash":"jump_fnv1a","nodes":[{"id":"target","node":"target","endpoint":"`+syncT+`"}]}`), 0600); err != nil {
 		t.Fatal(err)
@@ -200,5 +200,71 @@ func TestSyncResumeReadyInputsPreserveScopeAndGates(t *testing.T) {
 	attested, err := parseSyncCommand([]string{"--resume", c.sync.state, "--gap-ledger-complete"})
 	if err != nil || !attested.ready.gapsComplete {
 		t.Fatalf("attestation not adopted: %+v %v", attested.ready, err)
+	}
+}
+
+// Batch caps group names into pulls; they never change which names or windows
+// a state copies, so a resume may lower them (for example to avoid 413 splits).
+func TestSyncResumeAcceptsBatchCaps(t *testing.T) {
+	t.Parallel()
+	c, err := parseSyncCommand(syncCLIArgs(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.saveConfig(); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := parseSyncCommand([]string{"--resume", c.sync.state, "--max-batch-bytes", "4194304", "--max-batch-names", "1024"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.copy.maxBytes != 4194304 || resumed.copy.maxNames != 1024 || !reflect.DeepEqual(resumed.sync.from, c.sync.from) || resumed.sync.to != c.sync.to {
+		t.Fatalf("batch caps not applied on resume: bytes %d names %d", resumed.copy.maxBytes, resumed.copy.maxNames)
+	}
+}
+
+func TestSyncResumeAcceptsOriginalWindowBlockFlags(t *testing.T) {
+	t.Parallel()
+	dir := unsyncedStateDir(t)
+	block, state := filepath.Join(dir, "block.json"), filepath.Join(dir, "state")
+	b := syncBlock{
+		Target: syncT, Donors: []string{syncD1, syncD2}, State: state,
+		CarbonAPIURL: "http://read.example", Period: syncRange{From: syncTestNow - 600, Until: syncTestNow - 120},
+	}
+	data, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(block, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--block", block, "--rate", "0", "--no-full-history", "--changed-since=1234", "--streams=96", "--include-short-retention", "--sample-every=1", "--progress-interval=15s"}
+	first, err := parseSyncCommand(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.saveConfig(); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := parseSyncCommand(append([]string{"--resume", state}, args...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(first.config.Flags, resumed.config.Flags) || resumed.sync.state != state {
+		t.Fatal("original ExecStart changed the effective resume configuration")
+	}
+	if _, err := parseSyncCommand(append([]string{"--resume", state}, append(args, "--changed-since=1235")...)); err == nil {
+		t.Fatal("resume accepted a changed selection horizon")
+	}
+	b.State = filepath.Join(dir, "other")
+	data, err = json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(block, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseSyncCommand(append([]string{"--resume=" + state}, args...)); err == nil {
+		t.Fatal("resume accepted a changed block")
 	}
 }

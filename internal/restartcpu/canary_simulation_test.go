@@ -69,8 +69,9 @@ func TestRecoveryWithIntakeCatchupAndLatePlanning(t *testing.T) {
 					return total
 				}
 				started := time.Now()
+				now := started
 				spent := 0.
-				read := func() float64 { return mandatory(time.Since(started).Seconds()) + spent }
+				read := func() float64 { return mandatory(now.Sub(started).Seconds()) + spent }
 				b := NewWithCPU(allowance, read)
 				b.SetSteadyRate(12800)
 				type work struct{ units, cost float64 }
@@ -81,9 +82,10 @@ func TestRecoveryWithIntakeCatchupAndLatePlanning(t *testing.T) {
 				profileStart, profileEnd := 0., 0.
 				deferredAt := 0.
 				for step := 1; step <= 450000; step++ {
-					time.Sleep(time.Millisecond)
-					now := time.Now()
-					s := time.Since(started).Seconds()
+					// Admission accepts a timestamp. Advance the same 1ms model
+					// without scheduling a timer for every simulated event.
+					now = now.Add(time.Millisecond)
+					s := now.Sub(started).Seconds()
 					if s > 15 && s <= 440 {
 						// The profile's cold cost per confirmed update, then warm catch-up
 						// and steady-size batches. Eight updates share one simulated job.
@@ -143,7 +145,7 @@ func TestRecoveryWithIntakeCatchupAndLatePlanning(t *testing.T) {
 						break
 					}
 				}
-				elapsed := time.Since(started).Seconds()
+				elapsed := now.Sub(started).Seconds()
 				net := (read() - steady*elapsed) / 60
 				minute := (profileEnd - profileStart) / 60
 				t.Logf("elapsed=%.3fs first_post_profile_empty=%.3fs profile_minute=%.3f cores allowance=22.25 peak_1s_after_startup=%.3f positive_extra=%.3f net_extra=%.3f core-min", elapsed, deferredAt, minute, peak, extra, net)

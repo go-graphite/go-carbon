@@ -165,7 +165,7 @@ func TestSharedBatchFallsBackWithoutLosingPoints(t *testing.T) {
 	ctx := context.Background()
 	now := time.Unix(1790000000, 0)
 	c := cache.New()
-	db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, Now: func() time.Time { return now }, SyncInterval: time.Hour, MetadataCacheSize: 64 << 20})
+	db, err := openTestStore(t, t.TempDir(), store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, Now: func() time.Time { return now }, SyncInterval: time.Hour, MetadataCacheSize: 64 << 20})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -307,12 +307,10 @@ func TestSharedBatchFallbackAccounting(t *testing.T) {
 
 // Include cache pop and acknowledgement around the real continuation codec.
 func TestSharedBatchStagePartition(t *testing.T) {
-	if isolatedStorageTest(t) {
-		return
-	}
 	update := sharedTimingWorkload(t, 210)
 	before := stagetime.Snapshot()
-	for i := range 128 {
+	// Cross an hour bucket boundary with 210 points per update.
+	for i := range 24 {
 		update(i)
 	}
 	after := stagetime.Snapshot()
@@ -340,7 +338,16 @@ func TestSharedBatchStagePartition(t *testing.T) {
 func sharedTimingWorkload(tb testing.TB, count int) func(int) {
 	tb.Helper()
 	now := time.Unix(1790000000, 0)
-	db, err := store.Open(tb.TempDir(), store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}, TimeBuckets: true, Now: func() time.Time { return now }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 256 << 20, MetadataCacheSize: 128 << 20})
+	opts := store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}, TimeBuckets: true, Now: func() time.Time { return now }, SyncInterval: time.Hour, CacheSize: 64 << 20, MemTableSize: 256 << 20, MetadataCacheSize: 128 << 20}
+	dir := tb.TempDir()
+	open := store.Open
+	if t, ok := tb.(*testing.T); ok {
+		opts.MemTableSize = 1 << 20
+		open = func(dir string, opts store.Options) (*store.Store, error) {
+			return openTestStore(t, dir, opts)
+		}
+	}
+	db, err := open(dir, opts)
 	if err != nil {
 		tb.Fatal(err)
 	}

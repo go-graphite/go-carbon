@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
+	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"go.uber.org/zap"
 )
 
@@ -47,7 +49,7 @@ func benchmarkRenderRangeLatency(b *testing.B, mix string, readers int, enabled 
 		b.Fatal(err)
 	}
 	if enabled {
-		l.queryRangeCache.Load().now = func() time.Time { return time.Unix(1700100000, 0) }
+		l.queryRangeCache.Load().now = func() time.Time { return time.Unix(sealedRenderNow, 0) }
 	}
 	render := func(i int) error {
 		offset := i % 300
@@ -116,11 +118,30 @@ func benchmarkRenderRangeLatency(b *testing.B, mix string, readers int, enabled 
 // Count actual LSM point lookups and prefix walks, including validation, rather
 // than counting Store.Fetch calls or in-memory continuation/state-cache hits.
 func TestRenderRangeStorageReads(t *testing.T) {
+	if testing.Short() {
+		t.Skip("requires packed blocks and independent checkpoints")
+	}
+	if isolatedCarbonserverTest(t) {
+		return
+	}
+	// All four arms start with the same packed data. Checkpoint shares
+	// immutable tables, while each arm gets its own updates and caches.
+	// Count Pebble reads on a memory filesystem to avoid device latency.
+	const metrics = 3
+	fs := vfs.NewMem()
+	_, seed, _, first, count := sealedRenderFixture(t, fs, "seed", 16384, metrics)
 	for _, memo := range []bool{true, false} {
 		results := map[bool][]uint64{}
 		for _, enabled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("memo%v/cache%v", memo, enabled), func(t *testing.T) {
-				l, db, _, first, count := newSealedRenderFixture(t)
+				dir := fmt.Sprintf("memo%v-cache%v", memo, enabled)
+				if err := seed.Checkpoint(dir); err != nil {
+					t.Fatal(err)
+				}
+				db := openSealedRenderStore(t, fs, dir, &whisperio.ContinuationCodec{})
+				l := NewCarbonserverListener(nil)
+				l.logger = zap.NewNop()
+				l.SetMetricStore(db)
 				if !memo {
 					restore := db.DisableMetadataCacheForTest()
 					defer restore()
@@ -129,12 +150,12 @@ func TestRenderRangeStorageReads(t *testing.T) {
 					t.Fatal(err)
 				}
 				if enabled {
-					l.queryRangeCache.Load().now = func() time.Time { return time.Unix(1700100000, 0) }
+					l.queryRangeCache.Load().now = func() time.Time { return time.Unix(sealedRenderNow, 0) }
 				}
 				fetch := func(from, until int) uint64 {
 					done := store.CountStoreReadsForTest()
 					defer done()
-					for m := range 8 {
+					for m := range metrics {
 						if _, err := l.fetchMetricStoreSeries(context.Background(), db, fmt.Sprintf("sealed.render.m%d", m), from, until); err != nil {
 							t.Fatal(err)
 						}
@@ -142,7 +163,7 @@ func TestRenderRangeStorageReads(t *testing.T) {
 					return done()
 				}
 				counts := []uint64{fetch(first, first+count), fetch(first+1, first+count+1), fetch(first+2, first+count/2)}
-				for m := range 8 {
+				for m := range metrics {
 					if err := db.UpdateMany(context.Background(), fmt.Sprintf("sealed.render.m%d", m), []store.Point{{Timestamp: 1700099990, Value: 9}}); err != nil {
 						t.Fatal(err)
 					}
@@ -151,6 +172,9 @@ func TestRenderRangeStorageReads(t *testing.T) {
 				results[enabled] = counts
 				t.Logf("reads/render cold=%d moving_hit=%d historical_hit=%d revised=%d repeated=%d", counts[0], counts[1], counts[2], counts[3], counts[4])
 			})
+		}
+		if len(results) != 2 {
+			continue
 		}
 		for i, label := range []string{"cold", "moving_hit", "historical_hit", "revised", "repeated"} {
 			off, on := results[false][i], results[true][i]

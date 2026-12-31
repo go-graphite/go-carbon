@@ -246,10 +246,15 @@ func TestNativeWindowBoundaryAndWireScope(t *testing.T) {
 }
 
 func TestNativeWindowPayloadScalesWithWindow(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	clock := func() time.Time { return time.Unix(4_000_000, 0) }
+	largeHistory := 2_000_000
+	if testing.Short() {
+		largeHistory = 512_000
+	}
 	var sizes []int
-	for _, count := range []int{128_000, 2_000_000} {
+	for _, count := range []int{128_000, largeHistory} {
 		s := windowStore(t, true, clock)
 		cfg := store.MetricConfig{Name: "size", Retentions: []store.Retention{{Step: 1, Count: count}}, AggregationMethod: store.Sum}
 		if err := seedLargeContinuation(s, cfg, clock); err != nil {

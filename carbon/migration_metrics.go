@@ -37,6 +37,7 @@ type metricSpec struct {
 }
 
 type migrationSnapshot struct {
+	orphanReclaim                         store.OnlineReclaimStatus
 	sidecars                              store.SidecarInventory
 	migration, running                    bool
 	migrationStateBusy                    bool
@@ -74,6 +75,7 @@ type migrationSnapshot struct {
 }
 
 type storeStatsView struct {
+	proof                                                                   store.ProofStats
 	blockLoadCapacity, blockLoadsInProgress, blockLoadWaits                 int64
 	readCapacity, readsInProgress, readsQueued                              int64
 	coldPack                                                                store.ColdPackStats
@@ -155,6 +157,19 @@ var migrationMetricSpecs = func() []metricSpec {
 	specs := []metricSpec{
 		counter("pending_checkpoint_failures_total", "Pending checkpoint load, sync or retirement failures; recovery sources remain retained.", func(s *migrationSnapshot) float64 { return float64(s.pendingRecoveryFailures) }),
 
+		gauge("store_orphan_reclaim_ids_swept", "ID/key-space pairs swept in the current durable job.", func(s *migrationSnapshot) float64 { return float64(s.orphanReclaim.SweptIDs) }),
+		gauge("store_orphan_reclaim_ranges_deleted", "Range tombstones committed by the current durable job.", func(s *migrationSnapshot) float64 { return float64(s.orphanReclaim.RangesDeleted) }),
+		gauge("store_orphan_reclaim_estimated_bytes", "Estimated orphan bytes visited by the current durable job.", func(s *migrationSnapshot) float64 { return float64(s.orphanReclaim.EstimatedBytes) }),
+		gauge("store_orphan_reclaim_reclaimed_bytes", "Positive net store disk reduction observed during the current job; concurrent writes affect this value.", func(s *migrationSnapshot) float64 { return float64(s.orphanReclaim.ReclaimedBytes) }),
+		gauge("store_orphan_reclaim_paused", "One when orphan reclamation yields to storage pressure.", func(s *migrationSnapshot) float64 {
+			if s.orphanReclaim.State == "paused" {
+				return 1
+			}
+			return 0
+		}),
+		gauge("store_orphan_reclaim_state", "Orphan job state: idle=0, running=1, paused=2, canceled=3, done=4.", func(s *migrationSnapshot) float64 {
+			return float64(map[string]int{"running": 1, "paused": 2, "canceled": 3, "done": 4}[s.orphanReclaim.State])
+		}),
 		gauge("store_metrics_snapshot_age_seconds", "Age of the background Pebble/cache observation; grows if storage I/O stalls the sampler. Application counters remain live.", func(s *migrationSnapshot) float64 { return s.storeSnapshotAge }),
 		gauge("store_ooo_sidecars", "Sidecars currently present; complete when store_ooo_inventory_ready is 1.", func(s *migrationSnapshot) float64 { return float64(s.sidecars.Count) }),
 		gauge("store_ooo_sidecar_points", "Physical sidecar records, including expired slots.", func(s *migrationSnapshot) float64 { return float64(s.sidecars.Points) }),
@@ -191,6 +206,16 @@ var migrationMetricSpecs = func() []metricSpec {
 		counter("pebble_transfer_batch_commits_total", "Imported transfers committed as one batch instead of ingested tables.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferBatchCommits) }),
 		counter("pebble_transfer_batch_entries_total", "Metrics imported through batch-committed transfers.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferBatchEntries) }),
 		counter("pebble_transfer_batch_bytes_total", "Bytes of batch-committed transfers.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferBatchBytes) }),
+		counter("pebble_mutation_proof_tracked_writes_total", "Mutation proof tracked writes, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.TrackedWrites) }),
+		counter("pebble_mutation_proof_untracked_writes_total", "Mutation proof untracked writes, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.UntrackedWrites) }),
+		counter("pebble_mutation_proof_history_cache_hits_total", "Write-path proof history lookups served by the cache of committed misses.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.HistoryCacheHits) }),
+		counter("pebble_mutation_proof_history_pebble_reads_total", "Write-path proof history lookups sent to Pebble, including indexed batches.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.HistoryPebbleReads) }),
+		counter("pebble_mutation_proof_scopes_registered_total", "Mutation proof scopes registered, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Registered) }),
+		counter("pebble_mutation_proof_scopes_released_total", "Mutation proof scopes released, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Released) }),
+		counter("pebble_mutation_proof_scopes_expired_total", "Mutation proof scopes expired for idleness, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.ExpiredScopes) }),
+		counter("pebble_mutation_proof_histories_expired_total", "Mutation proof history keys deleted for idle expiry, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.ExpiredHistories) }),
+		counter("pebble_mutation_proof_resets_total", "Mutation proof resets, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Resets) }),
+		counter("pebble_mutation_proof_release_errors_total", "Mutation proof release errors, since process start.", func(s *migrationSnapshot) float64 { return float64(s.stats.proof.Errors) }),
 		counter("pebble_transfer_merge_appended_total", "Imported names already on this store merged by appending its newer points to the copy, without re-encoding the copy's history.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferMergeAppended) }),
 		counter("pebble_transfer_merge_appended_classic_total", "Of pebble_transfer_merge_appended_total, names merged into a classic (uncompressed) source or target by writing only the ring slots that differ.", func(s *migrationSnapshot) float64 { return float64(s.stats.transferMergeAppendedClassic) }),
 		counter("pebble_flush_bytes_total", "Bytes written by memtable flushes.", func(s *migrationSnapshot) float64 { return float64(s.stats.flushBytes) }),
@@ -713,6 +738,7 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		s.admission = cache.AdmissionStats()
 	}
 	if db != nil {
+		s.orphanReclaim = db.OnlineReclaimTelemetry()
 		st, sidecars, ok := db.TelemetryStats()
 		if !ok {
 			c.skipped.Add(1)
@@ -721,7 +747,7 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		s.store = true
 		s.storeSnapshotAge = db.TelemetryAge().Seconds()
 		s.sidecars = sidecars
-		s.stats = storeStatsView{coldPack: st.ColdPack, thaws: whisperio.ColdPackThaws(), classicReanchors: whisperio.ClassicReanchors(), classicReanchorPace: c.app.reanchorPacer.Stats(),
+		s.stats = storeStatsView{proof: st.Proof, coldPack: st.ColdPack, thaws: whisperio.ColdPackThaws(), classicReanchors: whisperio.ClassicReanchors(), classicReanchorPace: c.app.reanchorPacer.Stats(),
 			ingestTables: st.IngestTables, ingestEntries: st.IngestEntries, ingestBytes: st.IngestBytes,
 			ingestL0Bytes: st.IngestL0Bytes, ingestOverlaps: st.IngestMemtableOverlaps,
 			transferBatchCommits: st.TransferBatchCommits, transferBatchEntries: st.TransferBatchEntries, transferBatchBytes: st.TransferBatchBytes,

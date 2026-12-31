@@ -57,11 +57,11 @@ func TestPartSyncIncrementalSnapshot(t *testing.T) {
 	first.Parts = s.Parts[:2]
 	seed := httptest.NewServer(partSnapshotHandler(dir, first, ""))
 	defer seed.Close()
-	r, e := receivePartSnapshot(context.Background(), seed.Client(), seed.URL, "", target, 2)
+	r, e := receiveCanonicalSnapshot(context.Background(), seed.Client(), seed.URL, "", target, 2)
 	if e != nil || r.Parts != 2 {
 		t.Fatalf("%+v %v", r, e)
 	}
-	r, e = receivePartSnapshot(context.Background(), server.Client(), server.URL, "", target, 2)
+	r, e = receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 2)
 	if e != nil || r.Parts != 1 || r.Skipped != 2 || r.Bytes != 1<<20 {
 		t.Fatalf("%+v %v", r, e)
 	}
@@ -70,7 +70,7 @@ func TestPartSyncIncrementalSnapshot(t *testing.T) {
 			t.Fatal("verified part resent")
 		}
 	}
-	r, e = receivePartSnapshot(context.Background(), server.Client(), server.URL, "", target, 8)
+	r, e = receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 8)
 	if e != nil || r.Bytes != 0 || r.Skipped != 3 {
 		t.Fatalf("%+v %v", r, e)
 	}
@@ -79,7 +79,7 @@ func TestPartSyncIncrementalSnapshot(t *testing.T) {
 	if e = os.WriteFile(filepath.Join(target, s.Parts[0].ID+".part"), []byte("corrupt"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	if _, e = receivePartSnapshot(context.Background(), server.Client(), server.URL, "", target, 1); e == nil {
+	if _, e = receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 1); e == nil {
 		t.Fatal("corruption accepted")
 	}
 }
@@ -88,14 +88,14 @@ func TestPartSyncRejectsCorruptionAndAuth(t *testing.T) {
 	dir, s := partFixture(t, 1)
 	server := httptest.NewServer(partSnapshotHandler(dir, s, "secret"))
 	defer server.Close()
-	if _, e := receivePartSnapshot(context.Background(), server.Client(), server.URL, "wrong", t.TempDir(), 1); e == nil {
+	if _, e := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "wrong", t.TempDir(), 1); e == nil {
 		t.Fatal("unauthorized accepted")
 	}
 	if e := os.WriteFile(filepath.Join(dir, s.Parts[0].ID+".part"), bytes.Repeat([]byte{99}, 1<<20), 0600); e != nil {
 		t.Fatal(e)
 	}
 	target := t.TempDir()
-	if _, e := receivePartSnapshot(context.Background(), server.Client(), server.URL, "secret", target, 1); e == nil {
+	if _, e := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "secret", target, 1); e == nil {
 		t.Fatal("bad transfer accepted")
 	}
 	if _, e := os.Stat(filepath.Join(target, "snapshot.json")); !os.IsNotExist(e) {
@@ -109,7 +109,7 @@ func TestPartReceiverProcess(_ *testing.T) {
 	if os.Getenv("PART_COPY_CHILD") != "1" {
 		return
 	}
-	_, e := receivePartSnapshot(context.Background(), http.DefaultClient, os.Getenv("PART_COPY_URL"), "", os.Getenv("PART_COPY_DIR"), 1)
+	_, e := receiveCanonicalSnapshot(context.Background(), http.DefaultClient, os.Getenv("PART_COPY_URL"), "", os.Getenv("PART_COPY_DIR"), 1)
 	if e != nil {
 		os.Exit(2)
 	}
@@ -169,7 +169,7 @@ func TestPartSyncSIGKILLResume(t *testing.T) {
 	mu.Lock()
 	block = false
 	mu.Unlock()
-	r, e := receivePartSnapshot(context.Background(), server.Client(), server.URL, "", target, 1)
+	r, e := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 1)
 	if e != nil || r.Parts != 2 || r.Skipped != 1 {
 		t.Fatalf("%+v %v", r, e)
 	}
@@ -237,11 +237,11 @@ func TestPartSyncPortableDenseFormat(t *testing.T) {
 	server := httptest.NewServer(partSnapshotHandler(snapDir, snapshot, ""))
 	defer server.Close()
 	target := t.TempDir()
-	result, e := receivePartSnapshot(ctx, server.Client(), server.URL, "", target, 2)
+	result, e := receiveCanonicalSnapshot(ctx, server.Client(), server.URL, "", target, 2)
 	if e != nil || result.Parts != 2 {
 		t.Fatalf("copy %+v %v", result, e)
 	}
-	result, e = receivePartSnapshot(ctx, server.Client(), server.URL, "", target, 2)
+	result, e = receiveCanonicalSnapshot(ctx, server.Client(), server.URL, "", target, 2)
 	if e != nil || result.Bytes != 0 || result.Skipped != 2 {
 		t.Fatalf("resume %+v %v", result, e)
 	}
@@ -320,7 +320,7 @@ func TestPartSyncResnapshotAfterSourceRetirement(t *testing.T) {
 	}
 	server := httptest.NewServer(partSnapshotHandler(firstDir, first, ""))
 	defer server.Close()
-	result, err := receivePartSnapshot(context.Background(), server.Client(), server.URL, "", target, 2)
+	result, err := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 2)
 	if err != nil || result.Parts != 2 {
 		t.Fatalf("first: %+v %v", result, err)
 	}
@@ -334,7 +334,7 @@ func TestPartSyncResnapshotAfterSourceRetirement(t *testing.T) {
 		handler.ServeHTTP(w, r)
 	}))
 	defer nextServer.Close()
-	result, err = receivePartSnapshot(context.Background(), nextServer.Client(), nextServer.URL, "", target, 2)
+	result, err = receiveCanonicalSnapshot(context.Background(), nextServer.Client(), nextServer.URL, "", target, 2)
 	if err != nil || result.Parts != 1 || result.Skipped != 2 || result.Bytes != 1<<20 {
 		t.Fatalf("resnapshot: %+v %v", result, err)
 	}

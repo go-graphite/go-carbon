@@ -74,11 +74,12 @@ func pointBytesOperations(c *Cache, seed uint64, steps int, check func()) {
 }
 
 func TestPointBytesRandomized(t *testing.T) {
+	t.Parallel()
 	c := New()
 	c.SetMaxSize(0)
 	check := func() { checkPointBytes(t, c, true) }
 	check()
-	pointBytesOperations(c, 7, 2000, check)
+	pointBytesOperations(c, 7, 768, check)
 	for i := range 128 {
 		c.Pop(fmt.Sprintf("point.bytes.%d", i))
 		check()

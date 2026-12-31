@@ -13,6 +13,10 @@ import (
 	"github.com/go-graphite/go-carbon/carbonserver"
 )
 
+// shutdownTestCleanupNotice replaces DumpStop's five-second input cleanup
+// notice in these tests.
+const shutdownTestCleanupNotice = 50 * time.Millisecond
+
 // Exercise the App lifecycle: testing CarbonserverListener.Stop alone misses
 // the SIGUSR2 path which exits the process as soon as DumpStop returns.
 func testShutdownWaitsForActiveRead(t *testing.T) {
@@ -23,27 +27,35 @@ func testShutdownWaitsForActiveRead(t *testing.T) {
 		slowInput bool
 	}{
 		{name: "Stop", hold: 100 * time.Millisecond},
-		// DumpStop has a five-second input timeout. Active reads must get the read
-		// server's own grace period, even when they exceed that input timeout.
-		{name: "DumpStop", dump: true, hold: 5500 * time.Millisecond},
-		{name: "DumpStopSlowInput", dump: true, hold: 5500 * time.Millisecond, slowInput: true},
+		// DumpStop waits shutdownTestCleanupNotice for input cleanup before it
+		// logs and keeps waiting (five seconds in production). Active reads
+		// must get the read server's own grace period beyond that notice.
+		{name: "DumpStop", dump: true, hold: 3 * shutdownTestCleanupNotice},
+		{name: "DumpStopSlowInput", dump: true, hold: 3 * shutdownTestCleanupNotice, slowInput: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			app, started, unblock, readDone := startBlockedShutdownRead(t)
-			releaseInputCleanup := func() {}
-			if tc.slowInput {
-				releaseInput := make(chan struct{})
-				var once sync.Once
-				releaseInputCleanup = func() { once.Do(func() { close(releaseInput) }) }
-				app.FlushTraces = func() { <-releaseInput }
-				t.Cleanup(releaseInputCleanup)
-			}
 			select {
 			case <-started:
+			case err := <-readDone:
+				t.Fatalf("read returned before reaching the handler: %v", err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("read did not start")
 			}
+			// Shutdown polls the state of a real TCP connection, so the test runs on
+			// the real clock with a short cleanup notice: under synctest the shutdown
+			// deadline could pass before the peer goroutine ran and leave cleanup blocked.
+			defer unblock()
+			var inputStarted chan struct{}
+			release := func() {}
+			if tc.slowInput {
+				inputStarted = make(chan struct{})
+				releaseInput := make(chan struct{})
+				app.FlushTraces = func() { close(inputStarted); <-releaseInput }
+				release = sync.OnceFunc(func() { close(releaseInput) })
+			}
+			defer release()
 			stopped := make(chan error, 1)
 			go func() {
 				if tc.dump {
@@ -53,14 +65,24 @@ func testShutdownWaitsForActiveRead(t *testing.T) {
 					stopped <- nil
 				}
 			}()
+			if inputStarted != nil {
+				select {
+				case <-inputStarted:
+				case err := <-stopped:
+					t.Fatalf("shutdown returned before blocked input cleanup: %v", err)
+				}
+			}
 			select {
 			case err := <-stopped:
-				unblock()
-				<-readDone
 				t.Fatalf("shutdown returned with an active read: %v", err)
 			case <-time.After(tc.hold):
 			}
-			releaseInputCleanup()
+			select {
+			case err := <-readDone:
+				t.Fatalf("read returned before release: %v", err)
+			default:
+			}
+			release()
 			unblock()
 			if err := <-readDone; err != nil {
 				t.Fatal(err)
@@ -83,7 +105,11 @@ func TestDumpStopServesReadsDuringInputCleanup(t *testing.T) {
 		return
 	}
 	app, started, unblock, readDone := startBlockedShutdownRead(t)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("read did not start")
+	}
 	inputStarted, releaseInput := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	release := func() { once.Do(func() { close(releaseInput) }) }
@@ -91,7 +117,13 @@ func TestDumpStopServesReadsDuringInputCleanup(t *testing.T) {
 	app.FlushTraces = func() { close(inputStarted); <-releaseInput }
 	stopped := make(chan error, 1)
 	go func() { stopped <- app.DumpStop() }()
-	<-inputStarted
+	select {
+	case <-inputStarted:
+	case err := <-stopped:
+		t.Fatalf("shutdown returned before blocked input cleanup: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("input cleanup did not start")
+	}
 	// A new read must still be accepted while unrelated input cleanup runs.
 	if err := readShutdownResponse("http://" + app.Config.Carbonserver.Listen + "/admin/info?scopes=quick"); err != nil {
 		t.Error(err)
@@ -101,14 +133,20 @@ func TestDumpStopServesReadsDuringInputCleanup(t *testing.T) {
 	if err := <-readDone; err != nil {
 		t.Error(err)
 	}
-	if err := <-stopped; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not finish after the read")
 	}
 }
 
 func startBlockedShutdownRead(t *testing.T) (*App, <-chan struct{}, func(), <-chan error) {
 	t.Helper()
 	app := New("")
+	app.inputCleanupNotice = shutdownTestCleanupNotice
 	app.Config = NewConfig()
 	app.Config.Dump.Enabled = true
 	app.Config.Dump.Path = t.TempDir()

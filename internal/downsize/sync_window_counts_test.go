@@ -8,7 +8,7 @@ import (
 
 func TestWindowPointCountsResumeAndUncertainty(t *testing.T) {
 	t.Parallel()
-	state := t.TempDir()
+	state := unsyncedStateDir(t)
 	path := filepath.Join(state, "copy.window-points.json")
 	before, after := int64(10), int64(17)
 	c, err := readWindowPointCount(path, windowPointCount{Before: &before})

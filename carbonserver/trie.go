@@ -310,19 +310,19 @@ type trieIndex struct {
 	qauMetrics       []points.Points
 	estimateSize     func(metric string) (logicalSize, physicalSize, dataPoints int64)
 	maxCreatesTicker *helper.ThrottleTicker
-	throttledCreates uint64
+	throttledCreates atomic.Uint64
 	throughputs      *throughputQuotaManager
 	quotaNodes       map[string]*dirMeta // owned by the index updater
-	resetFrequency   time.Duration
+	resetFrequency   atomic.Int64        // nanoseconds
 	logger           *zap.Logger
 }
 
 func (ti *trieIndex) setResetFrequency(f time.Duration) {
-	atomic.StoreInt64((*int64)(&ti.resetFrequency), int64(f))
+	ti.resetFrequency.Store(int64(f))
 }
 
 func (ti *trieIndex) getResetFrequency() time.Duration {
-	return time.Duration(atomic.LoadInt64((*int64)(&ti.resetFrequency)))
+	return time.Duration(ti.resetFrequency.Load())
 }
 
 // note: root and file leaf node has a nil c, mainly used in trieNode.fullPath
@@ -1467,7 +1467,7 @@ func (ti *trieIndex) countNodesMutable() (count, files, dirs, onec, onefc, onedc
 	return
 }
 
-func (listener *CarbonserverListener) expandGlobsTrie(query string) ([]string, []bool, []*trieNode, uint32, error) {
+func (listener *CarbonserverListener) triePatterns(query string) ([]string, error) {
 	query = strings.ReplaceAll(query, ".", "/")
 	globs := []string{query}
 
@@ -1487,8 +1487,17 @@ func (listener *CarbonserverListener) expandGlobsTrie(query string) ([]string, [
 		var err error
 		globs, err = listener.expandGlobBraces(globs)
 		if err != nil {
-			return nil, nil, nil, 0, err
+			return nil, err
 		}
+	}
+
+	return globs, nil
+}
+
+func (listener *CarbonserverListener) expandGlobsTrie(query string) ([]string, []bool, []*trieNode, uint32, error) {
+	globs, err := listener.triePatterns(query)
+	if err != nil {
+		return nil, nil, nil, 0, err
 	}
 
 	var fidx = listener.CurrentFileIndex()
@@ -1555,6 +1564,7 @@ type Quota struct {
 
 	DroppingPolicy   QuotaDroppingPolicy
 	StatMetricPrefix string
+	OverQuota        string
 }
 
 func (q *Quota) String() string {
@@ -1606,7 +1616,7 @@ func throughputFold(quota int64) int64 {
 }
 
 type paddedCounter struct {
-	n int64
+	n atomic.Int64
 	_ [120]byte // keep stripes on separate cache lines
 }
 
@@ -1620,7 +1630,7 @@ type throughputUsageDataPointsRecoder struct {
 // foldStripes moves all striped accounting into the enforced usage.
 func (r *throughputUsageDataPointsRecoder) foldStripes() {
 	for i := range r.stripes {
-		if n := atomic.SwapInt64(&r.stripes[i].n, 0); n != 0 {
+		if n := r.stripes[i].n.Swap(0); n != 0 {
 			atomic.AddInt64(&r.dataPoints, n)
 		}
 	}
@@ -1630,7 +1640,7 @@ func (r *throughputUsageDataPointsRecoder) foldStripes() {
 func (r *throughputUsageDataPointsRecoder) total() int64 {
 	n := atomic.LoadInt64(&r.dataPoints)
 	for i := range r.stripes {
-		n += atomic.LoadInt64(&r.stripes[i].n)
+		n += r.stripes[i].n.Load()
 	}
 	return n
 }
@@ -1676,11 +1686,11 @@ func (q *throughputUsagePerNamespace) dpRecorder() *throughputUsageDataPointsRec
 func (q *throughputUsagePerNamespace) increase(x int64, stripe uint64) {
 	recorder := q.dpRecorder()
 	counter := &recorder.stripes[stripe%throughputStripes].n
-	n := atomic.AddInt64(counter, x)
+	n := counter.Add(x)
 	// withinQuota never reads the usage of an unlimited namespace (fold 0),
 	// so only reports need its exact sum. A limited one folds in batches.
 	if fold := q.quotaInfos().fold; fold > 0 && n >= fold {
-		if n = atomic.SwapInt64(counter, 0); n != 0 {
+		if n = counter.Swap(0); n != 0 {
 			atomic.AddInt64(&recorder.dataPoints, n)
 		}
 	}
@@ -1824,7 +1834,7 @@ func (q *QuotaUsage) String() string {
 //
 // this method is not goroutine-safe.
 func (ti *trieIndex) applyQuotas(resetFrequency time.Duration, quotas ...*Quota) (*throughputQuotaManager, error) {
-	pending, depth, err := ti.resolveQuotas(quotas)
+	pending, _, err := ti.resolveQuotas(quotas)
 	if err != nil {
 		return nil, err
 	}
@@ -1854,6 +1864,7 @@ func (ti *trieIndex) applyQuotas(resetFrequency time.Duration, quotas ...*Quota)
 		}
 	}
 	ti.quotaNodes = make(map[string]*dirMeta, len(pending))
+	depth := 0
 	for path, change := range pending {
 		meta, _ := change.node.meta.Load().(*dirMeta)
 		if usage, ok := savedUsage[path]; ok {
@@ -1877,13 +1888,18 @@ func (ti *trieIndex) applyQuotas(resetFrequency time.Duration, quotas ...*Quota)
 		} else {
 			meta.update(change.quota)
 		}
-		ti.throughputs.store(path, newThroughputUsagePerNamespace(ti.root.gen, change.quota, meta.usage))
+		// Disabled throughput controls neither enforce nor emit throughput stats.
+		// Keep explicit throughput=max controls: they still report usage.
+		if change.quota.Throughput > 0 {
+			ti.throughputs.store(path, newThroughputUsagePerNamespace(ti.root.gen, change.quota, meta.usage))
+			depth = max(depth, strings.Count(path, "."))
+		}
 		ti.quotaNodes[path] = meta
 	}
 	// store retains the current throughput recorder for unchanged namespaces.
-	// Removed rules must stop enforcing immediately, even without a new scan.
+	// Removed or disabled controls must stop tracking immediately, even without a new scan.
 	ti.throughputs.entries.Range(func(k, _ interface{}) bool {
-		if _, exists := pending[k.(string)]; !exists {
+		if change, exists := pending[k.(string)]; !exists || change.quota.Throughput <= 0 {
 			ti.throughputs.entries.Delete(k)
 		}
 		return true
@@ -2304,7 +2320,7 @@ func (ti *trieIndex) maxCreatesThrottle() bool {
 	default:
 		break
 	}
-	atomic.AddUint64(&ti.throttledCreates, 1)
+	ti.throttledCreates.Add(1)
 	return true
 }
 func (ti *trieIndex) throughputThrottle(ps *points.Points) bool {
@@ -2554,6 +2570,10 @@ func (*trieIndex) metricName(node *trieNode, name string) string {
 	if quota, ok := node.meta.Load().(*dirMeta).quota.Load().(*Quota); ok && quota != nil {
 		prefix = quota.StatMetricPrefix
 	}
+	return quotaMetricName(prefix, name)
+}
+
+func quotaMetricName(prefix, name string) string {
 	name = strings.ReplaceAll(name, ".", "-")
 	// WHY: on linux, the maximum filename length is 255, keeping 5 here for
 	// file extension.

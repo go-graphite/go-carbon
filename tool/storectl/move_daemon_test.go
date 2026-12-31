@@ -331,7 +331,7 @@ func copyMoveWithKill(t *testing.T, snapshot moveSnapshot, target string) {
 	}
 	_ = cmd.Wait()
 	block.Store(false)
-	result, err := receivePartSnapshot(context.Background(), server.Client(), server.URL, "", target, 1)
+	result, err := receiveCanonicalSnapshot(context.Background(), server.Client(), server.URL, "", target, 1)
 	if err != nil || result.Skipped != 1 || verifiedRequests.Load() != 1 {
 		t.Fatalf("copy SIGKILL resume=%+v requests=%d err=%v", result, verifiedRequests.Load(), err)
 	}
@@ -439,7 +439,7 @@ func TestMoveOwnDaemonsDualWrite(t *testing.T) {
 	moveGet(t, a.addr.HTTP, "/snapshot", &snapshot)
 	target := t.TempDir()
 	copyMoveWithKill(t, snapshot, target)
-	moveAdopt(t, b.addr.HTTP, target)
+	adoptCanonicalMove(t, b.addr.HTTP, target)
 	var initial map[string]map[string]uint64
 	moveGet(t, b.addr.HTTP, "/read", &initial)
 	for i := 0; i < 10; i++ {
@@ -457,7 +457,7 @@ func TestMoveOwnDaemonsDualWrite(t *testing.T) {
 	moveGet(t, a.addr.HTTP, "/snapshot", &snapshot)
 	crashCopy := httptest.NewServer(partSnapshotHandler(snapshot.Directory, snapshot.Manifest, ""))
 	defer crashCopy.Close()
-	if _, err := receivePartSnapshot(ctx, crashCopy.Client(), crashCopy.URL, "", target, 1); err != nil {
+	if _, err := receiveCanonicalSnapshot(ctx, crashCopy.Client(), crashCopy.URL, "", target, 1); err != nil {
 		t.Fatal(err)
 	}
 	crashMoveID := movePrepare(t, b.addr.HTTP, target)
@@ -532,16 +532,16 @@ func TestMoveOwnDaemonsDualWrite(t *testing.T) {
 	moveGet(t, a.addr.HTTP, "/snapshot", &snapshot)
 	server2 := httptest.NewServer(partSnapshotHandler(snapshot.Directory, snapshot.Manifest, ""))
 	defer server2.Close()
-	copyResult, err := receivePartSnapshot(ctx, server2.Client(), server2.URL, "", target, 1)
+	copyResult, err := receiveCanonicalSnapshot(ctx, server2.Client(), server2.URL, "", target, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if copyResult.Skipped == 0 {
 		t.Fatal("incremental copy resent every verified part")
 	}
-	moveAdopt(t, b.addr.HTTP, target)
+	adoptCanonicalMove(t, b.addr.HTTP, target)
 	// Retry must skip the verified physical files, including after daemon death.
-	retry, err := receivePartSnapshot(ctx, server2.Client(), server2.URL, "", target, 1)
+	retry, err := receiveCanonicalSnapshot(ctx, server2.Client(), server2.URL, "", target, 1)
 	if err != nil || retry.Bytes != 0 || retry.Skipped != len(snapshot.Manifest.Parts) {
 		t.Fatalf("retry %+v %v", retry, err)
 	}
@@ -584,7 +584,7 @@ func movePrepare(t *testing.T, base, dir string) string {
 	}
 	return status.ID
 }
-func moveAdopt(t *testing.T, base, dir string) {
+func adoptCanonicalMove(t *testing.T, base, dir string) {
 	t.Helper()
 	id := movePrepare(t, base, dir)
 	var output bytes.Buffer

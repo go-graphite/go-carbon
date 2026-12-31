@@ -43,10 +43,17 @@ func smallBatchClassicSeed(t testing.TB, method store.AggregationMethod, xff flo
 func TestContinuationSmallBatchCoalescing(t *testing.T) {
 	for _, method := range []store.AggregationMethod{store.Average, store.Sum, store.Min, store.Max, store.Last, store.First} {
 		for _, xff := range []float32{0, .5, 1} {
+			var m store.Metadata
+			var seed mapContinuationIO
+			var seedTime int64
 			for _, reuse := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%d/%g/reuse=%t", method, xff, reuse), func(t *testing.T) {
-					m, seed, base := smallBatchClassicSeed(t, method, xff)
-					plain, buffered := copyIO(seed), copyIO(seed)
+					if seed == nil {
+						m, seed, seedTime = smallBatchClassicSeed(t, method, xff)
+					}
+					base := seedTime
+					plain := &indexedIntegrityIO{countingIO: copyIO(seed)}
+					buffered := &indexedIntegrityIO{countingIO: copyIO(seed)}
 					codec := &ContinuationCodec{ReuseBlockKeys: reuse}
 					bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000012, 0x3ff0000000000001}
 					for round := range 20 {

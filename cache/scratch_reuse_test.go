@@ -69,8 +69,11 @@ func scratchArray(c *Cache) *queueItem {
 
 func TestMakeQueueReusesScratchWithoutStaleEntries(t *testing.T) {
 	t.Parallel()
-	const universe = 3000
-	var names [universe]string
+	universe, rounds := 1800, 12
+	if testing.Short() {
+		universe, rounds = 1200, 4 // The 10% shrink remains above the 1024-slot floor.
+	}
+	names := make([]string, universe)
 	for i := range names {
 		names[i] = fmt.Sprintf("scratch.metric.%04d", i)
 	}
@@ -93,43 +96,36 @@ func TestMakeQueueReusesScratchWithoutStaleEntries(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			for i := 0; i < universe; i++ {
-				for j := 0; j <= i%5; j++ {
-					c.AddPoint([]byte(name(i)), float64(j), int64(1000+i%7+j))
+			populate := func() {
+				for i, metric := range names {
+					for j := 0; j <= i%5; j++ {
+						c.AddPoint([]byte(metric), float64(j), int64(1000+i%7+j))
+					}
 				}
 			}
+			populate()
 
-			// Rebuild under concurrent AddPoint, Pop and in-flight writes.
-			stop := make(chan struct{})
+			// Start mutation and rebuilding together. Bound the work so a
+			// delayed rebuild cannot make writers run arbitrarily far ahead.
+			start := make(chan struct{})
 			var wg sync.WaitGroup
-			for w := 0; w < 4; w++ {
-				wg.Add(1)
-				go func(seed uint64) {
-					defer wg.Done()
-					rng := rand.New(rand.NewPCG(seed, 1))
+			defer wg.Wait()
+			for w := range 4 {
+				wg.Go(func() {
+					<-start
+					rng := rand.New(rand.NewPCG(uint64(w), 1))
 					buf := make([]byte, 0, 32)
-					for i := 0; ; i++ {
-						select {
-						case <-stop:
-							return
-						default:
-						}
+					for i := range universe {
 						buf = append(buf[:0], name(rng.IntN(universe))...)
 						c.AddPoint(buf, float64(i), int64(1000+i%11))
 					}
-				}(uint64(w))
+				})
 			}
-			for w := 0; w < 2; w++ {
-				wg.Add(1)
-				go func(seed uint64) {
-					defer wg.Done()
-					rng := rand.New(rand.NewPCG(seed, 2))
-					for {
-						select {
-						case <-stop:
-							return
-						default:
-						}
+			for w := range 2 {
+				wg.Go(func() {
+					<-start
+					rng := rand.New(rand.NewPCG(uint64(10+w), 2))
+					for range universe {
 						metric := name(rng.IntN(universe))
 						if rng.IntN(2) == 0 {
 							c.Pop(metric)
@@ -137,22 +133,24 @@ func TestMakeQueueReusesScratchWithoutStaleEntries(t *testing.T) {
 							c.Confirm(p)
 						}
 					}
-				}(uint64(10 + w))
+				})
 			}
-			seen := make(map[string]bool, universe)
-			for round := 0; round < 40; round++ {
+			seen := make(map[string]int, len(names))
+			for _, metric := range names {
+				seen[metric] = 0
+			}
+			close(start)
+			for round := 1; round <= rounds; round++ {
 				q, _ := c.makeQueueAt(time.Now())
-				clear(seen)
 				for len(q) > 0 {
 					metric := <-q
-					var i int
-					if _, err := fmt.Sscanf(metric, "scratch.metric.%04d", &i); err != nil || i < 0 || i >= universe || metric != name(i) || seen[metric] {
+					last, known := seen[metric]
+					if !known || last == round {
 						t.Fatalf("round %d: stale, foreign or duplicate entry %q", round, metric)
 					}
-					seen[metric] = true
+					seen[metric] = round
 				}
 			}
-			close(stop)
 			wg.Wait()
 			requireCleanScratch(t, c)
 
@@ -189,9 +187,7 @@ func TestMakeQueueReusesScratchWithoutStaleEntries(t *testing.T) {
 
 			// Leave a known population for the shrink checks: concurrent pops
 			// may otherwise remove every metric that the final drain keeps.
-			for i := 0; i < universe; i++ {
-				c.AddPoint([]byte(name(i)), 1, 1000)
-			}
+			populate()
 
 			// Start from an exact-size buffer; shrinking by a tenth reuses it.
 			c.queueScratch.Store(nil)
@@ -248,21 +244,26 @@ func TestAddPointReservesPoppedLengthWithoutChangingAccounting(t *testing.T) {
 	c.Pop(string(name))
 
 	// cycle returns the compact length of n points.
-	cycle := func(n int) int {
-		for j := 0; j < n; j++ {
-			c.AddPoint(name, float64(j), int64(j))
+	cycle := func(data []points.Point) int {
+		for _, p := range data {
+			c.AddPoint(name, p.Value, p.Timestamp)
 		}
 		size := len(cachedItem(c, string(name)).compact.buf)
 		p, ok := c.PopNotConfirmed(string(name))
-		if !ok || len(p.Data) != n {
-			t.Fatalf("popped %v, want %d points", p, n)
+		if !ok || len(p.Data) != len(data) {
+			t.Fatalf("popped %v, want %d points", p, len(data))
 		}
 		c.Confirm(p)
 		return size
 	}
-	var size int
-	for i := 0; i < 1000; i++ {
-		size = cycle(100)
+	var regular [100]points.Point
+	for j := range regular {
+		regular[j] = points.Point{Value: float64(j), Timestamp: int64(j)}
+	}
+	size := cycle(regular[:])
+	// Each writeout above the hint raises it a quarter byte.
+	for i := 1; i < size*4; i++ {
+		cycle(regular[:])
 	}
 	if shard.bytesHint() != size || size <= minBytesHint {
 		t.Fatalf("hint %d after %d-byte writeouts", shard.bytesHint(), size)
@@ -287,14 +288,24 @@ func TestAddPointReservesPoppedLengthWithoutChangingAccounting(t *testing.T) {
 		t.Fatalf("popped %d points, size %d, metrics %d", len(p.Data), c.Size(), c.Len())
 	}
 
-	for i := 0; i < 2000; i++ {
-		cycle(2000)
+	// Irregular values and timestamps exceed the hint ceiling in a small batch.
+	var wide [64]points.Point
+	rng := rand.New(rand.NewPCG(1, 2))
+	for j := range wide {
+		wide[j] = points.Point{Value: rng.Float64(), Timestamp: int64(rng.Uint64())}
 	}
-	if shard.bytesHint() != maxBytesHint {
-		t.Fatalf("hint %d not bounded by %d", shard.bytesHint(), maxBytesHint)
+	if n := cycle(wide[:]); n <= maxBytesHint {
+		t.Fatalf("wide batch encoded to %d bytes, need more than %d", n, maxBytesHint)
 	}
-	for i := 0; i < 2000; i++ {
-		cycle(1)
+	for i := shard.bytesQuarters; i <= 4*maxBytesHint; i++ {
+		cycle(wide[:])
+	}
+	if shard.bytesQuarters != 4*maxBytesHint {
+		t.Fatalf("hint %d quarter bytes, want %d", shard.bytesQuarters, 4*maxBytesHint)
+	}
+	// A shorter writeout reduces the estimate by three quarter bytes.
+	for range (4*maxBytesHint)/3 + 1 {
+		cycle(regular[:1])
 	}
 	if shard.bytesHint() != minBytesHint {
 		t.Fatalf("hint %d after 1-point writeouts", shard.bytesHint())
@@ -303,9 +314,9 @@ func TestAddPointReservesPoppedLengthWithoutChangingAccounting(t *testing.T) {
 	// it up, so a mostly short mix keeps one-point items at the minimum.
 	for i := 0; i < 400; i++ {
 		if i%10 < 7 {
-			cycle(1)
+			cycle(regular[:1])
 		} else {
-			cycle(8)
+			cycle(regular[:8])
 		}
 		if shard.bytesHint() > minBytesHint {
 			t.Fatalf("hint %d for a 70%% one-point mix", shard.bytesHint())

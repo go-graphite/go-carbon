@@ -29,7 +29,7 @@ func TestStoreInputRetentionExpiresAndExits(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 		defer cancel()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStoreInputRetentionExpiresAndExits$", "-test.v")
-		cmd.Env = append(os.Environ(), childEnv+"=1")
+		cmd.Env = append(os.Environ(), childEnv+"=1", testRaceExitEnv())
 		// A hung child dumps its goroutines instead of dying silently, so a
 		// timeout shows where it waits.
 		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGQUIT) }

@@ -35,12 +35,7 @@ func TestStoreCopyReadLoadBenchmark(t *testing.T) {
 	cfg.InputLog.Enabled = true
 	cfg.InputLog.Path = filepath.Join(filepath.Dir(path), "input-log")
 	cfg.InputLog.SegmentSize = 16 << 20
-	listen, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Carbonserver.Listen = listen.Addr().String()
-	listen.Close()
+	cfg.Carbonserver.Listen = "127.0.0.1:0"
 	cfg.Carbonserver.TrieIndex = true
 	cfg.Carbonserver.TrigramIndex = false
 	cfg.Carbonserver.ConcurrentIndex = true
@@ -55,6 +50,7 @@ func TestStoreCopyReadLoadBenchmark(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer app.Stop()
+	readAddr := app.Carbonserver.HTTPListener().Addr().String()
 	app.Carbonserver.WaitForWarmup()
 	waitCopy(t, func() bool { return app.Carbonserver.CurrentFileIndex() != nil })
 	client := &storecopy.Client{URL: "http://" + cfg.Buckyd.Bind}
@@ -107,7 +103,7 @@ func TestStoreCopyReadLoadBenchmark(t *testing.T) {
 						seed ^= seed << 17
 						name := fmt.Sprintf("synthetic.production.cluster.service.%08d.cpu.usage", seed%1000000)
 						now := time.Now().Unix()
-						request, err := http.NewRequestWithContext(readCtx, http.MethodGet, fmt.Sprintf("http://%s/render/?target=%s&from=%d&until=%d&format=json", cfg.Carbonserver.Listen, name, now-3600, now), nil)
+						request, err := http.NewRequestWithContext(readCtx, http.MethodGet, fmt.Sprintf("http://%s/render/?target=%s&from=%d&until=%d&format=json", readAddr, name, now-3600, now), nil)
 						if err != nil {
 							failed.Add(1)
 							continue

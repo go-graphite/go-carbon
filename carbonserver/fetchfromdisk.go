@@ -126,7 +126,7 @@ func (listener *CarbonserverListener) fetchClassicFromDisk(ctx context.Context, 
 	)
 
 	retentions := w.Retentions()
-	now := int32(time.Now().Unix())
+	now := int32(whisper.Now().Unix())
 	diff := now - fromTime
 	var bestStep int32 = -1
 	for _, retention := range retentions {

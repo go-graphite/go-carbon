@@ -2,6 +2,7 @@ package carbonserver
 
 import (
 	"bytes"
+	"encoding/json"
 	"math"
 	"math/rand/v2"
 	"testing"
@@ -28,8 +29,18 @@ func TestRenderJSONMatchesProtobufOracle(t *testing.T) {
 		if (werr == nil) != (gerr == nil) {
 			t.Fatalf("case %d: error mismatch: got %v, want %v", i, gerr, werr)
 		}
-		if werr == nil && !bytes.Equal(got, want) {
-			t.Fatalf("case %d: JSON wire differs: got length %d, want %d", i, len(got), len(want))
+		if werr != nil {
+			continue
+		}
+		var gotCompact, wantCompact bytes.Buffer
+		if err := json.Compact(&gotCompact, got); err != nil {
+			t.Fatalf("case %d: invalid render JSON: %v", i, err)
+		}
+		if err := json.Compact(&wantCompact, want); err != nil {
+			t.Fatalf("case %d: invalid protobuf JSON: %v", i, err)
+		}
+		if !bytes.Equal(gotCompact.Bytes(), wantCompact.Bytes()) {
+			t.Fatalf("case %d: JSON content differs: got compact length %d, want %d", i, gotCompact.Len(), wantCompact.Len())
 		}
 	}
 }

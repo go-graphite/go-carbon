@@ -57,6 +57,7 @@ func TestMetricStoreIndexUpdateErrorClassification(t *testing.T) {
 }
 
 func TestMappedMetricStoreIndexShutdownCancellation(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir(), store.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -99,6 +100,7 @@ func TestMappedMetricStoreIndexShutdownCancellation(t *testing.T) {
 }
 
 func TestMetricStoreIndexUpdateLogsIOFailure(t *testing.T) {
+	t.Parallel()
 	db, err := store.Open(t.TempDir(), store.Options{})
 	if err != nil {
 		t.Fatal(err)

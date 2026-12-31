@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -16,41 +19,73 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
+const tailClassicBase = int64(1794000000)
+
+type classicTailSeed struct {
+	metadata store.Metadata
+	data     mapContinuationIO
+}
+
+type classicTailPolicy struct {
+	method store.AggregationMethod
+	xff    float32
+}
+
+var classicTailSeeds sync.Map // classicTailPolicy -> func() (classicTailSeed, error)
+
 func tailClassicSeed(t testing.TB, method store.AggregationMethod, xff float32) (store.Metadata, mapContinuationIO, int64) {
 	t.Helper()
-	const base = int64(1794000000)
+	build := func() (classicTailSeed, error) { return buildTailClassicSeed(method, xff) }
+	if _, ok := t.(*testing.T); ok {
+		// Update paths replace values rather than editing them in place,
+		// so a separate map per test isolates writes to the shared seed.
+		cached, _ := classicTailSeeds.LoadOrStore(classicTailPolicy{method: method, xff: xff}, sync.OnceValues(build))
+		build = cached.(func() (classicTailSeed, error))
+	}
+	seed, err := build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed.metadata.Retentions = slices.Clone(seed.metadata.Retentions)
+	return seed.metadata, maps.Clone(seed.data), tailClassicBase
+}
+
+func buildTailClassicSeed(method store.AggregationMethod, xff float32) (classicTailSeed, error) {
 	m := store.Metadata{MetricConfig: store.MetricConfig{Name: "tail.hot", Retentions: []store.Retention{{Step: 60, Count: 20160}, {Step: 300, Count: 17280}, {Step: 3600, Count: 17520}}, AggregationMethod: method, XFilesFactor: xff}}
 	kv := mapContinuationIO{}
-	clock := func() time.Time { return time.Unix(base, 0) }
+	clock := func() time.Time { return time.Unix(tailClassicBase, 0) }
 	fs := newContinuationFiles(kv, false).withClock(clock)
 	options := continuationOptions(fs, clock)
 	options.Compressed = false // classic main files, including resize survivors
 	w, err := whisper.CreateWithOptions(fs.main(), whisper.MustParseRetentionDefs("1m:14d,5m:60d,1h:2y"), whisper.AggregationMethod(method), xff, options)
 	if err != nil {
-		t.Fatal(err)
+		return classicTailSeed{}, err
 	}
-	var history []*whisper.TimeSeriesPoint
-	for ts := base - 8*86400; ts < base; ts += 60 {
+	history := make([]*whisper.TimeSeriesPoint, 0, 8*1440)
+	for ts := tailClassicBase - 8*86400; ts < tailClassicBase; ts += 60 {
 		if ts%19 == 0 {
 			continue
 		} // sparse historical slots
 		history = append(history, &whisper.TimeSeriesPoint{Time: int(ts), Value: float64(ts%997) + .1})
 	}
 	if err := errors.Join(w.UpdateMany(history), w.Close(), fs.flush()); err != nil {
-		t.Fatal(err)
+		return classicTailSeed{}, err
 	}
-	return m, kv, base
+	return classicTailSeed{metadata: m, data: kv}, nil
 }
 
 // Compare every persisted byte against the previous update path, rather than
 // treating NaNs or signed zeros as equivalent. Both coalesced and write-through
 // batches cross circular slots, late corrections and maintenance boundaries.
 func TestContinuationTailReadReuseParity(t *testing.T) {
+	t.Parallel()
 	for _, method := range []store.AggregationMethod{store.Average, store.Sum, store.Min, store.Max, store.Last, store.First} {
 		for _, xff := range []float32{0, .5, 1} {
 			t.Run(fmt.Sprintf("%d/%g", method, xff), func(t *testing.T) {
+				t.Parallel()
 				m, seed, base := tailClassicSeed(t, method, xff)
-				plain, cached := copyIO(seed), copyIO(seed)
+				plain := &indexedIntegrityIO{countingIO: copyIO(seed)}
+				cached := &indexedIntegrityIO{countingIO: copyIO(seed)}
 				codecs := []*ContinuationCodec{{keepTailReads: true}, {}}
 				bits := []uint64{0, 1 << 63, 1, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000012, 0x7ff0000000000001, 0x3ff0000000000001}
 				for round := range 60 {
@@ -65,7 +100,7 @@ func TestContinuationTailReadReuseParity(t *testing.T) {
 					}
 					clock := func() time.Time { return time.Unix(base+1, 0) }
 					maintenance := &store.ContinuationMaintenance{MinPoints: 1, Allow: func() bool { return round%11 == 0 }}
-					for side, kv := range []*countingIO{plain, cached} {
+					for side, kv := range []*indexedIntegrityIO{plain, cached} {
 						if err := codecs[side].Update(context.Background(), kv, m, input, -1, clock, maintenance); err != nil {
 							t.Fatalf("round %d: %v", round, err)
 						}
@@ -165,7 +200,7 @@ func newTailReadFixture(t testing.TB, keep bool) *tailReadFixture {
 	f.options = store.Options{ExactBlocks: true, Continuation: codec, TimeBuckets: true,
 		Now: func() time.Time { return f.now }, SyncInterval: time.Hour, CacheSize: 8 << 20, MetadataCacheSize: 8 << 20,
 		MemTableSize: 1 << 20, LBaseMaxBytes: 4 << 20, TargetFileSize: 64 << 10, BloomFilterBits: 10}
-	db, err := openTestStore(f.dir, f.options)
+	db, err := openMemoryTestStore(t, f.dir, f.options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +251,11 @@ func newTailReadFixture(t testing.TB, keep bool) *tailReadFixture {
 		keys = append(keys, store.RelayoutKV{Key: []byte(key), Value: value})
 	}
 	sort.Slice(keys, func(i, j int) bool { return bytes.Compare(keys[i].Key, keys[j].Key) < 0 })
-	for i := range 16 {
+	hotMetrics := 4
+	if _, ok := t.(*testing.B); ok {
+		hotMetrics = 16
+	}
+	for i := range hotMetrics {
 		cfg := m.MetricConfig
 		cfg.Name = fmt.Sprintf("tail.hot.%02d", i)
 		if _, err := db.ImportTransfer(ctx, []store.TransferMetric{{Config: cfg, Version: store.TransferVersion{Name: cfg.Name}, Continuation: true, Keys: keys}}); err != nil {
@@ -259,6 +298,7 @@ func (f *tailReadFixture) update(t testing.TB, i int) {
 }
 
 func TestContinuationTailReadStoreParity(t *testing.T) {
+	t.Parallel()
 	plain, cached := newTailReadFixture(t, true), newTailReadFixture(t, false)
 	tailReadStoreParity(t, plain, cached)
 }
@@ -277,7 +317,7 @@ func tailReadStoreParity(t *testing.T, plain, cached *tailReadFixture) [2]uint64
 					t.Fatal(err)
 				}
 				var err error
-				f.db, err = openTestStore(f.dir, f.options)
+				f.db, err = openMemoryTestStore(t, f.dir, f.options)
 				if err != nil {
 					t.Fatal(err)
 				}

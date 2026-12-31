@@ -12,6 +12,7 @@ import (
 )
 
 func TestExpirationBatchCrashRecovery(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"lost", "synced", "flushed", "recreated", "periodic"} {
 		t.Run(action, func(t *testing.T) {
 			pebbleSynctest(t, func(t *testing.T) {

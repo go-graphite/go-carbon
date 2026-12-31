@@ -58,6 +58,8 @@ WHISPER_VENDOR_TESTS := \
 # Regenerate dependencies and reapply the documented local dependency fixes.
 vendor:
 	$(GO) mod vendor
+	pebble_source="$$($(GO) list -mod=mod -m -f '{{with .Replace}}{{.Dir}}{{end}}' github.com/cockroachdb/pebble)"; \
+	cp "$$pebble_source/get_range_bound_test.go" vendor/github.com/cockroachdb/pebble/
 	whisper_version=$$($(GO) list -m -f '{{.Version}}' github.com/go-graphite/go-whisper); \
 	whisper_source="$$($(GO) env GOMODCACHE)/github.com/go-graphite/go-whisper@$$whisper_version"; \
 	for whisper_test in $(WHISPER_VENDOR_TESTS); do \
@@ -65,13 +67,12 @@ vendor:
 	done
 	patch --batch --fuzz=0 -p1 < patches/whisper-oracle-fixtures.patch
 	patch --batch --fuzz=0 -p1 < patches/vellum-builder-reuse.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-async-wal-rotation.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-explicit-cache-shards.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-range-delete-cache.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-provider-dir-sync.patch
 	patch --batch --fuzz=0 -p1 < patches/protobuf-json-stable-spacing.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-integration-delta.patch
-	patch --batch --fuzz=0 -p1 < patches/pebble-visible-sequence.patch
+
+GOLANGCI_LINT ?= golangci-lint
+.PHONY: lint
+lint:
+	$(GOLANGCI_LINT) run --max-same-issues=0
 
 run-test:
 	./test/run-tests.sh $(GO) $(COMMAND)
@@ -80,6 +81,19 @@ test:
 	make run-test COMMAND="test -timeout $(TEST_TIMEOUT)"
 	make run-test COMMAND="vet"
 	make run-test COMMAND="test -race -timeout $(TEST_TIMEOUT)"
+
+.PHONY: prom-release-smoke
+# Pass the artifact directory as a test argument so each invocation runs the
+# supplied executables even if their contents changed at the same path.
+prom-release-smoke:
+	set -eu; \
+	if [[ -z "$${PROM_RELEASE_SMOKE_BIN_DIR:-}" ]]; then \
+		PROM_RELEASE_SMOKE_BIN_DIR=$$(mktemp -d "$${TMPDIR:-/tmp}/go-carbon-prom-smoke.XXXXXXXX"); \
+		trap 'rm -rf -- "$$PROM_RELEASE_SMOKE_BIN_DIR"' EXIT; \
+		$(GO) build -o "$$PROM_RELEASE_SMOKE_BIN_DIR/" ./cmd/promruler ./cmd/promalertmanager; \
+	fi; \
+	bins=$$(cd -- "$$PROM_RELEASE_SMOKE_BIN_DIR" && pwd); \
+	$(GO) test -v -timeout 15s -run '^TestPromReleaseSmoke$$' ./cmd/promruler -args -prom-release-smoke-bin-dir "$$bins"
 
 .PHONY: test-storage bench-storage test-storage-clean bench-storage-clean
 STORAGE_TMP_ROOT = $(if $(TMPDIR),$(TMPDIR),/tmp)/go-carbon-storage

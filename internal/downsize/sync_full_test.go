@@ -15,7 +15,6 @@ import (
 // Point-only full-history path: the fixture compares complete ordered
 // verdicts against the current policy, including schema mismatch residuals.
 func (s *syncer) checkFullReference(ctx context.Context, row *syncRow, names []string, schemas map[string][]syncArchive) error {
-	const now = syncTestNow
 	groups := map[string][]string{}
 	keyed := map[string][]syncArchive{}
 	for _, n := range names {
@@ -31,7 +30,7 @@ func (s *syncer) checkFullReference(ctx context.Context, row *syncRow, names []s
 	for _, key := range keys {
 		group := groups[key]
 		for _, a := range keyed[key] {
-			from, until := syncWindow(now, a, s.o.settle)
+			from, until := syncWindow(syncTestNow, a, s.o.settle)
 			if from >= until {
 				continue
 			}

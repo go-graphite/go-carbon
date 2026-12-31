@@ -16,7 +16,7 @@ func TestContinuationMutationProofUnalignedRollupScope(t *testing.T) {
 	clock := func() time.Time { return time.Unix(now, 0) }
 	open := func() *store.Store {
 		t.Helper()
-		s, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}, Now: clock})
+		s, err := openMemoryTestStore(t, t.TempDir(), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}, Now: clock})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -102,7 +102,7 @@ func TestContinuationMutationProofWideClassicScope(t *testing.T) {
 	clock := func() time.Time { return time.Unix(now, 0) }
 	r := store.Retention{Step: 60, Count: 120}
 	kv, m := absoluteClassicImage(t, []store.Retention{r}, [][]store.Point{{{Timestamp: now - 120, Value: 1}}})
-	s, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, Now: clock})
+	s, err := openMemoryTestStore(t, t.TempDir(), store.Options{ExactBlocks: true, Continuation: &ContinuationCodec{}, Now: clock})
 	if err != nil {
 		t.Fatal(err)
 	}

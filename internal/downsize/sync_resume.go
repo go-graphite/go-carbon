@@ -59,10 +59,19 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 	overrides := map[string]string{}
 	for name := range c.explicit {
 		switch name {
-		case "resume":
-		case "timeout", "streams", "rate", "carbonapi-url", "period", "gap-ledger-complete", "ready-block", "gapfill-window", "source", "from", "to", "ring", "window", "names":
+		case "resume", "retry-window-selections", "retry-quarantine":
+		// Batch caps change only how names are grouped into pulls, never which
+		// names or windows are copied: receipts are exact name sets and ranges.
+		case "max-batch-bytes", "max-batch-names":
+			overrides[name] = flags.Lookup(name).Value.String()
+		case "no-release-proofs", "target-health", "target-health-high", "target-health-low", "max-rounds", "rescan-all", "timeout", "streams", "copy-engine", "rate", "cache-threshold", "ready", "carbonapi-url", "period", "gap-ledger-complete", "ready-block", "gapfill-window", "source", "from", "to", "ring", "window", "names":
 			overrides[name] = flags.Lookup(name).Value.String()
 		default:
+			// A service can add --resume to its original ExecStart. A repeated
+			// fixed flag is an assertion, not a configuration override.
+			if value, ok := saved.Flags[name]; ok && value == flags.Lookup(name).Value.String() {
+				continue
+			}
 			return fmt.Errorf("--resume uses saved configuration: --%s cannot change scope or configuration; operational and READY inputs may override it; donor/target/ring/names/window changes select a preserved child scope", name)
 		}
 	}
@@ -74,6 +83,14 @@ func (c *syncCommand) restoreConfig(flags *flag.FlagSet, resume string) error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		if name == "no-ready" {
+			// Removed flag. States saved by older binaries keep their mode:
+			// no-ready=true is the new default, false meant READY was on.
+			if saved.Flags[name] != "true" {
+				_ = flags.Lookup("ready").Value.Set("true")
+			}
+			continue
+		}
 		f := flags.Lookup(name)
 		if f == nil {
 			return fmt.Errorf("saved config contains unsupported flag --%s", name)
@@ -131,18 +148,27 @@ func (c *syncCommand) captureConfig(flags *flag.FlagSet) {
 	}
 	flags.VisitAll(func(f *flag.Flag) {
 		switch f.Name {
-		case "resume", "from", "allow-fresh-start":
+		// copy-engine is chosen per invocation and never saved, so a state
+		// written by this build still resumes with older builds.
+		case "resume", "from", "allow-fresh-start", "copy-engine", "retry-window-selections", "retry-quarantine":
 			return
 		}
 		c.config.Flags[f.Name] = f.Value.String()
 	})
 	for name, explicit := range c.explicit {
-		if name != "resume" && name != "allow-fresh-start" {
+		if name != "resume" && name != "allow-fresh-start" && name != "copy-engine" && name != "retry-window-selections" && name != "retry-quarantine" {
 			c.config.Explicit[name] = explicit
 		}
 	}
 	// source/to are normalized by parseSyncCommand; --from shares source storage.
 	c.config.Flags["source"] = (*originList)(&c.copy.froms).String()
+	// Saved only when set: states without it still resume with older builds.
+	if c.config.Flags["changed-since"] == "" {
+		delete(c.config.Flags, "changed-since")
+	}
+	if !c.ready.proofOnly {
+		delete(c.config.Flags, "ready-proof-only")
+	}
 }
 
 func (c *syncCommand) saveConfig() error {
@@ -195,7 +221,9 @@ func (c *syncCommand) saveConfig() error {
 		case "names":
 			c.sync.namesFile, c.copy.names = dest, dest
 		case "ready-block":
-			c.ready.proofBlock = dest
+			if !c.ready.proofOnly {
+				c.ready.proofBlock = dest
+			}
 		}
 	}
 	if c.config.CopyState != "" {
@@ -232,7 +260,7 @@ func atomicSyncConfigFrom(path string, data io.Reader) error {
 	}
 	defer os.Remove(f.Name())
 	if _, err = io.Copy(f, data); err == nil {
-		err = f.Sync()
+		err = syncStateFile(f)
 	}
 	closeErr := f.Close()
 	if err != nil {
@@ -249,7 +277,7 @@ func atomicSyncConfigFrom(path string, data io.Reader) error {
 		return err
 	}
 	defer dir.Close()
-	return dir.Sync()
+	return syncStateFile(dir)
 }
 
 // Check legacy argv against its durable scope before adopting it as config.

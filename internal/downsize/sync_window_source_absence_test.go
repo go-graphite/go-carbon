@@ -64,7 +64,7 @@ func TestSyncWindowRetrySourceAbsentWithUnrelatedPeerHistory(t *testing.T) {
 			w := syncRange{From: syncTestNow - 600, Until: syncTestNow - 120}
 			b.store(syncD2).archives["old.metric"] = []syncArchive{{Step: 60, Points: 10000}}
 			b.store(syncD2).points["old.metric"] = map[int64]map[int64]float64{60: {w.From - 86400: 42}}
-			path := t.TempDir()
+			path := unsyncedStateDir(t)
 			j, err := openSyncJournal(filepath.Join(path, "sync.jsonl"), "source-absent")
 			if err != nil {
 				t.Fatal(err)
@@ -79,16 +79,16 @@ func TestSyncWindowRetrySourceAbsentWithUnrelatedPeerHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			resolved := s.resolvedWindowSelections()[syncWindowSelectionKey{1, syncD1}]["old.metric"]
-			if resolved != (tc == "absent") {
+			if resolved != (tc == "absent" || tc == "activity" || tc == "metadata") {
 				t.Fatalf("resolved=%v residual=%v", resolved, s.sum.residual)
 			}
 			if len(b.copies) != 0 {
 				t.Fatal("copied unrelated history", b.copies)
 			}
-			if tc == "absent" && len(s.sum.residual) != 0 {
+			if (tc == "absent" || tc == "activity" || tc == "metadata") && len(s.sum.residual) != 0 {
 				t.Fatal(s.sum.residual)
 			}
-			if tc != "absent" && len(s.sum.residual) != 1 {
+			if (tc != "absent" && tc != "activity" && tc != "metadata") && len(s.sum.residual) != 1 {
 				t.Fatal("lost unresolved source", s.sum.residual)
 			}
 		})

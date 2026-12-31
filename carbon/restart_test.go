@@ -238,6 +238,9 @@ func TestRestartKindCleanAndStaleRecord(t *testing.T) {
 // A start after a crash finds no handoff record but replays the input log:
 // it counts as a replay, and its gaps run from the log's last write.
 func TestRestartKindReplayAfterCrash(t *testing.T) {
+	if isolatedTestProcess(t) {
+		return
+	}
 	root := t.TempDir()
 	config := restartTestConfig(t, root)
 	first := startRestored(t, config)

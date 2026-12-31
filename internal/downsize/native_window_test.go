@@ -118,7 +118,7 @@ func TestNativeWindowParsingAndPlanBinding(t *testing.T) {
 
 func TestNativeWindowCommittedPlan(t *testing.T) {
 	t.Parallel()
-	root := t.TempDir()
+	root := unsyncedStateDir(t)
 	names := filepath.Join(root, "names.txt")
 	if err := os.WriteFile(names, []byte("window.plan\n"), 0600); err != nil {
 		t.Fatal(err)

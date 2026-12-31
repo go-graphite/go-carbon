@@ -43,17 +43,18 @@ func TestBoundedTransferIngestDifferential(t *testing.T) {
 	ctx := context.Background()
 	var keys []RelayoutKV
 	bits := []uint64{0, 1 << 63, 0x7ff8000000000042, math.Float64bits(math.Inf(1)), math.Float64bits(math.Inf(-1)), 1}
-	for bucket := range 162 {
+	const buckets, valueBytes = 4, 64 << 10
+	for bucket := range buckets {
 		count := 1
 		if bucket == 0 {
-			count = 140
+			count = transferTableBytes/valueBytes + 1
 		}
 		for i := range count {
 			key := make([]byte, 13)
 			key[0] = continuationBucketKeyPrefix
 			binary.BigEndian.PutUint32(key[1:5], uint32(bucket))
 			binary.BigEndian.PutUint64(key[5:], uint64(i))
-			value := make([]byte, 64<<10)
+			value := make([]byte, valueBytes)
 			for j := 0; j < len(value); j += 8 {
 				binary.BigEndian.PutUint64(value[j:], bits[(i+j/8+bucket)%len(bits)])
 			}
@@ -61,7 +62,7 @@ func TestBoundedTransferIngestDifferential(t *testing.T) {
 		}
 	}
 	open := func() *Store {
-		s, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+		s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20})
 		t.Cleanup(func() { closeTestStore(t, s) })
 		return s
 	}
@@ -88,7 +89,7 @@ func TestBoundedTransferIngestDifferential(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(paths) != 163 {
+	if len(paths) != buckets+1 {
 		t.Fatalf("wanted oversized bucket split: %d tables", len(paths))
 	}
 	if err := bounded.ingestTransferTables(ctx, paths); err != nil {

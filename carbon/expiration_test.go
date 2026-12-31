@@ -10,6 +10,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/persister"
@@ -18,9 +19,17 @@ import (
 
 func expirationTestDB(t *testing.T, now *time.Time) *store.Store {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "store"), store.Options{
+	// Policy tests exercise the real store without depending on disk durability.
+	return openExpirationTestDB(t, vfs.NewMem(), "store", now)
+}
+
+func openExpirationTestDB(t *testing.T, fs vfs.FS, path string, now *time.Time) *store.Store {
+	t.Helper()
+	opts := store.Options{
 		Now: func() time.Time { return *now }, SyncInterval: time.Hour,
-	})
+		CacheSize: 1 << 20, MemTableSize: 1 << 20,
+	}
+	db, err := store.Open(path, opts.WithFS(fs))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,12 +66,12 @@ func expirationTestRules(t *testing.T, text string) persister.WhisperExpirationR
 }
 
 func TestExpirationSweepRulesAndPages(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	now := time.Unix(100_000, 0)
 	db := expirationTestDB(t, &now)
-	const count = 2*expirationPageSize + 7
+	// Two complete pages and an expired metric on the third page.
+	const count = 2*expirationPageSize + 1
 	for i := 0; i < count; i++ {
 		createExpirationMetric(t, db, fmt.Sprintf("jobs.%04d", i))
 	}
@@ -70,7 +79,10 @@ func TestExpirationSweepRulesAndPages(t *testing.T) {
 	createExpirationMetric(t, db, "unmatched")
 	now = now.Add(time.Hour)
 	createExpirationMetric(t, db, "jobs.recent")
-	hooks := &expirationHooks{expirationStore: db}
+	hooks := &expirationBatchHooks{
+		expirationHooks: expirationHooks{expirationStore: db},
+		deleteBatch:     db.DeleteBatchIfUnchanged,
+	}
 	r := &metricExpirer{db: hooks, now: func() time.Time { return now }, rate: 1_000_000, stats: &expirationStats{},
 		rules: expirationTestRules(t, "[keep]\npattern = ^jobs\\.keep\\.\nexpiration = 0s\n[jobs]\npattern = ^jobs\\.\nexpiration = 1h\n"),
 	}
@@ -99,9 +111,8 @@ func TestExpirationSweepRulesAndPages(t *testing.T) {
 }
 
 func TestExpirationBoundaryAndPendingWrites(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	now := time.Unix(100_000, 0)
 	db := expirationTestDB(t, &now)
 	m := createExpirationMetric(t, db, "metric")
@@ -160,9 +171,8 @@ func TestExpirationStaleCandidatePreservesNewWrite(t *testing.T) {
 }
 
 func TestExpirationCancelledSweepFlushesPartialDeletes(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	now := time.Unix(100_000, 0)
 	db := expirationTestDB(t, &now)
 	createExpirationMetric(t, db, "a")
@@ -184,9 +194,8 @@ func TestExpirationCancelledSweepFlushesPartialDeletes(t *testing.T) {
 }
 
 func TestExpirationSweepErrorIsReportedAndRetried(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	now := time.Unix(100_000, 0)
 	db := expirationTestDB(t, &now)
 	createExpirationMetric(t, db, "metric")
@@ -210,9 +219,8 @@ func TestExpirationSweepErrorIsReportedAndRetried(t *testing.T) {
 }
 
 func TestExpirationStopInterruptsRateLimit(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	now := time.Unix(100_000, 0)
 	db := expirationTestDB(t, &now)
 	createExpirationMetric(t, db, "metric")
@@ -230,9 +238,8 @@ func TestExpirationStopInterruptsRateLimit(t *testing.T) {
 }
 
 func TestExpirationWaitsForRestoreAndCanStopWhileWaiting(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	for _, stopEarly := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stopEarly=%v", stopEarly), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -292,9 +299,8 @@ func TestDumpStopJoinsExpirationBeforeDumpSetup(t *testing.T) {
 }
 
 func TestExpirationNewArrivalAfterCandidateCheckStaysQueued(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	now := time.Unix(100_000, 0)
 	db := expirationTestDB(t, &now)
 	m := createExpirationMetric(t, db, "metric")
@@ -327,6 +333,16 @@ type expirationHooks struct {
 	beforeDelete, afterDelete, afterList func()
 	deleteErr                            error
 	flushes                              int
+}
+
+// Keep the flush counter while letting the sweep apply its real batches.
+type expirationBatchHooks struct {
+	expirationHooks
+	deleteBatch func(context.Context, []store.Metadata) ([]error, error)
+}
+
+func (s *expirationBatchHooks) DeleteBatchIfUnchanged(ctx context.Context, batch []store.Metadata) ([]error, error) {
+	return s.deleteBatch(ctx, batch)
 }
 
 func (s *expirationHooks) DeleteIfUnchanged(ctx context.Context, name string, m store.Metadata) error {

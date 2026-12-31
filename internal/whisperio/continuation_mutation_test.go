@@ -13,7 +13,7 @@ func TestContinuationMutationProofPreservesUnchangedWindow(t *testing.T) {
 	ctx := context.Background()
 	clock := func() time.Time { return time.Unix(1700000000, 0) }
 	codec := &ContinuationCodec{ReuseBlockKeys: true, DirectLateWrites: true}
-	s, e := store.Open(t.TempDir(), store.Options{ExactBlocks: true, Continuation: codec, Now: clock})
+	s, e := openMemoryTestStore(t, t.TempDir(), store.Options{ExactBlocks: true, Continuation: codec, Now: clock})
 	if e != nil {
 		t.Fatal(e)
 	}

@@ -28,7 +28,7 @@ func marshalRenderJSON(response *protov2.MultiFetchResponse) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, header[:len(header)-1]...)
+		out = appendRenderJSONHeader(out, header)
 		field := func(name string) {
 			if out[len(out)-1] != '{' {
 				out = append(out, ',', ' ')
@@ -60,6 +60,37 @@ func marshalRenderJSON(response *protov2.MultiFetchResponse) ([]byte, error) {
 		out = append(out, '}')
 	}
 	return append(out, ']', '}'), nil
+}
+
+// Protobuf can vary comma spacing between builds. Keep the v2 wire bytes stable
+// while leaving quoted metric names and their escapes exactly as encoded.
+func appendRenderJSONHeader(out, header []byte) []byte {
+	inString, escaped := false, false
+	for i := 0; i < len(header)-1; i++ {
+		c := header[i]
+		out = append(out, c)
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case ',':
+			out = append(out, ' ')
+			if header[i+1] == ' ' {
+				i++
+			}
+		}
+	}
+	return out
 }
 
 func appendRenderFloat(out []byte, value float64) []byte {

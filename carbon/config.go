@@ -91,6 +91,7 @@ type whisperConfig struct {
 	StoreLBaseMaxBytes           int64     `toml:"store-lbase-max-bytes"`
 	StoreMemTableMaxUnflushed    uint64    `toml:"store-memtable-max-unflushed-bytes"`
 	StoreMaxOpenFiles            int       `toml:"store-max-open-files"`
+	MutationProofScopeTTL        *Duration `toml:"mutation-proof-scope-ttl"`
 	StoreSyncInterval            *Duration `toml:"store-sync-interval"`
 	StoreUpdateBatchSize         int       `toml:"store-update-batch-size"`
 	StoreEncoding                string    `toml:"store-encoding"`
@@ -181,6 +182,8 @@ type whisperConfig struct {
 	StoreExpirationFilename      string                           `toml:"store-expiration-file"`
 	StoreExpirationCheckInterval *Duration                        `toml:"store-expiration-check-interval"`
 	StoreExpirationScanRate      int                              `toml:"store-expiration-scan-rate"`
+	QuotaTrimEnabled             bool                             `toml:"quota-trim-enabled"`
+	QuotaTrimDryRun              bool                             `toml:"quota-trim-dry-run"`
 	StoreExpirationDryRun        bool                             `toml:"store-expiration-dry-run"`
 	StoreExpirationDeleteWorkers int                              `toml:"store-expiration-delete-workers"`
 	StoreExpirationDeleteRate    int                              `toml:"store-expiration-delete-rate"`
@@ -415,7 +418,6 @@ type tracingConfig struct {
 
 // Config ...
 type Config struct {
-	V2 v2Config `toml:"v2"`
 	// Loaded once with configuration; never serialized as an operator setting.
 	incrementalMigrationComplete bool
 	// memoryBudget and memoryLimit are resolved at config load; an explicit
@@ -440,6 +442,7 @@ type Config struct {
 	Pprof        pprofConfig                         `toml:"pprof"`
 	Logging      []zapwriter.Config                  `toml:"logging"`
 	Prometheus   prometheusConfig                    `toml:"prometheus"`
+	V2           *v2Config                           `toml:"v2,omitempty"`
 	Tracing      tracingConfig                       `toml:"tracing"`
 }
 
@@ -457,7 +460,6 @@ func NewLoggingConfig() zapwriter.Config {
 // NewConfig ...
 func NewConfig() *Config {
 	cfg := &Config{
-		V2: v2Config{IDKeys: true, FutureLimit: Duration{48 * time.Hour}},
 		Buckyd: buckyd.Config{
 			Bind: "0.0.0.0:4242", Hash: "carbon", Replicas: 1,
 			TmpDir: os.TempDir(), Timeout: 3600,
@@ -495,6 +497,7 @@ func NewConfig() *Config {
 			StorageBackend:               "files",
 			StoreCacheSize:               256 << 20,
 			StoreMemTableSize:            64 << 20,
+			MutationProofScopeTTL:        &Duration{store.DefaultMutationProofScopeTTL},
 			StoreSyncInterval:            &Duration{time.Second},
 			StoreCompactionHeadroom:      2,
 			StoreCompactionDebtBypass:    true,
@@ -516,6 +519,7 @@ func NewConfig() *Config {
 			FLock:                        false,
 			HashFilenames:                true,
 
+			QuotaTrimDryRun:              true,
 			StoreExpiration:              &Duration{0},
 			StoreExpirationCheckInterval: &Duration{time.Hour},
 			StoreExpirationScanRate:      100_000,
@@ -631,6 +635,7 @@ func NewConfig() *Config {
 // PrintDefaultConfig ...
 func PrintDefaultConfig() error {
 	cfg := NewConfig()
+	cfg.V2 = defaultGraphiteV2Config()
 	buf := new(bytes.Buffer)
 
 	if cfg.Logging == nil {
@@ -670,6 +675,14 @@ func ReadConfig(filename string) (*Config, error) {
 		if defined, err = toml.Decode(body, readableConfig(cfg)); err != nil {
 			return nil, err
 		}
+		if cfg.V2 != nil {
+			if !defined.IsDefined("v2", "id-keys") {
+				cfg.V2.IDKeys = true
+			}
+			if !defined.IsDefined("v2", "future-limit") {
+				cfg.V2.FutureLimit = Duration{48 * time.Hour}
+			}
+		}
 		cfg.unknownKeys = unknownConfigKeys(defined)
 		for _, key := range cfg.unknownKeys {
 			message := fmt.Sprintf("[WARN] unknown config key %q", key.String())
@@ -680,6 +693,9 @@ func ReadConfig(filename string) (*Config, error) {
 			// deprecation warnings below, use stderr so these cannot be lost.
 			log.Print(message)
 		}
+	}
+	if err := validateV2Config(cfg); err != nil {
+		return nil, err
 	}
 	if err := cfg.resolveMemoryBudget(defined, availableMemory, os.Getenv("GOMEMLIMIT")); err != nil {
 		return nil, err
@@ -775,6 +791,7 @@ func carbonserverQuotas(rules persister.WhisperQuotas, reportFrequency time.Dura
 			Throughput:       q.Throughput * minutes,
 			DroppingPolicy:   carbonserver.ParseQuotaDroppingPolicy(q.DroppingPolicy),
 			StatMetricPrefix: q.StatMetricPrefix,
+			OverQuota:        q.OverQuota,
 		})
 	}
 

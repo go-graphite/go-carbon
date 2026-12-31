@@ -318,6 +318,9 @@ func (c *Cache) TakeLogEntries(shard int, gen uint64, spare []inputlog.Entry) []
 
 // LogLowWater implements inputlog.Source.
 func (c *Cache) LogLowWater() uint64 {
+	if r := c.pending.Load(); r != nil && r.retainJournal.Load() {
+		return 0
+	}
 	low := uint64(math.MaxUint64)
 	for _, shard := range c.data {
 		shard.mu.Lock()

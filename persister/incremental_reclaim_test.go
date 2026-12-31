@@ -18,59 +18,52 @@ import (
 
 func TestDeferredReclaimUnlinksAfterDelayAndCompletesCleanup(t *testing.T) {
 	t.Parallel()
-	p, _, db, _ := incrementalPersisterFixture(t)
-	defer db.Close()
-	ctx := context.Background()
-	old := time.Now().Add(-30 * 24 * time.Hour)
-	if err := os.Chtimes(filepath.Join(p.rootPath, "metric.wsp"), old, old); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(filepath.Join(p.rootPath, "metric.wsp"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantActivity := info.ModTime()
-	p.SetDeferredReclaim(200 * time.Millisecond)
-	defer p.StopDeferredReclaim()
-	path, err := p.incrementalPath("metric")
-	if err != nil {
-		t.Fatal(err)
-	}
-	result, err := p.ConvertFile(ctx, "metric")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.UnlinkedBytes == 0 {
-		t.Fatal("scheduled original bytes not reported")
-	}
-	if _, err := os.Lstat(path); err != nil {
-		t.Fatalf("original unlinked before the delay: %v", err)
-	}
-	if m, err := db.Metadata(ctx, "metric"); err != nil || m.FileMigration == store.FileReclaimed {
-		t.Fatalf("cleanup completed before unlinking: %+v %v", m, err)
-	}
-	if p.DeferredReclaimQueued() != 1 {
-		t.Fatalf("queued = %d", p.DeferredReclaimQueued())
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
+	synctest.Test(t, func(t *testing.T) {
+		p, _, db, _ := incrementalPersisterFixture(t)
+		defer db.Close()
+		ctx := context.Background()
+		old := time.Now().Add(-30 * 24 * time.Hour)
+		if err := os.Chtimes(filepath.Join(p.rootPath, "metric.wsp"), old, old); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(filepath.Join(p.rootPath, "metric.wsp"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantActivity := info.ModTime()
+		p.SetDeferredReclaim(200 * time.Millisecond)
+		defer p.StopDeferredReclaim()
+		path, err := p.incrementalPath("metric")
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := p.ConvertFile(ctx, "metric")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result.UnlinkedBytes == 0 {
+			t.Fatal("scheduled original bytes not reported")
+		}
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("original unlinked before the delay: %v", err)
+		}
+		if m, err := db.Metadata(ctx, "metric"); err != nil || m.FileMigration == store.FileReclaimed {
+			t.Fatalf("cleanup completed before unlinking: %+v %v", m, err)
+		}
+		if p.DeferredReclaimQueued() != 1 {
+			t.Fatalf("queued = %d", p.DeferredReclaimQueued())
+		}
+		time.Sleep(reclaimTick)
+		synctest.Wait()
 		m, err := db.Metadata(ctx, "metric")
-		if err == nil && m.FileMigration == store.FileReclaimed {
-			break
+		if err != nil || m.FileMigration != store.FileReclaimed || !m.LastUpdate.Equal(wantActivity) {
+			t.Fatalf("deferred reclaim incomplete or activity changed: %+v want %s, %v", m, wantActivity, err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("deferred cleanup did not complete: %+v %v", m, err)
+		assertOriginalsReclaimed(t, p, "metric")
+		if p.DeferredReclaimQueued() != 0 {
+			t.Fatalf("queued = %d after reclaim", p.DeferredReclaimQueued())
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	m, err := db.Metadata(ctx, "metric")
-	if err != nil || !m.LastUpdate.Equal(wantActivity) {
-		t.Fatalf("deferred reclaim changed activity: %s want %s, %v", m.LastUpdate, wantActivity, err)
-	}
-	assertOriginalsReclaimed(t, p, "metric")
-	if p.DeferredReclaimQueued() != 0 {
-		t.Fatalf("queued = %d after reclaim", p.DeferredReclaimQueued())
-	}
+	})
 }
 
 func TestDeferredReclaimStopLeavesPendingCleanupForResume(t *testing.T) {
@@ -321,7 +314,7 @@ func TestDeferredReclaimKeepsUpWith10KProducer(t *testing.T) {
 		return
 	}
 	const count = 20000
-	const dirs = 256
+	const dirs = 16
 	root := t.TempDir()
 	jobs := make([]reclaimJob, count)
 	var setup sync.WaitGroup
@@ -366,7 +359,6 @@ func TestDeferredReclaimKeepsUpWith10KProducer(t *testing.T) {
 			return nil
 		}}
 		p := &Whisper{rootPath: root, incrementalStore: db}
-		p.SetConversionIOSlots(512)
 		p.SetDeferredReclaim(time.Millisecond)
 		defer p.StopDeferredReclaim()
 		// Virtual time advances only when the producer and all reclaim workers

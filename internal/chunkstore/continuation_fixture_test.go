@@ -33,7 +33,6 @@ type continuationFixtureKey struct {
 
 type continuationFixture struct {
 	once          sync.Once
-	ready         chan struct{}
 	err           error
 	main, sidecar []byte
 	images        []continuationImage
@@ -49,25 +48,17 @@ func prepareContinuationFixture(t *testing.T, key continuationFixtureKey) *conti
 	entry, _ := continuationFixtures.LoadOrStore(key, &continuationFixture{})
 	fixture := entry.(*continuationFixture)
 	fixture.once.Do(func() {
-		root := t.TempDir()
-		fixture.ready = make(chan struct{})
-		// Build while the child waits for its parallel slot. Other readers
-		// of this immutable trace wait on ready, without rebuilding it.
-		go func() {
-			defer close(fixture.ready)
-			fixture.err = buildContinuationFixture(fixture, key, root)
-		}()
+		fixture.err = buildContinuationFixture(fixture, key, t.TempDir())
 	})
 	return fixture
 }
 
 func exerciseSharedCWhisperContinuation(t *testing.T, external, typed bool, seedCount int, integers bool, fixture *continuationFixture) {
 	t.Helper()
-	<-fixture.ready
 	if fixture.err != nil {
 		t.Fatal(fixture.err)
 	}
-	if len(fixture.images) != 140 || len(fixture.main) == 0 {
+	if len(fixture.images) != continuationRounds || len(fixture.main) == 0 {
 		t.Fatal("incomplete continuation reference fixture")
 	}
 	const base = int64(1792432631)
@@ -115,11 +106,12 @@ func buildContinuationFixture(fixture *continuationFixture, key continuationFixt
 	if err := createContinuationSource(source, clock, key.retentions, key.seedCount, key.blockPoints, key.integers, key.method, key.xff, base); err != nil {
 		return err
 	}
-	images := make([]continuationImage, 140)
+	images := make([]continuationImage, continuationRounds)
+	var sourceFS whisper.StorageFileSystem
 	for seq := range images {
 		stamp := base + int64(3*(seq+1))
 		now = time.Unix(stamp+2, 0)
-		if err := updateContinuationWhisper(source, clock, nil, seq, stamp, key.seedCount, key.integers); err != nil {
+		if err := updateContinuationWhisper(source, clock, sourceFS, seq, stamp, key.seedCount, key.integers); err != nil {
 			return err
 		}
 		if seq == 3 {
@@ -135,10 +127,16 @@ func buildContinuationFixture(fixture *continuationFixture, key continuationFixt
 			if err != nil && !os.IsNotExist(err) {
 				return err
 			}
+			// The seed and transcode use physical files. Subsequent reference
+			// reopens can reuse the same bytes in an untyped sparse filesystem.
+			sourceFS, err = moveContinuationFilesToMemory(source, false)
+			if err != nil {
+				return err
+			}
 		}
 		if seq >= 3 {
 			now = time.Unix(stamp+3, 0)
-			w, err := whisper.OpenWithOptions(source, &whisper.Options{OutOfOrder: true, FileSystem: continuationPhysicalReadFS, Now: clock})
+			w, err := whisper.OpenWithOptions(source, &whisper.Options{OutOfOrder: true, FileSystem: sourceFS, Now: clock})
 			if err != nil {
 				return err
 			}

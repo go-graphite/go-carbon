@@ -1,11 +1,8 @@
 package cache
 
 import (
-	"fmt"
 	"path/filepath"
 	"reflect"
-	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -30,11 +27,11 @@ func TestWriteoutQueueWakeHintBounds(t *testing.T) {
 	}
 }
 
-func startupRecoveryFixture(t *testing.T, metrics int) *recovery.Bundle {
+func startupRecoveryFixture(t *testing.T, names []string) *recovery.Bundle {
 	t.Helper()
 	dir, root := t.TempDir(), t.TempDir()
 	builder := recovery.NewBuilder(func(name string) bool {
-		return name != fmt.Sprintf("held.%d", metrics-1) && name != fmt.Sprintf("held.%d", metrics-2)
+		return name != names[len(names)-1] && name != names[len(names)-2]
 	})
 	dump, err := recovery.NewWriterFormat(filepath.Join(dir, "cache-compact.1.2.bin"), 0, 64<<10, builder, recovery.FormatCompact)
 	if err != nil {
@@ -48,8 +45,7 @@ func startupRecoveryFixture(t *testing.T, metrics int) *recovery.Bundle {
 	for i := range data {
 		data[i] = points.Point{Timestamp: int64(i + 1), Value: float64(i)}
 	}
-	for i := range metrics {
-		name := fmt.Sprintf("held.%d", i)
+	for _, name := range names {
 		if err := dump.WritePoints(&points.Points{Metric: name, Data: data}); err != nil {
 			t.Fatal(err)
 		}
@@ -81,10 +77,12 @@ func startupRecoveryFixture(t *testing.T, metrics int) *recovery.Bundle {
 }
 
 func TestStartupGatePendingRecoveryWhileQueueWaits(t *testing.T) {
-	const metrics = 3072
-	bundle := startupRecoveryFixture(t, metrics)
+	t.Parallel()
+	names := startupGateNames(t)
+	metrics := len(names)
+	bundle := startupRecoveryFixture(t, names)
 	synctest.Test(t, func(t *testing.T) {
-		c := batchingCache(t, 960, 960*time.Second)
+		c := batchingCache(t, 960, startupGateWindow)
 		c.SetMaxSize(10_000_000_000)
 		c.SetWriteStrategy("noop")
 		c.SetWriteoutRestoreSpread(true)
@@ -96,7 +94,7 @@ func TestStartupGatePendingRecoveryWhileQueueWaits(t *testing.T) {
 		if err := c.AttachPendingRecoveryWithPreparedNames(bundle); err != nil {
 			t.Fatal(err)
 		}
-		c.AddPoint([]byte("held.0"), 200, 91)
+		c.AddPoint([]byte(names[0]), 200, 91)
 		abort, gate, stopped := make(chan bool), make(chan struct{}), make(chan struct{})
 		var written atomic.Int64
 		var released time.Time
@@ -105,18 +103,17 @@ func TestStartupGatePendingRecoveryWhileQueueWaits(t *testing.T) {
 		var seconds [960]int
 		checkData := func(p *points.Points) {
 			t.Helper()
-			i, _ := strconv.Atoi(strings.TrimPrefix(p.Metric, "held."))
 			want := make([]points.Point, 90, 101)
 			for j := range want {
 				want[j] = points.Point{Timestamp: int64(j + 1), Value: float64(j)}
 			}
 			want = append(want, points.Point{Value: 100, Timestamp: 90})
-			switch i {
-			case 0, 2:
+			switch p.Metric {
+			case names[0], names[2]:
 				want = append(want, points.Point{Value: 200, Timestamp: 91})
-			case 1:
+			case names[1]:
 				want = append(want, points.Point{Value: 201, Timestamp: 90})
-			case 3:
+			case names[3]:
 				want = append(want, points.Point{Value: 202, Timestamp: 92})
 			}
 			for j := range 8 {
@@ -157,17 +154,17 @@ func TestStartupGatePendingRecoveryWhileQueueWaits(t *testing.T) {
 		// Unlike the earlier bench, the queue is already sleeping before more
 		// held claims and live arrivals notify it of paused deadlines.
 		synctest.Wait()
-		c.AddPoint([]byte("held.2"), 200, 91)
+		c.AddPoint([]byte(names[2]), 200, 91)
 		synctest.Wait()
-		c.AddRecovered(points.OnePoint("held.1", 201, 90))
-		c.AddRestored(points.OnePoint("held.3", 202, 92))
+		c.AddRecovered(points.OnePoint(names[1], 201, 90))
+		c.AddRestored(points.OnePoint(names[3], 202, 92))
 		if err := c.RecoverPending(make(chan struct{}), 0); err != nil {
 			t.Fatal(err)
 		}
 		for j := range 8 {
 			time.Sleep(30 * time.Second)
-			for i := range metrics {
-				c.AddPoint([]byte(fmt.Sprintf("held.%d", i)), float64(300+j), int64(100+j))
+			for _, name := range names {
+				c.AddPoint([]byte(name), float64(300+j), int64(100+j))
 			}
 		}
 		synctest.Wait()
@@ -184,8 +181,8 @@ func TestStartupGatePendingRecoveryWhileQueueWaits(t *testing.T) {
 		synctest.Wait()
 		if written.Load() == 0 {
 			ready := 0
-			for i := range metrics {
-				if c.WriteoutReady(fmt.Sprintf("held.%d", i)) {
+			for _, name := range names {
+				if c.WriteoutReady(name) {
 					ready++
 				}
 			}
@@ -193,7 +190,7 @@ func TestStartupGatePendingRecoveryWhileQueueWaits(t *testing.T) {
 		}
 		time.Sleep(956 * time.Second)
 		synctest.Wait()
-		if written.Load() != metrics || !c.IsEmpty() {
+		if written.Load() != int64(metrics) || !c.IsEmpty() {
 			t.Fatalf("pending backlog stalled: written=%d", written.Load())
 		}
 		steady, rolling, peak := metrics/16, 0, 0

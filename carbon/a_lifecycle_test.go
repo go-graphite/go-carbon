@@ -2,52 +2,39 @@ package carbon
 
 import "testing"
 
-// Start the longest independent matrices first so their waits overlap the
-// shorter application tests. Each matrix owns its own process and case limit.
-func TestPendingReadsBeforePersistenceAndInput(t *testing.T) {
-	t.Parallel() // Children own isolated processes in the bounded storage pool.
-	testPendingReadFormats(t)
+// Register the exclusive rollback before other matrices submit storage work.
+func TestStoreInputFallbackKeepsEveryPoint(t *testing.T) {
+	runLifecycleMatrix(t, "store and input handoff fallback", testStoreInputFallbackKeepsEveryPoint)
 }
 
-// Senders in these matrices have explicit phase barriers. Bound storage
-// processes with the same pool as other fixtures instead of serializing whole
-// matrices behind a process-global lock.
-func TestStoreInputFallbackKeepsEveryPoint(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	testStoreInputFallbackKeepsEveryPoint(t)
+// Schedule the longest independent matrices first so their waits overlap the
+// shorter application tests. Their cases have private processes and fixtures.
+func TestPendingReadsBeforePersistenceAndInput(t *testing.T) {
+	runLifecycleMatrix(t, "pending reads across checkpoint formats", testPendingReadFormats)
 }
 
 func TestSharedStoreRestartHandsInputOver(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	testSharedStoreRestartHandsInputOver(t)
+	runLifecycleMatrix(t, "shared-store input handoff", testSharedStoreRestartHandsInputOver)
 }
 
 func TestRestartHandsInputOver(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	testRestartHandsInputOver(t)
+	runLifecycleMatrix(t, "restart and input handoff", testRestartHandsInputOver)
 }
 
 func TestShutdownWaitsForActiveRead(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
 	testShutdownWaitsForActiveRead(t)
 }
 
 func TestDumpStopStopsPersisterAlongsideWarmup(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
-	testDumpStopStopsPersisterAlongsideWarmup(t)
+	runLifecycleMatrix(t, "persister stop during checkpoint warmup", testDumpStopStopsPersisterAlongsideWarmup)
 }
 
 func TestIncrementalBuckydPreservesOwnershipAndMixedIndex(t *testing.T) {
-	parallelTestMatrix(t)
-	testIncrementalBuckydPreservesOwnershipAndMixedIndex(t)
+	runLifecycleMatrix(t, "Buckyd ownership across index formats", testIncrementalBuckydPreservesOwnershipAndMixedIndex)
+}
+
+func TestStoreCopyLiveIngestionReplayAndParity(t *testing.T) {
+	runLifecycleMatrix(t, "copy during ingestion and replay after reopening", testStoreCopyLiveIngestionReplayAndParity)
 }

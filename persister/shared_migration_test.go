@@ -21,7 +21,7 @@ func TestLiveMirrorImportsExistingOriginalBeforePop(t *testing.T) {
 			now := time.Now().Unix()
 			cache.add("metric", now-3, 1.25)
 			p.store("metric")
-			db, err := store.Open(filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
+			db, err := openTestStore(t, filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -65,7 +65,7 @@ func TestLiveMirrorAuditDeletesOriginalVanishedAfterWalk(t *testing.T) {
 	root := t.TempDir()
 	cache := &fakeCache{}
 	p := newOOOTestPersister(t, filepath.Join(root, "original"), cache)
-	db, err := store.Open(filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
+	db, err := openTestStore(t, filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestLiveMirrorRepairsPolicyChangedAfterBaseline(t *testing.T) {
 	now := time.Now().Unix()
 	cache.add("metric", now-3, 1.25)
 	p.store("metric")
-	db, err := store.Open(filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
+	db, err := openTestStore(t, filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestLiveMirrorRecreatedOriginalDropsObsoleteSharedHistory(t *testing.T) {
 	root := t.TempDir()
 	cache := &fakeCache{}
 	p := newOOOTestPersister(t, filepath.Join(root, "original"), cache)
-	db, err := store.Open(filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
+	db, err := openTestStore(t, filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestInterruptedBaselineRecreatedIDGetsFullVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	db, err := store.Open(filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
+	db, err := openTestStore(t, filepath.Join(root, "exact"), store.Options{ExactBlocks: true})
 	if err != nil {
 		t.Fatal(err)
 	}

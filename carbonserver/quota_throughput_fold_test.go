@@ -43,7 +43,7 @@ func TestLimitedThroughputFoldsInBatches(t *testing.T) {
 	if got := atomic.LoadInt64(&r.dataPoints); got != throughputFoldMax {
 		t.Fatalf("enforced usage = %d after a full stripe, want %d", got, throughputFoldMax)
 	}
-	if got := atomic.LoadInt64(&r.stripes[3].n); got != 0 {
+	if got := r.stripes[3].n.Load(); got != 0 {
 		t.Fatalf("stripe kept %d points after folding", got)
 	}
 	// Enforcement still sees usage: fill the quota through many stripes.

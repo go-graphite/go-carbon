@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"math"
 	"testing"
+	"testing/iotest"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
@@ -79,6 +82,12 @@ func TestDigestRejectsIncompleteCorruptAndOversizedFrames(t *testing.T) {
 	for _, raw := range [][]byte{frame[:7], frame[:8], frame[:len(frame)-1], append([]byte{0, 0, 0, 0, 4, 0, 0, 1}, frame...)} {
 		if err := digestFrames(bytes.NewReader(raw), io.Discard, 0, 2); err == nil {
 			t.Fatal("bad frame accepted")
+		}
+	}
+	for _, raw := range [][]byte{frame[:7], frame[:8], frame[:len(frame)-1]} {
+		input := io.MultiReader(bytes.NewReader(raw), iotest.ErrReader(fmt.Errorf("input: %w", io.EOF)))
+		if err := digestFrames(input, io.Discard, 0, 2); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("truncated frame with %d bytes: %v", len(raw), err)
 		}
 	}
 	frame[len(frame)-1] ^= 1

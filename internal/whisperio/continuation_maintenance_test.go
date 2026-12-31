@@ -22,7 +22,7 @@ func TestContinuationEmptyUpdateMaintainsSidecar(t *testing.T) {
 				codec := &ContinuationCodec{}
 				options := store.Options{ExactBlocks: true, TimeBuckets: buckets, Continuation: codec,
 					Now: clock, CacheSize: 1 << 20, MemTableSize: 1 << 20, SyncInterval: time.Hour}
-				db, err := store.Open(filepath.Join(root, "shared"), options)
+				db, err := openMemoryTestStore(t, filepath.Join(root, "shared"), options)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -104,7 +104,7 @@ func TestContinuationEmptyUpdateMaintainsSidecar(t *testing.T) {
 				if err := db.Close(); err != nil {
 					t.Fatal(err)
 				}
-				db, err = store.Open(filepath.Join(root, "shared"), options)
+				db, err = openMemoryTestStore(t, filepath.Join(root, "shared"), options)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -31,28 +31,6 @@ import (
 	"go.uber.org/zap"
 )
 
-// v2Config is restart-only. The experimental engine has its own mandatory log
-// underneath Path, independent of the classic dump/input-log switches.
-type v2Config struct {
-	BaselinePath   string    `toml:"baseline-path"`
-	SealInterval   *Duration `toml:"seal-interval"`
-	SealMaxRows    int       `toml:"seal-max-rows"`
-	YoungPartBytes uint64    `toml:"young-part-bytes"`
-	// FutureLimit refuses points stamped further ahead than this; 0 keeps all.
-	FutureLimit Duration `toml:"future-limit"`
-
-	Enabled bool   `toml:"enabled"`
-	Mode    string `toml:"mode"`
-	Path    string `toml:"path"`
-	// L0Dir holds the L0 run files (v2L0Dir); empty selects the default.
-	L0Dir           string `toml:"l0-dir"`
-	Producers       int    `toml:"producers"`
-	Shards          int    `toml:"shards"`
-	ReadBudgetBytes int64  `toml:"read-budget-bytes"`
-	// IDKeys makes seals write ID-keyed parts through the store name
-	// dictionary. Vshard moves of ID-keyed parts are not supported yet.
-	IDKeys bool `toml:"id-keys"`
-}
 type v2Runtime struct {
 	mode    string
 	metrics *v2ModeMetrics
@@ -91,13 +69,20 @@ func v2L0Dir(c v2Config, shm string) (string, error) {
 // core takes it and writes it to an L0 file at the next publication.
 const v2L0Drain = 100 * time.Millisecond
 
+func graphiteV2Path(cfg *Config) string {
+	if cfg.V2 == nil || cfg.PrometheusWritable() || cfg.PrometheusReadOnly() {
+		return ""
+	}
+	return cfg.V2.Path
+}
+
 func (app *App) startV2() error {
 	c := app.Config
 	// v2 does not enter the classic startup path that applies these rates
 	// and the periodic malloc_trim.
 	app.applyRuntimeProfiling()
 	app.applyMallocTrim()
-	mode, err := v2StorageMode(c.V2)
+	mode, err := v2StorageMode(*c.V2)
 	if err != nil {
 		return err
 	}
@@ -108,7 +93,7 @@ func (app *App) startV2() error {
 	if c.V2.Path == "" || !filepath.IsAbs(c.V2.Path) {
 		return errors.New("v2.path must be absolute")
 	}
-	l0Dir, err := v2L0Dir(c.V2, "/dev/shm")
+	l0Dir, err := v2L0Dir(*c.V2, "/dev/shm")
 	if err != nil {
 		return err
 	}

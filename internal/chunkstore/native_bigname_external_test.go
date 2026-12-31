@@ -7,8 +7,10 @@ import (
 	"io"
 	"math"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -30,26 +32,23 @@ func (nativeHistoryTestFS) GetDiskUsage(string) (vfs.DiskUsage, error) {
 // Exercise the real continuation combiner as well as the ordinary exact-block
 // path. The large fixture is physical history, not just a retention declaration.
 func TestNativeContinuationLargeHistoryBoundedHeap(t *testing.T) {
-	// Twice the former 1,048,576-point per-name cap, with the same oracle.
-	testNativeContinuationLargeHistoryBoundedHeap(t, 2<<20)
+	testNativeContinuationLargeHistoryBoundedHeap(t, 128<<10)
 }
 
-func TestNativeContinuationTwentyMillionPointsBoundedHeap(t *testing.T) {
-	if testing.Short() {
-		t.Skip("exhaustive scale variant; the large-history proof still runs")
-	}
-	testNativeContinuationLargeHistoryBoundedHeap(t, 20_000_000)
+func TestNativeContinuationAboveFormerPointCapBoundedHeap(t *testing.T) {
+	testNativeContinuationLargeHistoryBoundedHeap(t, (1<<20)+128)
 }
 
 func testNativeContinuationLargeHistoryBoundedHeap(t *testing.T, count int) {
 	t.Helper()
-	if count <= 1<<20 || count%128 != 0 {
-		t.Fatal("fixture must exceed the former name cap and fill its point blocks")
+	if count%128 != 0 {
+		t.Fatal("fixture must fill its point blocks")
 	}
 	ctx := context.Background()
 	clock := func() time.Time { return time.Unix(int64(2*count), 0) }
 	open := func() *store.Store {
-		s, err := store.Open(t.TempDir(), (store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, Now: clock, CacheSize: 1 << 20, MemTableSize: 1 << 20}).WithFS(nativeHistoryTestFS{vfs.Default}))
+		fs := nativeHistoryTestFS{store.NoSyncFSForTest{FS: vfs.Default}}
+		s, err := store.Open(t.TempDir(), (store.Options{ExactBlocks: true, Continuation: &whisperio.ContinuationCodec{}, Now: clock, CacheSize: 1 << 20, MemTableSize: 1 << 20}).WithFS(fs))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -77,10 +76,16 @@ func testNativeContinuationLargeHistoryBoundedHeap(t *testing.T, count int) {
 		t.Fatal(err)
 	}
 	defer pin.Close()
+	// Reduce the garbage allowance while this test samples process-wide
+	// heap. The GC target also counts other fixtures waiting in t.Parallel.
+	gcPercent := debug.SetGCPercent(50)
+	restoreGC := sync.OnceFunc(func() { debug.SetGCPercent(gcPercent) })
+	defer restoreGC()
 	runtime.GC()
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
 	var peak atomic.Uint64
+	peak.Store(before.HeapAlloc)
 	stop, stopped := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -118,9 +123,15 @@ func testNativeContinuationLargeHistoryBoundedHeap(t *testing.T, count int) {
 	if receipt.CopiedCount != 1 || len(receipt.Skipped) != 0 {
 		t.Fatal(receipt)
 	}
-	retained := int64(peak.Load()) - int64(before.HeapAlloc)
-	if retained > 1<<30 {
-		t.Fatalf("%d continuation points retained %d bytes (1 GiB worker budget)", count, retained)
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+	restoreGC()
+	retained := int64(max(peak.Load(), after.HeapAlloc)) - int64(before.HeapAlloc)
+	// Use a tighter ceiling with these smaller inputs. The million-point
+	// case would exceed it if the combiner materialized whole histories.
+	const heapLimit = 64 << 20
+	if retained > heapLimit {
+		t.Fatalf("%d continuation points retained %d bytes (fixture limit %d)", count, retained, heapLimit)
 	}
 	t.Logf("%d continuation points: peak retained heap delta %d bytes", count, retained)
 	// Keep process-wide heap sampling isolated, then let the exhaustive

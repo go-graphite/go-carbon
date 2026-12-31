@@ -12,11 +12,17 @@ import (
 	"time"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 )
 
-func proofTestStore(t *testing.T, dir string) *Store {
+func proofTestStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := Open(dir, Options{ExactBlocks: true, Now: func() time.Time { return time.Unix(10000, 0) }})
+	return openProofTestStore(t, "/proof", vfs.NewMem())
+}
+
+func openProofTestStore(t *testing.T, dir string, fs vfs.FS) *Store {
+	t.Helper()
+	s, err := Open(dir, Options{fs: fs, MemTableSize: 1 << 20, ExactBlocks: true, Now: func() time.Time { return time.Unix(10000, 0) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +47,7 @@ func seedProof(t *testing.T, s *Store) {
 	}
 }
 func TestMutationProofExactWindowAndFutureAlias(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	before, _ := windowProof(t, s)
@@ -62,14 +68,15 @@ func TestMutationProofExactWindowAndFutureAlias(t *testing.T) {
 }
 func TestMutationProofCleanRepeatedRestart(t *testing.T) {
 	dir := t.TempDir()
-	s := proofTestStore(t, dir)
+	fs := noSyncFS{vfs.Default}
+	s := openProofTestStore(t, dir, fs)
 	seedProof(t, s)
 	before, _ := windowProof(t, s)
 	for i := 0; i < 3; i++ {
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		s = proofTestStore(t, dir)
+		s = openProofTestStore(t, dir, fs)
 		after, _ := windowProof(t, s)
 		if before != after {
 			t.Fatalf("clean restart %d reopened proof (%s)", i, s.proofLineage.Reason)
@@ -78,10 +85,13 @@ func TestMutationProofCleanRepeatedRestart(t *testing.T) {
 	defer s.Close()
 }
 func TestMutationProofBrokenLineageFailsClosed(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"unclean", "missing_link", "unknown_version", "rollback", "interrupted_publish", "storage_reset", "post_seal_change"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			dir := t.TempDir()
-			s := proofTestStore(t, dir)
+			fs := noSyncFS{vfs.Default}
+			s := openProofTestStore(t, dir, fs)
 			seedProof(t, s)
 			before, _ := windowProof(t, s)
 			old := s.proofLineage
@@ -129,7 +139,7 @@ func TestMutationProofBrokenLineageFailsClosed(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			s = proofTestStore(t, dir)
+			s = openProofTestStore(t, dir, fs)
 			if kind == "storage_reset" {
 				seedProof(t, s)
 			}
@@ -141,7 +151,7 @@ func TestMutationProofBrokenLineageFailsClosed(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(dir, proofLineageFile), data, 0600); err != nil {
 					t.Fatal(err)
 				}
-				s = proofTestStore(t, dir)
+				s = openProofTestStore(t, dir, fs)
 			}
 			defer s.Close()
 			after, _ := windowProof(t, s)
@@ -152,7 +162,7 @@ func TestMutationProofBrokenLineageFailsClosed(t *testing.T) {
 	}
 }
 func TestMutationProofUnknownPathAndHistoryBound(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	before, _ := windowProof(t, s)
@@ -184,7 +194,7 @@ func TestMutationProofUnknownPathAndHistoryBound(t *testing.T) {
 }
 
 func TestMutationProofDeleteRecreateAndNonfinite(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	before, _ := windowProof(t, s)
@@ -210,7 +220,7 @@ func TestMutationProofDeleteRecreateAndNonfinite(t *testing.T) {
 }
 
 func TestMutationProofNewScopeAfterUnknownWrite(t *testing.T) {
-	s := proofTestStore(t, t.TempDir())
+	s := proofTestStore(t)
 	defer s.Close()
 	seedProof(t, s)
 	old, _ := windowProof(t, s)
@@ -240,7 +250,7 @@ func TestMutationProofNewScopeAfterUnknownWrite(t *testing.T) {
 func TestMutationProofDeletionReclaimsScope(t *testing.T) {
 	for _, batch := range []bool{false, true} {
 		t.Run(fmt.Sprint(batch), func(t *testing.T) {
-			s := proofTestStore(t, t.TempDir())
+			s := proofTestStore(t)
 			defer s.Close()
 			seedProof(t, s)
 			windowProof(t, s)
@@ -264,5 +274,79 @@ func TestMutationProofDeletionReclaimsScope(t *testing.T) {
 				t.Fatalf("deleted mutation scope: %v", e)
 			}
 		})
+	}
+}
+
+// A contained scope ignores a coarse rollup slot that spans its Until: writes
+// after Until roll into that slot without moving the token. A changed slot
+// wholly inside the scope still moves it. Intersecting scopes keep both fences.
+func TestContainedMutationProofIgnoresRollupSpanningUntil(t *testing.T) {
+	s := proofTestStore(t)
+	defer s.Close()
+	ctx := context.Background()
+	if _, err := s.Create(ctx, MetricConfig{Name: "proof", Retentions: []Retention{{Step: 10, Count: 1200}, {Step: 1000, Count: 100}}, AggregationMethod: Average}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateMany(ctx, "proof", []Point{{Timestamp: 9800, Value: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	proofs := func() (string, string) {
+		t.Helper()
+		contained, _, err := s.ContainedMutationProof(ctx, "proof", 1, 9905)
+		if err != nil || contained == "" {
+			t.Fatalf("contained=%q err=%v", contained, err)
+		}
+		bounded, _, err := s.MutationProof(ctx, "proof", 1, 9905)
+		if err != nil || bounded == "" {
+			t.Fatalf("bounded=%q err=%v", bounded, err)
+		}
+		if contained == bounded {
+			t.Fatal("contained and intersecting scopes share a token")
+		}
+		return contained, bounded
+	}
+	contained, bounded := proofs()
+	// 9950 is after Until; its 1000 s rollup slot starts at 9000 and spans 9905.
+	if err := s.UpdateMany(ctx, "proof", []Point{{Timestamp: 9950, Value: 5}}); err != nil {
+		t.Fatal(err)
+	}
+	afterLive, afterLiveBounded := proofs()
+	if afterLive != contained {
+		t.Fatal("write after Until moved the contained proof")
+	}
+	if afterLiveBounded == bounded {
+		t.Fatal("spanning rollup change did not move the intersecting proof")
+	}
+	// 9810 is wholly inside the scope in the fine archive: a late point.
+	if err := s.UpdateMany(ctx, "proof", []Point{{Timestamp: 9810, Value: 7}}); err != nil {
+		t.Fatal(err)
+	}
+	if late, _ := proofs(); late == afterLive {
+		t.Fatal("late point inside the scope kept the contained proof")
+	}
+}
+
+func TestMutationScopeHitContained(t *testing.T) {
+	retentions := []Retention{{Step: 10, Count: 10}, {Step: 1000, Count: 10}}
+	scope := mutationScope{From: 1, Until: 9905, Contained: true}
+	for _, tc := range []struct {
+		r    MutationRange
+		want bool
+	}{
+		{MutationRange{0, 9890, 9891}, true},  // fine slot ends at 9900
+		{MutationRange{0, 9900, 9901}, false}, // fine slot spans Until
+		{MutationRange{1, 9000, 9001}, false}, // rollup slot spans Until
+		{MutationRange{1, 8000, 8001}, true},  // rollup slot ends at 9000
+		{MutationRange{0, 9950, 9951}, false}, // after Until
+		{MutationRange{5, 9900, 9901}, true},  // unknown archive counts
+	} {
+		if got := mutationScopeHit(scope, tc.r, retentions); got != tc.want {
+			t.Fatalf("%+v hit=%v want %v", tc.r, got, tc.want)
+		}
+		scope.Contained = false
+		if got := mutationScopeHit(scope, tc.r, retentions); got != (tc.r.From < 9905) {
+			t.Fatalf("intersecting %+v hit=%v", tc.r, got)
+		}
+		scope.Contained = true
 	}
 }

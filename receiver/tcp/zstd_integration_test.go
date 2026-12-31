@@ -92,12 +92,17 @@ func TestZstdNanotubeIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer other.Stop()
-			reserve, e := net.Listen("tcp", "127.0.0.1:0")
+			listener, e := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if e != nil {
 				t.Fatal(e)
 			}
-			inputAddr := reserve.Addr().String()
-			_ = reserve.Close()
+			defer listener.Close()
+			inputAddr := listener.Addr().String()
+			file, e := listener.File()
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer file.Close()
 			write := func(name, body string) string {
 				p := filepath.Join(root, name)
 				if e := os.WriteFile(p, []byte(body), 0600); e != nil {
@@ -107,8 +112,11 @@ func TestZstdNanotubeIntegration(t *testing.T) {
 			}
 			clusterPath := write("clusters.toml", fmt.Sprintf("[[cluster]]\nname='example'\ntype='toall'\n[[cluster.hosts]]\nname='127.0.0.1'\nport=%d\nmtcp=%d\n[[cluster.hosts]]\nname='127.0.0.1'\nport=%d\ncompression='none'\n", old.Addr().(*net.TCPAddr).Port, connections, other.Addr().(*net.TCPAddr).Port))
 			rulesPath := write("rules.toml", "[[rule]]\nprefixes=['example.']\nclusters=['example']\n")
-			config := write("config.toml", fmt.Sprintf("ClustersConfig=%q\nRulesConfig=%q\nListenTCP=%q\nListenUDP=''\nListenGRPC=''\nTCPOutCompression='zstd'\nTCPOutZstdFrameSize=4096\nTCPOutBufFlushPeriodSec=1\nTCPOutConnectionRefreshPeriodSec=1\nTCPInitialConnCheck=false\nPprofPort=-1\nPromPort=0\nMainQueueBatchSize=1\nWorkerPoolSize=1\nNormalizeRecords=false\n", clusterPath, rulesPath, inputAddr))
+			config := write("config.toml", fmt.Sprintf("ClustersConfig=%q\nRulesConfig=%q\nListenTCP=%q\nListenUDP=''\nListenGRPC=''\nTCPOutCompression='zstd'\nTCPOutZstdFrameSize=4096\nTCPOutBufFlushPeriodSec=1\nTCPOutConnectionRefreshPeriodSec=1\nTCPInitialConnCheck=false\nPprofPort=-1\nPromPort=0\nPromLocal=true\nMainQueueBatchSize=1\nWorkerPoolSize=1\nNormalizeRecords=false\n", clusterPath, rulesPath, inputAddr))
 			relay := exec.Command(binary, "-config", config)
+			// Nanotube's gracenet accepts inherited listeners starting at fd 3.
+			relay.Env = append(os.Environ(), "LISTEN_FDS=1")
+			relay.ExtraFiles = []*os.File{file}
 			logFile, e := os.Create(filepath.Join(root, "relay.log"))
 			if e != nil {
 				t.Fatal(e)
@@ -116,7 +124,10 @@ func TestZstdNanotubeIntegration(t *testing.T) {
 			defer logFile.Close()
 			relay.Stdout = logFile
 			relay.Stderr = logFile
-			if e = relay.Start(); e != nil {
+			e = relay.Start()
+			_ = file.Close()
+			_ = listener.Close()
+			if e != nil {
 				t.Fatal(e)
 			}
 			relayDone := false
@@ -126,18 +137,10 @@ func TestZstdNanotubeIntegration(t *testing.T) {
 					_ = relay.Wait()
 				}
 			}()
-			var input net.Conn
-			deadline := time.Now().Add(10 * time.Second)
-			for {
-				input, e = net.DialTimeout("tcp", inputAddr, 100*time.Millisecond)
-				if e == nil {
-					break
-				}
-				if time.Now().After(deadline) {
-					data, _ := os.ReadFile(logFile.Name())
-					t.Fatalf("relay not listening: %s", data)
-				}
-				time.Sleep(10 * time.Millisecond)
+			input, e := net.DialTimeout("tcp", inputAddr, time.Second)
+			if e != nil {
+				data, _ := os.ReadFile(logFile.Name())
+				t.Fatalf("relay input: %v\n%s", e, data)
 			}
 			defer input.Close()
 			const total = 900

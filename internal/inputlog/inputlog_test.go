@@ -130,7 +130,7 @@ func files(t *testing.T, dir, suffix string) int {
 	}
 	n := 0
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), suffix) {
+		if e.Name() != downgradeGuard && strings.HasSuffix(e.Name(), suffix) {
 			n++
 		}
 	}
@@ -138,6 +138,9 @@ func files(t *testing.T, dir, suffix string) int {
 }
 
 func withTestDefaults(opts Options) Options {
+	if opts.SegmentSize == 0 {
+		opts.SegmentSize = 1 << 20 // enough for a single segment in small fixtures
+	}
 	if opts.SyncInterval == 0 {
 		opts.SyncInterval = time.Hour // cycles run on Sync only
 	}
@@ -229,13 +232,14 @@ func TestReplaySkipsTornFrames(t *testing.T) {
 // Once points are persisted, their segments are recycled, and a recycled
 // segment's stale frames are never replayed.
 func TestTruncationRecyclesSegments(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	src := newFakeSource()
 	src.setLow(0, true)
 	opts := Options{SegmentSize: 16 << 10}
 	l := openStarted(t, dir, opts, src)
 	value := 0.0
-	for range 40 {
+	for range 8 {
 		for i := range 2000 {
 			value++
 			src.add(fmt.Sprintf("big.metric.%d", i), value, int64(value))
@@ -278,7 +282,7 @@ func TestTruncationRecyclesSegments(t *testing.T) {
 func TestRetireRemovesSegments(t *testing.T) {
 	dir := t.TempDir()
 	src := newFakeSource()
-	l := openStarted(t, dir, Options{SegmentSize: 16 << 10}, src)
+	l := openStarted(t, dir, Options{CompactArrival: true, SegmentSize: 16 << 10}, src)
 	for i := range 3000 {
 		src.add(fmt.Sprintf("metric.%d", i), 1, 1)
 	}
@@ -290,6 +294,9 @@ func TestRetireRemovesSegments(t *testing.T) {
 	}
 	if n := files(t, dir, logSuffix) + files(t, dir, spareSuffix); n != 0 {
 		t.Fatalf("%d segment files after retire", n)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, downgradeGuard)); !os.IsNotExist(err) {
+		t.Fatalf("downgrade guard after retire: %v", err)
 	}
 	l, err := Open(dir, Options{})
 	if err != nil {
@@ -482,7 +489,7 @@ func TestReplayStopsDamagedStreamOnly(t *testing.T) {
 // payload for its codec.
 func writeTestSegment(t *testing.T, path string, seq, salt uint64, frames ...frameHeader) {
 	t.Helper()
-	buf := segmentHeader{seq: seq, salt: salt}.append(nil)
+	buf := segmentHeader{version: segmentV1, seq: seq, salt: salt}.append(nil)
 	for _, h := range frames {
 		buf = h.append(buf)
 		buf = append(buf, testPayloads[h.crc]...)

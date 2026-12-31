@@ -110,7 +110,7 @@ func sealedCPU() int64 {
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
 		panic(err)
 	}
-	return (u.Utime.Sec+u.Stime.Sec)*1e9 + int64(u.Utime.Usec+u.Stime.Usec)*1000
+	return u.Utime.Nano() + u.Stime.Nano()
 }
 func BenchmarkSealedEncode(b *testing.B) {
 	for _, n := range []int{128, 4096} {
@@ -237,9 +237,18 @@ func TestSealedIntegerRunsExact(t *testing.T) {
 }
 
 func TestSealedDeltaSelectionSizes(t *testing.T) {
+	t.Parallel()
 	for _, n := range []int{1, 2, 3, 4, 127, 128, 129, 256, 4096, 8192} {
 		for _, kind := range []string{"constant", "linear", "counter", "reset", "gauge", "smooth", "integer", "fractional", "rounded", "float"} {
-			for seed := range 20 {
+			seeds := 20
+			if testing.Short() {
+				seeds = 3
+			}
+			if kind == "constant" || kind == "linear" || kind == "smooth" {
+				// These fixtures produce identical points for every seed.
+				seeds = 1
+			}
+			for seed := range seeds {
 				points := sealedEncodeFixture(kind, n, int64(seed))
 				before, err := legacyEncodeSealedPoints(points, 60)
 				if err != nil {

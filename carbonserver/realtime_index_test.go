@@ -22,9 +22,10 @@ import (
 )
 
 func TestRealtimeBurstDuringScan(t *testing.T) {
+	t.Parallel()
 	for _, workers := range []int{1, 2, 4} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
-			cachePath, root, _ := snapshotFixture(t)
+			cachePath, root, _ := mutableSnapshotFixture(t)
 			c := cache.New()
 			l := NewCarbonserverListener(c.Get)
 			l.SetWhisperData(root)
@@ -312,22 +313,32 @@ func TestRealtimeIndexDisabled(t *testing.T) {
 }
 
 func TestRealtimeCursorSurvivesSplitsAndPrune(t *testing.T) {
+	t.Parallel()
 	l := NewCarbonserverListener(nil)
 	l.SetWhisperData("/tmp")
 	got, want := newTrie(".wsp", 0, nil), newTrie(".wsp", 0, nil)
+	// Give every namespace/service pair at least four metrics so
+	// reordering and pruning revisit shared prefixes in each generation.
+	const namespaces, services = 17, 53
+	const count = 4*namespaces*services + 1
+	type metric struct{ name, path string }
+	metrics := make([]metric, count)
+	for n := range metrics {
+		name := fmt.Sprintf("ns%d.service%d.metric%d.value", n%namespaces, n%services, n)
+		path, _ := l.storableMetricPath(name)
+		metrics[n] = metric{name, path}
+	}
 	for generation := range 3 {
 		got.root.gen++
 		want.root.gen++
-		for i := range 10000 {
+		for i := range metrics {
 			// Permuting shared-prefix names forces radix splits and cursor invalidation.
-			n := (i * 7919) % 10000
+			n := (i * 7919) % count
 			if generation > 0 && n%3 == 0 {
 				continue
 			}
-			name := fmt.Sprintf("ns%d.service%d.metric%d.value", n%17, n%53, n)
-			l.insertRealtimeMetric(got, name)
-			path, _ := l.storableMetricPath(name)
-			_, _ = want.insert(path, 0, 0, 0, 0)
+			l.insertRealtimeMetric(got, metrics[n].name)
+			_, _ = want.insert(metrics[n].path, 0, 0, 0, 0)
 		}
 		got.prune()
 		want.prune()

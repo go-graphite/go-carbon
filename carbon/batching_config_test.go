@@ -41,15 +41,11 @@ func TestWriteoutBatchingConfig(t *testing.T) {
 		{"missing threshold", 0, time.Second, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			path := testConfig(t, t.TempDir())
-			cfg, err := ReadConfig(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			path, cfg := readTestConfig(t, t.TempDir())
 			cfg.Cache.WriteoutMinPoints, cfg.Cache.WriteoutMaxDelay = tt.min, Duration{tt.delay}
 			writeBatchingConfig(t, path, cfg)
 			app := New(path)
-			err = app.ParseConfig()
+			err := app.ParseConfig()
 			if (err != nil) != tt.invalid {
 				t.Fatalf("ParseConfig=%v; invalid=%v", err, tt.invalid)
 			}

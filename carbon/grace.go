@@ -69,6 +69,19 @@ func (app *App) DumpStop() (err error) {
 		app.closeInputLog()
 		return err
 	}
+	if app.v2Mirror != nil {
+		defer app.stopV2Mirror()
+	}
+	if app.Config.PrometheusWritable() {
+		app.stopAll()
+		return nil
+	}
+	if app.Config.PrometheusReadOnly() {
+		if app.Carbonserver != nil {
+			return app.Carbonserver.Stop()
+		}
+		return nil
+	}
 	if app.Buckyd != nil {
 		app.Buckyd.CancelTransfers()
 	}
@@ -385,8 +398,12 @@ func (app *App) DumpStop() (err error) {
 	if handover == nil {
 		stopped := make(chan struct{})
 		go func() { defer close(stopped); app.stopInputListeners() }()
+		notice := app.inputCleanupNotice
+		if notice <= 0 {
+			notice = 5 * time.Second
+		}
 		select {
-		case <-time.After(5 * time.Second):
+		case <-time.After(notice):
 			logger.Info("waiting for input cleanup with read listeners available")
 			<-stopped
 		case <-stopped:
@@ -693,7 +710,7 @@ func readHandoffPath(conf *Config) string { return path.Join(conf.Dump.Path, "re
 // offers it. Call it as early as possible after parsing the config: a stopping
 // instance waits only handoff.RegisterTimeout before closing its listener.
 func (app *App) RegisterReadHandoff() {
-	if app.Config.Dump.Path != "" && app.Config.Carbonserver.Enabled {
+	if !app.Config.PrometheusReadOnly() && app.Config.Dump.Path != "" && app.Config.Carbonserver.Enabled {
 		app.handoffClaim = handoff.Register(readHandoffPath(app.Config))
 	}
 }

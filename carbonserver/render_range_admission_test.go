@@ -20,15 +20,23 @@ func TestRenderRangeAdmissionBounded(t *testing.T) {
 	}
 	c := l.queryRangeCache.Load()
 	const now = 1700100000
-	// Exercise the real 64MiB retained budget with more history than fits.
+	// Fill the real 64MiB budget and observe one eviction. The cache
+	// copies the entry's values, so the input series can be reused.
+	series := admissionSeries("", 65536)
+	evicted := false
 	for i := range 200 {
-		c.put(admissionSeries(fmt.Sprintf("budget.%d", i), 65536), 1, now)
+		series.Metadata.Name = fmt.Sprintf("budget.%d", i)
+		c.put(series, 1, now)
 		if c.used > c.limit {
 			t.Fatal("exceeded 64MiB budget")
 		}
+		if len(c.entries) < i+1 {
+			evicted = true
+			break
+		}
 	}
-	if c.used < c.limit-(1<<20) {
-		t.Fatalf("did not pressure budget: %d", c.used)
+	if !evicted || c.used < c.limit-(1<<20) || c.get("budget.0") != nil || c.get(series.Metadata.Name) == nil {
+		t.Fatalf("did not evict at the retained budget: %d bytes", c.used)
 	}
 	oversize := admissionSeries("oversize", 131072)
 	c.put(oversize, 1, now)
@@ -36,8 +44,7 @@ func TestRenderRangeAdmissionBounded(t *testing.T) {
 		t.Fatal("admitted entry above 1MiB")
 	}
 	// Covering entries must be rejected before cloning their arrays.
-	same := admissionSeries("budget.199", 65536)
-	if got := testing.AllocsPerRun(20, func() { c.put(same, 1, now) }); got != 0 {
+	if got := testing.AllocsPerRun(20, func() { c.put(series, 1, now) }); got != 0 {
 		t.Fatalf("covered prefix allocated: %v", got)
 	}
 	// A large admission may not evict an unbounded number of tiny entries.

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -29,9 +30,12 @@ func writeMigrationLease(t *testing.T, path string, workers int, generation uint
 }
 
 func TestMigrationBudgetResizesAndExpires(t *testing.T) {
-	if isolatedTestProcess(t) {
-		return
-	}
+	requireFullCarbonTest(t)
+	t.Parallel()
+	synctest.Test(t, testMigrationBudgetResizesAndExpires)
+}
+
+func testMigrationBudgetResizesAndExpires(t *testing.T) {
 	now := time.Now()
 	path := filepath.Join(t.TempDir(), "control.json")
 	b := newMigrationBudget(4)
@@ -46,10 +50,11 @@ func TestMigrationBudgetResizesAndExpires(t *testing.T) {
 	}
 	waiter := make(chan bool, 1)
 	go func() { waiter <- b.acquire() }()
+	synctest.Wait()
 	select {
 	case <-waiter:
 		t.Fatal("exceeded the active limit")
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	apply(2, 2)
 	select {
@@ -64,10 +69,11 @@ func TestMigrationBudgetResizesAndExpires(t *testing.T) {
 	b.release()
 	b.release()
 	go func() { waiter <- b.acquire() }()
+	synctest.Wait()
 	select {
 	case <-waiter:
 		t.Fatal("paused migration admitted work")
-	case <-time.After(20 * time.Millisecond):
+	default:
 	}
 	apply(4, 4)
 	select {
@@ -125,8 +131,11 @@ func TestMigrationControlsPreserveTraversalAndLiveWrites(t *testing.T) {
 		return err == nil && len(x.Archives[0].Points) == 1 && x.Archives[0].Points[0].Value == 73.5
 	})
 	writeMigrationLease(t, control, 2, 2, expires)
+	// Let the production watcher pick up the first update, then use the
+	// same refresh path directly for the remaining lease transitions.
 	waitMigration(t, func() bool { limit, active, _ := b.status(); return limit == 2 && active > 0 })
 	writeMigrationLease(t, control, 0, 3, expires)
+	b.refresh(control, time.Now())
 	waitMigration(t, func() bool { limit, _, _ := b.status(); return limit == 0 })
 	if err := syscall.Flock(int(cold.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
@@ -136,6 +145,7 @@ func TestMigrationControlsPreserveTraversalAndLiveWrites(t *testing.T) {
 		t.Fatal("paused audit published shared reads")
 	}
 	writeMigrationLease(t, control, 4, 4, expires)
+	b.refresh(control, time.Now())
 	waitMigration(t, app.sharedStoreReads.Load)
 	if app.liveStoreMigration.Load() != m {
 		t.Fatal("resource change replaced traversal state")

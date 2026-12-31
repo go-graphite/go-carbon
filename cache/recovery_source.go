@@ -14,11 +14,28 @@ type RecoverySource struct {
 	stream   *RecoveryStream
 	sequence uint64
 	journal  bool
+	captured bool
 	pending  atomic.Int64
 }
 
 func (s *RecoveryStream) Next() *RecoverySource {
 	return &RecoverySource{stream: s, sequence: s.next.Add(1)}
+}
+
+// NextCaptured identifies raw input buffered before quota admission. Replaying
+// it must enforce creation limits even though the source is already durable.
+func (s *RecoveryStream) NextCaptured() *RecoverySource {
+	source := s.Next()
+	source.captured = true
+	return source
+}
+
+// SetCreationThrottle checks storage limits for diverted live input and raw
+// capture replay. Accepted checkpoint/journal history remains exempt. Configure
+// before starting receivers, like SetThrottleWithHash. The callback must be
+// safe both with and without a cache shard lock and must not reenter the cache.
+func (c *Cache) SetCreationThrottle(throttle func(*points.Points, bool) bool) {
+	c.creationThrottle = throttle
 }
 
 // NextJournal identifies records whose durable authority is the continuous
@@ -46,7 +63,7 @@ func (c *Cache) HasPendingRecovery() bool { return c.pending.Load() != nil }
 // identity, including replacements/retries. No file I/O or callback runs under
 // the cache lock. The source owner polls Pending and reclaims only a prefix.
 func (c *Cache) AddRecoveredFrom(p *points.Points, source *RecoverySource) {
-	c.addWithRestore(p, true, true, false, nil, source)
+	c.addWithRestore(p, true, true, false, source)
 }
 
 // A batch can contain one previous epoch and its current partition. Retain the
@@ -65,11 +82,11 @@ func (r recoverySourceRefs) each(visit func(*RecoverySource)) {
 	}
 }
 
-// AddCapturedFrom keeps the normal batching clock for an owner already at
-// its live frontier. Its record is already durable; shared admission has
-// reserved capacity, so applying live drop quotas again would lose that record.
+// AddCapturedFrom keeps the normal batching clock for current-epoch capture.
+// Capacity is already reserved and its source stays durable;
+// a raw capture source still checks creation quotas before entering the cache.
 func (c *Cache) AddCapturedFrom(p *points.Points, source *RecoverySource) {
-	c.addWithRestore(p, false, true, false, nil, source)
+	c.addWithRestore(p, false, true, false, source)
 }
 func (s *Shard) trackSource(p *points.Points, source *RecoverySource) {
 	if source == nil {

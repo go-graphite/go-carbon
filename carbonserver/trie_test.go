@@ -802,16 +802,18 @@ func TestTrieConcurrentReadWrite(t *testing.T) {
 	trieIndex := newTrie(".wsp", 0, nil)
 	random := rand.New(rand.NewSource(1))
 	firstSeenAt := time.Now().Unix()
-	const factor = 100
+	// Three levels with both shared prefixes and distinct siblings are
+	// enough to overlap insertion, pruning and reads across generations.
+	const factor = 25
 	var suffixes [factor]string
 	for k := range suffixes {
 		suffixes[k] = strconv.Itoa(k) + ".wsp"
 	}
 	paths := make([]string, factor*factor*factor)
 	// All names live for the full test; keep their bytes in one immutable
-	// allocation instead of a million separate allocations under the race detector.
+	// allocation instead of allocating each path under the race detector.
 	var names strings.Builder
-	names.Grow(len(paths) * len("/level-0-99/level-1-99/level-2-99.wsp"))
+	names.Grow(len(paths) * len("/level-0-24/level-1-24/level-2-24.wsp"))
 	for i := range factor {
 		for j := range factor {
 			prefix := "/level-0-" + strconv.Itoa(i) + "/level-1-" + strconv.Itoa(j) + "/level-2-"
@@ -824,7 +826,7 @@ func TestTrieConcurrentReadWrite(t *testing.T) {
 		}
 	}
 	// The writer inserts in ordinal order. This watermark is the same
-	// membership oracle as a map, without retaining another million names.
+	// membership oracle as a map, without retaining another copy of the names.
 	var inserted atomic.Int64
 	checks := make(chan struct{})
 	go func() {
@@ -1183,14 +1185,14 @@ func TestTrieCreateThrottle(t *testing.T) {
 		for _, m := range input1 {
 			insertAndThrottle(tindex, m, false)
 		}
-		if tindex.throttledCreates > 0 {
-			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates, 0)
+		if tindex.throttledCreates.Load() > 0 {
+			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates.Load(), 0)
 		}
 		for _, m := range input2 {
 			insertAndThrottle(tindex, m, true)
 		}
-		if tindex.throttledCreates != uint64(len(input2)) {
-			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates, len(input2))
+		if tindex.throttledCreates.Load() != uint64(len(input2)) {
+			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates.Load(), len(input2))
 		}
 		time.Sleep(time.Second)
 		synctest.Wait()
@@ -1220,8 +1222,8 @@ func TestTrieCreateThrottle(t *testing.T) {
 		for _, m := range input3 {
 			insertAndThrottle(tindexNoThrottling, m, false)
 		}
-		if tindexNoThrottling.throttledCreates != 0 {
-			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates, 0)
+		if tindexNoThrottling.throttledCreates.Load() != 0 {
+			t.Errorf("throttledCreates metrics counter is %d, wants %d", tindex.throttledCreates.Load(), 0)
 		}
 
 	})
@@ -1715,7 +1717,7 @@ func TestTrieQuotaThroughputWithDelayedReset(t *testing.T) {
 		return true
 	})
 	sort.Strings(namespaces)
-	if got, want := namespaces, []string{"/", "sys.app.server-001", "sys.app.server-002"}; !reflect.DeepEqual(got, want) {
+	if got, want := namespaces, []string{"sys.app.server-001", "sys.app.server-002"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("namespaces = %s; want %s", got, want)
 	}
 
