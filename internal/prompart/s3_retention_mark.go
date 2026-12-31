@@ -86,6 +86,7 @@ type IntakeReclaimer struct {
 	compact                            *compactProofReclaimer
 	managedExpiry                      *compactProofReclaimer
 	compactOrphanCursors               [2]string
+	compactChildrenAbsent              map[string]bool
 	draft                              intakeDeletePlan // Stable inputs for retries of one rebase.
 	closed                             bool             // protected by the checkpoint lease mutex
 }
@@ -390,6 +391,16 @@ func (r *IntakeReclaimer) sortRetirementKeys(plan intakeDeletePlan) {
 	})
 }
 
+const compactChildPlanSubdir = "children/"
+
+func (r *IntakeReclaimer) deletePlanName(key string) string {
+	name := strings.TrimPrefix(key, r.planPrefix)
+	if r.managedExpiry != nil {
+		name = strings.TrimPrefix(name, compactChildPlanSubdir)
+	}
+	return name
+}
+
 func (r *IntakeReclaimer) encodePlan(plan intakeDeletePlan) (string, []byte, error) {
 	if !r.validPlan(plan) {
 		return "", nil, errors.New("invalid S3 proof deletion plan")
@@ -401,7 +412,11 @@ func (r *IntakeReclaimer) encodePlan(plan intakeDeletePlan) (string, []byte, err
 	if int64(len(raw)) > r.planLimit() {
 		return "", nil, errors.New("S3 proof deletion plan exceeds size limit")
 	}
-	return fmt.Sprintf("%s%x", r.planPrefix, sha256.Sum256(raw)), raw, nil
+	prefix := r.planPrefix
+	if plan.Expiry != nil && plan.Expiry.Replacement != "" {
+		prefix += compactChildPlanSubdir // Older binaries skip this subtree.
+	}
+	return fmt.Sprintf("%s%x", prefix, sha256.Sum256(raw)), raw, nil
 }
 
 // StageCompact records the same recovery cohort as Stage, including exact

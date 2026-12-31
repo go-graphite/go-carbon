@@ -39,6 +39,13 @@ type intakeDeleteMark struct {
 	Compact *compactDeleteMark `json:",omitempty"`
 }
 
+func (plan intakeDeletePlan) expiryDeleteBatch() int {
+	if plan.Expiry != nil && plan.Expiry.Replacement != "" {
+		return compactDeletePageLimit
+	}
+	return retentionDeleteBatch
+}
+
 // Sweep verifies the current recovery base, then revisits exact immutable
 // plans. verify must authenticate the image, its scope and its committed seal.
 func (r *IntakeReclaimer) Sweep(ctx context.Context, verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) error {
@@ -365,7 +372,7 @@ func (r *IntakeReclaimer) readProgress(ctx context.Context, key string, plan int
 	if etag == "" || decodeProofProgress(raw, &cursor, version) != nil || cursor.Next < 0 || cursor.Version != version ||
 		cursor.Next > len(plan.Keys) || mark.At.IsZero() && (cursor.Next != initial.Next || cursor.Abandoned && version == 0 || cursor.PageEnd != initial.PageEnd) ||
 		cursor.PageEnd != 0 && (version != 3 || cursor.PageEnd <= cursor.Next ||
-			cursor.PageEnd > len(plan.Keys) || plan.Compact == nil && cursor.PageEnd-cursor.Next > retentionDeleteBatch ||
+			cursor.PageEnd > len(plan.Keys) || plan.Compact == nil && cursor.PageEnd-cursor.Next > plan.expiryDeleteBatch() ||
 			plan.Compact != nil && cursor.PageEnd > r.compactDeletePageEnd(plan, cursor.Next)) ||
 		len(cursor.Results) != 0 && (plan.Compact == nil || cursor.ResultsFrom < 0 || cursor.ResultsFrom > cursor.Next ||
 			len(cursor.Results) > (compactDeletePageLimit+3)/4 ||

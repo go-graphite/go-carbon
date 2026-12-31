@@ -210,6 +210,7 @@ type compactClosureInputs struct {
 	checked    *compactClosureReceipt // Already checked in this same operation.
 	copiedFrom *compactClosureReceipt // Structural evidence from the source bucket.
 	floor      queryCatalog           // This endpoint's authenticated retirement floor.
+	copyParent *compactClosureReceipt // Authenticated mirror closure, only for source copy planning.
 }
 
 func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID,
@@ -249,7 +250,8 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 			_, committed := compactGenerationIndex(retained, g)
 			requireBodies := verification == floatVerifyBodies && !committed
 			checked, ok := compactClosureArchive(input.checked, g)
-			if audited(g) || ok && (checked.Bodies || !requireBodies) {
+			_, retained := compactClosureArchive(input.copyParent, g)
+			if retained || audited(g) || ok && (checked.Bodies || !requireBodies) {
 				continue
 			}
 			if a, ok := compactClosureArchive(input.previous, g); ok && (a.Bodies || !requireBodies) {
@@ -273,7 +275,9 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 		g := generations[i]
 		var a verifiedCompactArchive
 		var err error
-		if audited(g) {
+		if archive, ok := compactClosureArchive(input.copyParent, g); ok {
+			a = archive
+		} else if audited(g) {
 			prior, _ := compactClosureArchive(input.previous, g)
 			authority := audit.authority
 			if fullAudit {

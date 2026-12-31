@@ -31,6 +31,7 @@ func TestPrometheusCompactProofPageRequests(t *testing.T) {
 		{1001, 3, 3, []int{1000, 1}},
 	} {
 		t.Run(fmt.Sprint(tc.keys), func(t *testing.T) {
+			t.Parallel()
 			var backend http.Handler
 			var tracking bool
 			var mu sync.Mutex

@@ -1,6 +1,7 @@
 package prompart
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
@@ -31,6 +32,8 @@ type CompactCatalogCopy struct {
 	Root    string
 	Through uint64
 	Objects []CompactCatalogCopyObject
+
+	verified *compactClosureReceipt
 }
 
 type CompactCatalogCopyObject struct {
@@ -87,7 +90,17 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 	if proof.Mirror != nil && proof.Mirror.Attempt == attempt {
 		attempt = "owner-sync-b"
 	}
-	if proof.Mirror != nil && proof.Mirror.Root == current.pointer.Root &&
+	target := current
+	if m.finalMirror {
+		target, _, err = finalCompactCopyRoot(current)
+		if err != nil {
+			return err
+		}
+	}
+	if target.pointer.Root == "" && state.state.Holds[compactCopyHoldPrefix+attempt].Kind == "" {
+		return nil // No contiguous final coverage yet.
+	}
+	if proof.Mirror != nil && proof.Mirror.Root == target.pointer.Root &&
 		state.state.Holds[compactCopyHoldPrefix+attempt].Kind == "" {
 		mirror, receipt, _, err := m.readDestinationCatalog(ctx, m.publisher.prefix, r.owner)
 		if err != nil {
@@ -127,7 +140,7 @@ func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
 	if err := group.Wait(); err != nil {
 		return err
 	}
-	_, err = r.commitCompactCatalogCopy(ctx, attempt, tags)
+	_, err = r.commitCompactCatalogCopy(ctx, attempt, tags, plan.verified)
 	return err
 }
 
@@ -207,9 +220,34 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 	}
 	if root.pointer.Root == "" {
 		root = current
+		if m.finalMirror {
+			projected, raw, err := finalCompactCopyRoot(root)
+			if err != nil || projected.pointer.Root == "" {
+				return copyPlan, errors.Join(err, ErrS3CatalogCoverage)
+			}
+			root = projected
+			if raw != nil {
+				pin := mustCatalogPin(root.pointer.Root)
+				key := catalogRoot + prefix + "/root/" + root.pointer.Root
+				if err := m.publisher.put(ctx, key, bytes.NewReader(raw), int64(len(raw)), pin); err != nil {
+					return copyPlan, err
+				}
+			}
+		}
 	}
 	keys := make(map[string]struct{})
-	if _, err := m.verifyClosure(ctx, root, r.owner, false, keys, floatVerifySampleReceipt, queryCatalog{}); err != nil {
+	parent, err := m.compactCopyParent(ctx, root, proof.Mirror, r.owner)
+	if err != nil {
+		return copyPlan, err
+	}
+	var verified *compactClosureReceipt
+	if parent == nil {
+		verified, err = m.verifyClosure(ctx, root, r.owner, false, keys, floatVerifySampleReceipt, queryCatalog{})
+	} else {
+		input := compactClosureInputs{previous: m.primaryClosure.latest.Load(), copyParent: parent}
+		verified, err = s.verifyCompactClosure(ctx, prefix, root, r.owner, m.binding, false, input, keys, floatVerifySampleReceipt)
+	}
+	if err != nil {
 		return copyPlan, err
 	}
 	ordered := slices.Sorted(maps.Keys(keys))
@@ -217,9 +255,25 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 	targetRoot := catalogRoot + m.copyPrefix + "/"
 	sourceShard := s3PublicationRoot + hex.EncodeToString([]byte(sourceRoot+"generation/"))
 	targetShard := s3PublicationRoot + hex.EncodeToString([]byte(targetRoot+"generation/"))
+	toCopy := ordered
+	if parent != nil {
+		newKeys := map[string]struct{}{sourceRoot + "root/" + root.pointer.Root: {}}
+		owner := root.root.Owners[0]
+		for i, g := range owner.Generations {
+			if _, ok := compactClosureArchive(parent, g); ok {
+				continue
+			}
+			shard := catalogShard(prefix, owner.Owner, g)
+			a := verified.Archive[i]
+			for j := range a.Objects {
+				newKeys[a.key(shard, j)] = struct{}{}
+			}
+		}
+		toCopy = slices.Sorted(maps.Keys(newKeys))
+	}
 	copyPlan = CompactCatalogCopy{Root: root.pointer.Root, Through: root.anchor(prefix, r.owner).Through,
-		Objects: make([]CompactCatalogCopyObject, 0, len(ordered))}
-	for _, key := range ordered {
+		Objects: make([]CompactCatalogCopyObject, 0, len(toCopy)), verified: verified}
+	for _, key := range toCopy {
 		object := CompactCatalogCopyObject{Source: key}
 		if suffix, ok := strings.CutPrefix(key, sourceRoot); ok {
 			object.Destination = targetRoot + suffix
@@ -247,10 +301,32 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 	if !hold.valid() {
 		return CompactCatalogCopy{}, ErrS3CatalogCoverage
 	}
-	if err := s.installCatalogHold(ctx, prefix, seals, name, hold, state); err != nil {
-		return CompactCatalogCopy{}, err
+	if !m.finalMirror || state.state.Holds[name].Kind == "" {
+		if err := s.installCatalogHold(ctx, prefix, seals, name, hold, state); err != nil {
+			return CompactCatalogCopy{}, err
+		}
 	}
 	return copyPlan, nil
+}
+
+// The durable receipt and the destination floor must name the same exact
+// predecessor as the structural receipt. An uncertain CAS or cold cache
+// takes the complete copy and verification path.
+func (m *compactProofReclaimer) compactCopyParent(ctx context.Context, next committedCatalog, receipt *CompactCatalogCopyReceipt,
+	owner v2part.PartID,
+) (*compactClosureReceipt, error) {
+	if !m.finalMirror || receipt == nil {
+		return nil, nil
+	}
+	parent := m.mirrorClosure.latest.Load()
+	if parent == nil || parent.Root != receipt.Root || !next.root.follows(parent.Catalog) {
+		return nil, nil
+	}
+	previous, state, _, err := m.readDestinationCatalog(ctx, m.publisher.prefix, owner)
+	if err != nil || !receipt.matches(previous, state) || state.state.Floor.Root != receipt.Root {
+		return nil, err
+	}
+	return parent, nil
 }
 
 func (m *compactProofReclaimer) heldCopyRoot(ctx context.Context, s *s3ReadSource, state managedCatalogState, name string,
@@ -281,6 +357,9 @@ func (m *compactProofReclaimer) heldCopyRoot(ctx context.Context, s *s3ReadSourc
 	if result.pointer.Root == "" || !current.root.follows(result.root) {
 		return committedCatalog{}, ErrS3CatalogCoverage
 	}
+	if m.finalMirror && result.root.Owners[0].finalCompactPrefix() != len(result.root.Owners[0].Generations) {
+		return committedCatalog{}, ErrS3CatalogCoverage
+	}
 	return result, nil
 }
 
@@ -288,10 +367,12 @@ func (m *compactProofReclaimer) heldCopyRoot(ctx context.Context, s *s3ReadSourc
 // destination bucket, advances its pointer under the destination fence, then
 // records the primary receipt and releases the hold in one registry CAS.
 func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt string) (CompactCatalogCopyReceipt, error) {
-	return r.commitCompactCatalogCopy(ctx, attempt, nil)
+	return r.commitCompactCatalogCopy(ctx, attempt, nil, nil)
 }
 
-func (r *IntakeReclaimer) commitCompactCatalogCopy(ctx context.Context, attempt string, tags *compactWriteTags) (CompactCatalogCopyReceipt, error) {
+func (r *IntakeReclaimer) commitCompactCatalogCopy(ctx context.Context, attempt string, tags *compactWriteTags,
+	verifiedSource *compactClosureReceipt,
+) (CompactCatalogCopyReceipt, error) {
 	var result CompactCatalogCopyReceipt
 	m := r.compact
 	name := compactCopyHoldPrefix + attempt
@@ -341,7 +422,10 @@ func (r *IntakeReclaimer) commitCompactCatalogCopy(ctx context.Context, attempt 
 		return result, ErrS3CatalogCoverage
 	}
 	copied := committedCatalog{root: root, pointer: catalogPointer{Root: held.pointer.Root, Floors: root.floors()}}
-	input := compactClosureInputs{checked: verified, copiedFrom: m.primaryClosure.latest.Load()}
+	if verifiedSource == nil {
+		verifiedSource = m.primaryClosure.latest.Load()
+	}
+	input := compactClosureInputs{checked: verified, copiedFrom: verifiedSource}
 	closure, err := d.verifyCompactClosure(ctx, m.copyPrefix, copied, r.owner, m.binding, true, input, nil, floatVerifySampleReceipt)
 	if err != nil {
 		return result, err

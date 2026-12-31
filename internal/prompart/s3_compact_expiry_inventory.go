@@ -42,6 +42,9 @@ func (r *IntakeReclaimer) compactExpiryInventoryEmpty(ctx context.Context, f Int
 		mirror.state.Floor.Root != destination.pointer.Root || !proof.Mirror.matches(destination, mirror) {
 		return false
 	}
+	for range r.compactChildCandidates(current, destination) {
+		return false
+	}
 	pin := hex.EncodeToString(f.Base.Catalog.Root[:])
 	_, complete = s.compactExpiryRootInventory(ctx, m.prefix, current.pointer.Root, pin, true)
 	if !complete {

@@ -449,6 +449,9 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
+	if cfg.CompactCascade {
+		p.reclaim.UseFinalCompactMirror()
+	}
 	if err := p.openCompactCatalog(ctx, cfg.CompactCatalogPrefix, cfg.RequireManagedCompact || cfg.reclaim != nil && cfg.CompactCatalogPrefix != "", cfg.CompactCascade); err != nil {
 		return nil, err
 	}

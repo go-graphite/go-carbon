@@ -322,8 +322,14 @@ func (p *S3BlockPublisher) SetCatalogRetentionHold(ctx context.Context, prefix, 
 		}
 	}
 	for _, key := range hold.Keys {
-		if compact := receipt.state.Compact; compact != nil && (compact.closedProofKey(key) || compact.closedLooseKey(p.prefix, key)) {
-			return fmt.Errorf("%w: proof %q can no longer acquire a hold", ErrS3CatalogCoverage, key)
+		if compact := receipt.state.Compact; compact != nil {
+			closed, err := compact.closedProofKey(ctx, s, key)
+			if err != nil {
+				return err
+			}
+			if closed || compact.closedLooseKey(p.prefix, key) {
+				return fmt.Errorf("%w: proof %q can no longer acquire a hold", ErrS3CatalogCoverage, key)
+			}
 		}
 		call, cancel := context.WithTimeout(ctx, s.timeout)
 		_, err := s.client.HeadObject(call, &s3.HeadObjectInput{Bucket: &s.bucket, Key: &key})
