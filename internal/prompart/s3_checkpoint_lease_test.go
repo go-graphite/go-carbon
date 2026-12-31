@@ -15,7 +15,7 @@ func TestIntakeCheckpointExpiredWriter(t *testing.T) {
 		start:      time.Now().Add(-intakeLeaseSafe),
 		checkpoint: &intakeCheckpointLease{},
 	}
-	if err := lease.CommitCheckpointGroup(t.Context(), "request-1", 1, 1, []byte("frame")); !errors.Is(err, ErrIntakeFenced) {
+	if _, err := lease.CommitCheckpointGroup(t.Context(), "request-1", 1, 1, []byte("frame")); !errors.Is(err, ErrIntakeFenced) {
 		t.Fatalf("group commit with expired proof: %v", err)
 	}
 	if err := lease.RecoverJournalFrontier(t.Context(), 1); !errors.Is(err, ErrIntakeFenced) {

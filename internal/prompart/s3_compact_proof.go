@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,12 +15,14 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/inputlog"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-const compactCohortBytes = 32 << 10
+const (
+	compactCohortBytes           = 32 << 10
+	compactCheckpointObjectBytes = 257 << 20 // Includes the stored compression header.
+)
 
 type compactProofPhase uint8
 
@@ -306,21 +307,16 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 	journal := make([]intakeDeleteKey, 0, len(groups))
 	for _, group := range groups {
 		if group.First != first || group.Last < first || group.Last > after.Through ||
-			group.Bytes == 0 || group.Bytes > MaxIntakeJournalBytes {
+			group.Last-first >= inputlog.MaxRequestGroup || group.Bytes == 0 || group.Bytes > MaxIntakeJournalBytes {
 			return errors.New("compact proof splits or skips a journal group")
 		}
 		key := fmt.Sprintf("%srequest-%020d", r.scope.journal, first)
-		raw, etag, err := r.read(ctx, key, int64(group.Bytes))
+		ref, err := r.captureCompactJournal(ctx, key, group)
 		if err != nil {
 			return err
 		}
-		records, err := inputlog.ParseRequestSegment(raw, first)
-		if err != nil || uint64(len(records)) != group.Last-first+1 || uint64(len(raw)) != group.Bytes || etag == "" {
-			return errors.Join(err, errors.New("compact proof differs from the committed journal frame"))
-		}
-		digest := sha256.Sum256(raw)
-		journal = append(journal, intakeDeleteKey{Key: key, ETag: etag, Bytes: group.Bytes,
-			First: first, Last: group.Last, SHA256: &digest})
+		ref.First, ref.Last = first, group.Last
+		journal = append(journal, ref)
 		first = group.Last + 1
 	}
 	if first != after.Through+1 {
@@ -333,7 +329,7 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 	last := after.Through
 	for _, link := range links {
 		if link.Through != last || link.First <= before.Base.Through || link.First > last ||
-			link.BodyDigest == (v2part.Digest{}) {
+			link.BodyDigest == (v2part.Digest{}) || link.BodyBytes < 0 || link.BodyBytes > compactCheckpointObjectBytes {
 			return errors.New("compact proof does not join the predecessor checkpoint chain")
 		}
 		key := intakeCheckpointKey(r.checkpoint, r.owner, last, link.Digest)
@@ -342,7 +338,11 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 			increment = &link.Increment
 			key = intakeIncrementKey(r.checkpoint, r.owner, *increment)
 		}
-		ref, err := r.captureCompactObject(ctx, key, link.BodyDigest, -1)
+		size := link.BodyBytes
+		if size == 0 {
+			size = -1 // A legacy preparation receipt still pins the body digest.
+		}
+		ref, err := r.captureCompactObject(ctx, key, link.BodyDigest, size)
 		if err != nil {
 			return err
 		}
@@ -378,24 +378,70 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 	return add(compactBaseProofs, refs)
 }
 
-func (r *IntakeReclaimer) captureCompactObject(ctx context.Context, key string, digest v2part.Digest, want int64) (intakeDeleteKey, error) {
-	j := r.lease.journal
-	call, cancel := context.WithTimeout(ctx, j.timeout)
-	defer cancel()
-	out, err := j.client.GetObject(call, &s3.GetObjectInput{Bucket: &j.bucket, Key: &key, ChecksumMode: types.ChecksumModeEnabled})
+func (r *IntakeReclaimer) captureCompactJournal(ctx context.Context, key string, group IntakeRetiredGroup) (intakeDeleteKey, error) {
+	if group.BodyDigest != (v2part.Digest{}) {
+		return r.captureCompactObject(ctx, key, group.BodyDigest, int64(group.Bytes))
+	}
+	// Older links pin the frame boundaries but have no independent body
+	// digest. Establish the initial identity by reading and parsing the frame.
+	raw, etag, err := r.read(ctx, key, int64(group.Bytes))
 	if err != nil {
 		return intakeDeleteKey{}, err
 	}
+	records, err := inputlog.ParseRequestSegment(raw, group.First)
+	if err != nil || uint64(len(records)) != group.Last-group.First+1 || uint64(len(raw)) != group.Bytes || etag == "" {
+		return intakeDeleteKey{}, errors.Join(err, errors.New("compact proof differs from the committed journal frame"))
+	}
+	digest := sha256.Sum256(raw)
+	return intakeDeleteKey{Key: key, ETag: etag, Bytes: group.Bytes, SHA256: &digest}, nil
+}
+
+func (r *IntakeReclaimer) captureCompactObject(ctx context.Context, key string, digest v2part.Digest, want int64) (intakeDeleteKey, error) {
 	limit := want
 	if limit < 0 {
-		limit = 257 << 20 // Bound the stored checkpoint and its compression header.
+		limit = compactCheckpointObjectBytes
+	}
+	// The catalog publisher and the journal are bound to the same primary S3 scope.
+	source := r.compact.publisher.source
+	if err := checkCatalogFence(ctx, source.timeout); err != nil {
+		return intakeDeleteKey{}, err
+	}
+	head, err := source.headObjectChecksum(ctx, key)
+	if err != nil {
+		return intakeDeleteKey{}, err
+	}
+	input := &s3.GetObjectInput{Bucket: &source.bucket, Key: &key}
+	if head != nil {
+		length, etag := aws.ToInt64(head.ContentLength), aws.ToString(head.ETag)
+		if pin, ok := fullObjectSHA256(head); ok && pin == digest && etag != "" && head.ContentLength != nil {
+			if length <= 0 || length > limit || want >= 0 && length != want {
+				return intakeDeleteKey{}, fmt.Errorf("%w: compact proof length differs at %q", ErrS3Corrupt, key)
+			}
+			return intakeDeleteKey{Key: key, ETag: etag, Bytes: uint64(length), SHA256: &digest}, nil
+		}
+		if etag != "" {
+			input.IfMatch = head.ETag
+		}
+	}
+
+	// A full-body hash verifies the pin even on endpoints without checksum
+	// headers. A conditional GET binds the stream to any ETag seen on HEAD.
+	j := r.lease.journal
+	if err := checkCatalogFence(ctx, j.timeout); err != nil {
+		return intakeDeleteKey{}, err
+	}
+	call, cancel := context.WithTimeout(ctx, j.timeout)
+	defer cancel()
+	out, err := j.client.GetObject(call, input)
+	if err != nil {
+		return intakeDeleteKey{}, err
 	}
 	hash := sha256.New()
 	length, err := io.Copy(hash, io.LimitReader(out.Body, limit+1))
 	err = errors.Join(err, out.Body.Close())
 	etag := aws.ToString(out.ETag)
 	if err != nil || length <= 0 || length > limit || want >= 0 && length != want || etag == "" ||
-		!bytes.Equal(hash.Sum(nil), digest[:]) || aws.ToString(out.ChecksumSHA256) != base64.StdEncoding.EncodeToString(digest[:]) {
+		input.IfMatch != nil && etag != *input.IfMatch || !bytes.Equal(hash.Sum(nil), digest[:]) {
 		return intakeDeleteKey{}, errors.Join(err, fmt.Errorf("%w: compact proof identity differs at %q", ErrS3Corrupt, key))
 	}
 	return intakeDeleteKey{Key: key, ETag: etag, Bytes: uint64(length), SHA256: &digest}, nil

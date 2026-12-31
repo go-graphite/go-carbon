@@ -52,6 +52,7 @@ type IntakeRetentionGuard func(ctx context.Context, visit func(context.Context, 
 
 type IntakeRetiredGroup struct {
 	First, Last, Bytes uint64
+	BodyDigest         v2part.Digest `json:",omitzero"` // Zero for a legacy checkpoint without a journal pin.
 }
 
 type IntakeRetiredLink struct {
@@ -59,6 +60,7 @@ type IntakeRetiredLink struct {
 	Digest     v2part.Digest
 	Compressed bool
 	BodyDigest v2part.Digest // SHA-256 of the authenticated stored representation.
+	BodyBytes  int64         `json:",omitempty"`
 	First      uint64
 	Increment  IntakeCheckpointIncrement
 }

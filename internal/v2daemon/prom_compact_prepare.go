@@ -50,13 +50,13 @@ func (w *promCompactPreparation) close() {
 // The writer can extend an idle preparer using the bytes it just committed.
 // If the preparer is busy, hand off only the verified link and its addresses.
 func (p *PrometheusStore) noteCompactCheckpoint(ctx context.Context, before prompart.IntakeCheckpointFrontier,
-	link promCheckpointLink, increment prompart.IntakeCheckpointIncrement, raw []byte,
+	link promCheckpointLink, increment prompart.IntakeCheckpointIncrement, raw []byte, storedBytes int,
 ) {
 	catalog := p.archive.compact
 	if catalog == nil || catalog.managed && p.reclaim == nil {
 		return
 	}
-	step := checkpointStep(link, before.Increment, increment, raw, catalog.managed)
+	step := checkpointStep(link, before.Increment, increment, raw, storedBytes, catalog.managed)
 	if catalog.prepareMu.TryLock() {
 		defer catalog.prepareMu.Unlock()
 		w := catalog.preparation
@@ -164,6 +164,10 @@ func (p *PrometheusStore) advanceCompactLinks(ctx context.Context, w *promCompac
 			if err != nil {
 				return err
 			}
+			if step.Proof.BodyBytes == 0 {
+				// Pre-upgrade preparation receipts lack the stored length.
+				step.Proof.BodyBytes = fetched.Proof.BodyBytes
+			}
 			if fetched != step {
 				return errPromCheckpoint
 			}
@@ -247,7 +251,7 @@ func (w *promCompactPreparation) apply(ctx context.Context, step promCheckpointS
 			w.boundary = group
 			if managed {
 				w.groups = append(w.groups, prompart.IntakeRetiredGroup{
-					First: group.first, Last: group.first + group.size - 1, Bytes: group.bytes,
+					First: group.first, Last: group.first + group.size - 1, Bytes: group.bytes, BodyDigest: group.pin,
 				})
 			}
 		})

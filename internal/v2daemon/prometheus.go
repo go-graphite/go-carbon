@@ -1012,7 +1012,7 @@ func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected [
 				preparing <- preparedHead{view, count, err}
 			}()
 		}
-		err := p.writePromJournal(first, group.payloads)
+		pin, err := p.writePromJournal(first, group.payloads)
 		var head preparedHead
 		if preparing != nil {
 			// Join even after a failed PUT. Reconciliation owns the same
@@ -1029,7 +1029,7 @@ func (p *PrometheusStore) finishPromJournal(group *promJournalCommit, rejected [
 			return err
 		}
 		p.sequence += uint64(len(group.payloads))
-		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: group.hasAux})
+		p.delta.groups = append(p.delta.groups, promCheckpointGroup{first: first, auxiliary: group.hasAux, pin: pin})
 		p.delta.auxiliary = append(p.delta.auxiliary, group.auxiliary...)
 		p.bytes += len(group.auxiliary)
 		if preparing == nil {
