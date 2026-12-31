@@ -83,14 +83,15 @@ type Descriptor struct {
 	// DictGeneration is the name dictionary generation an ID-keyed part (schema
 	// IDFileVersion) needs; zero for name-keyed parts.
 	DictGeneration uint64 `json:",omitempty"`
-	// NameIndex is an optional byte range in the immutable SST. It carries
-	// discovery names and a bit identifying envelopes with lifecycle state.
+	// NameIndex locates discovery data in the move descriptor companion.
+	// Older indexed seals carry an uncompressed range in the SST instead.
 	NameIndex NameIndexRange `json:",omitzero"`
 }
 
 type NameIndexRange struct {
 	Offset uint64
 	Bytes  uint64
+	File   Digest `json:",omitzero"`
 }
 
 func validateSpec(s Spec) error {
@@ -159,9 +160,17 @@ func (d Descriptor) validate() error {
 	if d.Bytes == 0 || d.SHA256 == (Digest{}) || d.Coverage.Names == 0 || d.Coverage.Records < d.Coverage.Names {
 		return errors.New("empty part descriptor")
 	}
-	if index := d.NameIndex; index != (NameIndexRange{}) && (byID || d.Encoding != DenseEncoding || index.Offset == 0 ||
-		index.Offset >= d.Bytes || index.Bytes < d.Coverage.Names || index.Bytes >= d.Bytes-index.Offset) {
-		return errors.New("invalid part name index range")
+	if index := d.NameIndex; index != (NameIndexRange{}) {
+		if byID || d.Encoding != DenseEncoding || index.Offset == 0 || index.Bytes == 0 {
+			return errors.New("invalid part name index range")
+		}
+		if index.File != (Digest{}) {
+			if index.Offset >= MaxDescriptorBytes || index.Bytes > MaxDescriptorBytes-index.Offset {
+				return errors.New("invalid move name index range")
+			}
+		} else if index.Offset >= d.Bytes || index.Bytes < d.Coverage.Names || index.Bytes >= d.Bytes-index.Offset {
+			return errors.New("invalid seal name index range")
+		}
 	}
 	first, err := DecodeKey(d.FirstKey)
 	if err != nil {
@@ -260,6 +269,24 @@ func (d Descriptor) Digest() (Digest, error) {
 
 const MaxDescriptorBytes = 16 << 20
 
+const moveDescriptorMagic = "GCV2MOVE1\n"
+
+// MoveDescriptor packages a canonical descriptor and its opaque discovery
+// index in the same transfer object. The SST and its identity are untouched.
+// Keeping the JSON first lets the receipt journal recognize the descriptor.
+// If the index would exceed the descriptor limit, the original descriptor
+// remains usable with streaming discovery.
+func MoveDescriptor(descriptor, index []byte) []byte {
+	if len(index) == 0 || len(moveDescriptorMagic)+len(descriptor)+1+len(index) > MaxDescriptorBytes {
+		return descriptor
+	}
+	out := make([]byte, 0, len(moveDescriptorMagic)+len(descriptor)+1+len(index))
+	out = append(out, descriptor...)
+	out = append(out, '\n')
+	out = append(out, moveDescriptorMagic...)
+	return append(out, index...)
+}
+
 // ParseDescriptor accepts only the canonical representation, rejecting unknown
 // versions, extra/trailing fields, duplicate fields and noncanonical encodings.
 func ParseDescriptor(b []byte) (Descriptor, error) {
@@ -273,10 +300,35 @@ func ParseDescriptor(b []byte) (Descriptor, error) {
 // InspectDescriptor validates a descriptor without adding its policies to the
 // process-wide registry. Use it for offline metadata inspection.
 func InspectDescriptor(b []byte) (Descriptor, error) {
-	var d Descriptor
 	if len(b) > MaxDescriptorBytes {
-		return d, errors.New("descriptor too large")
+		return Descriptor{}, errors.New("descriptor too large")
 	}
+	magic := []byte(moveDescriptorMagic)
+	descriptor, tail, _ := bytes.Cut(b, []byte{'\n'})
+	index, indexed := bytes.CutPrefix(tail, magic)
+	if legacy, ok := bytes.CutPrefix(b, magic); ok {
+		descriptor, index, _ = bytes.Cut(legacy, []byte{'\n'})
+		indexed = true
+	}
+	if !indexed {
+		return inspectCanonicalDescriptor(b)
+	}
+	if len(index) == 0 {
+		return Descriptor{}, errors.New("invalid move descriptor companion")
+	}
+	d, err := inspectCanonicalDescriptor(descriptor)
+	if err != nil {
+		return Descriptor{}, err
+	}
+	if d.NameIndex != (NameIndexRange{}) {
+		return Descriptor{}, errors.New("move descriptor already has a name index")
+	}
+	d.NameIndex = NameIndexRange{Offset: uint64(len(b) - len(index)), Bytes: uint64(len(index)), File: sha256.Sum256(b)}
+	return d, d.validate()
+}
+
+func inspectCanonicalDescriptor(b []byte) (Descriptor, error) {
+	var d Descriptor
 	if err := json.Unmarshal(b, &d); err != nil {
 		return d, err
 	}

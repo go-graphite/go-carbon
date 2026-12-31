@@ -3,17 +3,21 @@ package v2core
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"hash/crc32"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/sstable"
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 	"github.com/go-graphite/go-carbon/internal/v2part"
+	"github.com/klauspost/compress/zstd"
 )
 
 // The first mount records whether the LSM holds any unbound archive rows.
@@ -23,12 +27,124 @@ var mountOnlyLSMKey = []byte{255, 'V', '2', 'L', 0}
 var mountNameIndexPrefix = []byte{255, 'V', '2', 'N', 0}
 var mountIndexCRC = crc32.MakeTable(crc32.Castagnoli)
 
-const mountIndexChunkSize = 256 << 10
+const (
+	mountIndexChunkSize  = 256 << 10
+	mountIndexFrameLimit = mountIndexChunkSize + 4<<10
+)
 
-// Copy the sealed index verbatim into the same ingest as the hidden binding.
-// The data SST may be rewritten by Pebble after publication. The index lives
-// in the snapshot keyspace, so it remains valid across that compaction.
+var errMoveIndexTooLarge = errors.New("move name index exceeds descriptor limit")
+
+// Only the donor snapshot writes an index. The descriptor companion is already
+// content-addressed by the whole-part protocol, so the data SST stays linked.
+func pinMoveDescriptor(ctx context.Context, stage, data, id string, size int64) (string, int64, error) {
+	raw, err := os.ReadFile(stage)
+	if err != nil {
+		return "", 0, err
+	}
+	d, err := v2part.InspectDescriptor(raw)
+	if err != nil || d.NameIndex.Bytes != 0 || d.DictGeneration != 0 || len(d.VShards) == 0 {
+		return id, size, nil
+	}
+	if _, _, err := mountPolicy(d); err != nil {
+		return id, size, nil
+	}
+	index, err := buildMoveNameIndex(ctx, data, d)
+	if errors.Is(err, errMoveIndexTooLarge) {
+		return id, size, nil
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	companion := v2part.MoveDescriptor(raw, index)
+	if len(companion) == len(raw) {
+		return id, size, nil
+	}
+	if err := os.Remove(stage); err != nil {
+		return "", 0, err
+	}
+	f, err := os.OpenFile(stage, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", 0, err
+	}
+	_, err = f.Write(companion)
+	if err == nil {
+		err = f.Sync()
+	}
+	sum := sha256.Sum256(companion)
+	return hex.EncodeToString(sum[:]), int64(len(companion)), errors.Join(err, f.Close())
+}
+
+func buildMoveNameIndex(ctx context.Context, data string, d v2part.Descriptor) ([]byte, error) {
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1))
+	if err != nil {
+		return nil, err
+	}
+	defer encoder.Close()
+	var index, frame []byte
+	var names uint64
+	flush := func(chunk []byte) error {
+		start := len(index)
+		index = binary.LittleEndian.AppendUint32(index, 0)
+		index = encoder.EncodeAll(chunk, index)
+		if len(index) > v2part.MaxDescriptorBytes {
+			return errMoveIndexTooLarge
+		}
+		binary.LittleEndian.PutUint32(index[start:], uint32(len(index)-start-4))
+		return nil
+	}
+	err = v2part.Read(ctx, data, &d, func(key v2part.Key, value []byte) error {
+		if key.Archive != v2part.MetadataArchive {
+			return nil
+		}
+		lifecycle, err := rollupNameLifecycle(value)
+		if err != nil {
+			return err
+		}
+		word := uint64(len(key.Metric)) << 1
+		if lifecycle {
+			word |= 1
+		}
+		frame = binary.AppendUvarint(frame, word)
+		frame = append(frame, key.Metric...)
+		consumed := 0
+		for len(frame)-consumed >= mountIndexChunkSize {
+			end := consumed + mountIndexChunkSize
+			if err := flush(frame[consumed:end]); err != nil {
+				return err
+			}
+			consumed = end
+		}
+		if consumed != 0 {
+			frame = append(frame[:0], frame[consumed:]...)
+		}
+		names++
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if names != d.Coverage.Names {
+		return nil, errors.New("move name index does not cover the part")
+	}
+	if len(frame) != 0 {
+		if err := flush(frame); err != nil {
+			return nil, err
+		}
+	}
+	return index, nil
+}
+
+func rollupNameLifecycle(value []byte) (bool, error) {
+	meta, _, err := decodeRollupMetadataHeader(value)
+	return meta.Expired || meta.ResetOrder != 0 || meta.BaselineOrder != 0, err
+}
+
+// Copy the index into the same ingest as the hidden binding. It must remain
+// visible in the snapshot after Pebble compacts the original data SST.
 func copyMountNameIndex(ctx context.Context, w *sstable.Writer, path string, d v2part.Descriptor) (err error) {
+	if d.NameIndex.File != (v2part.Digest{}) {
+		return copyMoveNameIndex(ctx, w, filepath.Dir(path), d)
+	}
 	file, err := os.Open(path)
 	if err != nil {
 		return err
@@ -63,6 +179,44 @@ func copyMountNameIndex(ctx context.Context, w *sstable.Writer, path string, d v
 	crc := checksum.Sum32()
 	if trailer[0] != 0 || binary.LittleEndian.Uint32(trailer[1:]) != (crc>>15|crc<<17)+0xa282ead8 {
 		return errors.New("invalid mounted name index checksum")
+	}
+	return nil
+}
+
+func copyMoveNameIndex(ctx context.Context, w *sstable.Writer, dir string, d v2part.Descriptor) (err error) {
+	index := d.NameIndex
+	file, err := os.Open(filepath.Join(dir, hex.EncodeToString(index.File[:])+".part"))
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	raw, err := io.ReadAll(io.LimitReader(file, v2part.MaxDescriptorBytes+1))
+	if err != nil {
+		return err
+	}
+	if uint64(len(raw)) != index.Offset+index.Bytes || sha256.Sum256(raw) != index.File {
+		return errors.New("invalid move name index checksum or size")
+	}
+	prefix := partBinding(mountNameIndexPrefix, d.SHA256)
+	key := binary.BigEndian.AppendUint64(bytes.Clone(prefix), 0)
+	for offset, data := uint64(0), raw[index.Offset:]; len(data) != 0; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if len(data) < 4 {
+			return errors.New("truncated move name index frame")
+		}
+		size := int(binary.LittleEndian.Uint32(data))
+		if size <= 0 || size > mountIndexFrameLimit || size > len(data)-4 {
+			return errors.New("invalid move name index frame size")
+		}
+		end := size + 4
+		binary.BigEndian.PutUint64(key[len(prefix):], offset)
+		if err := w.Set(key, data[4:end]); err != nil {
+			return err
+		}
+		offset += uint64(end)
+		data = data[end:]
 	}
 	return nil
 }
@@ -165,18 +319,42 @@ func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2par
 		return err
 	}
 	defer it.Close()
-	var scratch []byte
+	var scratch, decoded []byte
+	var decoder *zstd.Decoder
+	if index.File != (v2part.Digest{}) {
+		decoder, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecodeAllCapLimit(true))
+		if err != nil {
+			return err
+		}
+		defer decoder.Close()
+		decoded = make([]byte, 0, mountIndexChunkSize)
+	}
 	var offset, count uint64
 	for valid := it.First(); valid; valid = it.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		key, data := it.Key(), it.Value()
-		if len(key) != len(prefix)+8 || binary.BigEndian.Uint64(key[len(prefix):]) != offset ||
-			uint64(len(data)) != min(mountIndexChunkSize, index.Bytes-offset) {
+		if len(key) != len(prefix)+8 || binary.BigEndian.Uint64(key[len(prefix):]) != offset || offset >= index.Bytes {
 			return errors.New("invalid mounted name index chunk")
 		}
-		offset += uint64(len(data))
+		if decoder != nil {
+			width := uint64(len(data)) + 4
+			if len(data) == 0 || len(data) > mountIndexFrameLimit || width > index.Bytes-offset {
+				return errors.New("invalid mounted name index frame size")
+			}
+			offset += width
+			decoded, err = decoder.DecodeAll(data, decoded[:0])
+			if err != nil {
+				return err
+			}
+			data = decoded
+		} else {
+			if uint64(len(data)) != min(mountIndexChunkSize, index.Bytes-offset) {
+				return errors.New("invalid mounted name index chunk size")
+			}
+			offset += uint64(len(data))
+		}
 		if len(scratch) > 0 {
 			data = append(scratch, data...)
 		}

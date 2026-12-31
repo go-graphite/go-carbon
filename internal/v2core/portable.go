@@ -162,7 +162,6 @@ func WriteDenseRollupPart(path string, file []KV, source v2part.Provenance) (v2p
 		return v2part.Descriptor{}, err
 	}
 	defer w.Abort()
-	w.IndexNames(rollupNameLifecycle)
 	for _, kv := range file {
 		value := kv.Value
 		// Dense parts store envelopes as live seals do, without the

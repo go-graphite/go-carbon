@@ -2,10 +2,12 @@ package v2read
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,9 +54,16 @@ func TestMountedReadRestartAndCompaction(t *testing.T) {
 		}
 	}
 	pin := donor.DBs()[0].NewSnapshot()
-	files, err := (v2core.SealedSnapshotReader{Snapshot: pin, Directory: filepath.Join(donorRoot, "owner-000")}).ReadPartFiles(ctx)
-	if err = errors.Join(err, pin.Close()); err != nil || len(files) != 4 {
+	inventory := v2core.SealedSnapshotReader{Snapshot: pin, Directory: filepath.Join(donorRoot, "owner-000")}
+	files, err := inventory.ReadPartFiles(ctx)
+	if err != nil || len(files) != 4 {
+		_ = pin.Close()
 		t.Fatalf("donor export contains %d files: %v", len(files), err)
+	}
+	snapshotDir := filepath.Join(t.TempDir(), "snapshot")
+	snapshot, err := v2core.LinkMoveSnapshot(ctx, snapshotDir, inventory)
+	if err = errors.Join(err, pin.Close()); err != nil || len(snapshot.Parts) != len(files) {
+		t.Fatalf("pinned export contains %d files: %v", len(snapshot.Parts), err)
 	}
 	if err := donor.AppendBatches(0, []v2core.Batch{batch(unmoved, 9, 5, start, 99)}, 3, true); err != nil {
 		t.Fatal(err)
@@ -66,10 +75,28 @@ func TestMountedReadRestartAndCompaction(t *testing.T) {
 			t.Fatal(err)
 		}
 		descriptor, err := v2part.ParseDescriptor(raw)
-		if err != nil || descriptor.NameIndex.Bytes == 0 {
-			t.Fatalf("seal omitted its name index: %v", err)
+		if err != nil || descriptor.NameIndex.Bytes != 0 {
+			t.Fatalf("classic seal has a name index: %v", err)
 		}
-		part := v2core.MovePart{Path: files[i].Path, Descriptor: descriptor}
+		dataPath := filepath.Join(snapshotDir, snapshot.Parts[i].ID+".part")
+		sealed, err := os.Stat(files[i].Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		linked, err := os.Stat(dataPath)
+		if err != nil || !os.SameFile(sealed, linked) {
+			t.Fatalf("move did not hard-link the classic SST: %v", err)
+		}
+		companion := snapshot.Parts[i+1]
+		raw, err = os.ReadFile(filepath.Join(snapshotDir, companion.ID+".part"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		moved, err := v2part.ParseDescriptor(raw)
+		if err != nil || moved.NameIndex.Bytes == 0 || moved.NameIndex.File == (v2part.Digest{}) || moved.SHA256 != descriptor.SHA256 {
+			t.Fatalf("missing move-only discovery index or changed SST identity: %v", err)
+		}
+		part := v2core.MovePart{Path: dataPath, Descriptor: moved}
 		if err := v2core.VerifyCoverageMovePart(ctx, part); err != nil {
 			t.Fatal(err)
 		}
@@ -137,7 +164,26 @@ func TestMountedReadRestartAndCompaction(t *testing.T) {
 	}
 
 	target, reader := open()
+	companionPath := filepath.Join(snapshotDir, fmt.Sprintf("%x.part", parts[0].Descriptor.NameIndex.File))
+	companion, err := os.ReadFile(companionPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	companion[len(companion)-1] ^= 1
+	if err := os.WriteFile(companionPath, companion, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := target.MountVerifiedMove(ctx, "test-coverage", parts); err == nil || !strings.Contains(err.Error(), "invalid move name index checksum") {
+		t.Fatalf("mount accepted damaged discovery bytes: %v", err)
+	}
+	companion[len(companion)-1] ^= 1
+	if err := os.WriteFile(companionPath, companion, 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := target.MountVerifiedMove(ctx, "test-coverage", parts); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(snapshotDir); err != nil {
 		t.Fatal(err)
 	}
 	target, reader = restart(target, reader)

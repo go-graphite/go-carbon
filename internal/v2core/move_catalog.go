@@ -273,7 +273,9 @@ func ingestCopiedParts(ctx context.Context, db *pebble.DB, dir string, parts []c
 		}
 		paths = append(paths, data)
 		if p.indexed != nil && p.indexed.NameIndex.Bytes != 0 {
-			p.path = data
+			if p.indexed.NameIndex.File == (v2part.Digest{}) {
+				p.path = data
+			}
 			indexes = append(indexes, p)
 		}
 		if i == 0 && firstLinked != nil {

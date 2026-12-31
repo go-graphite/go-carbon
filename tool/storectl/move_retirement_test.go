@@ -206,7 +206,7 @@ type retirementFixture struct {
 	movedWant, retainedWant [2]retirementRender
 }
 
-func openRetirementFixture(t *testing.T, stage func(string)) *retirementFixture {
+func openRetirementFixture(t *testing.T, stage func(string), indexed bool) *retirementFixture {
 	t.Helper()
 	t.Setenv("CORE_MERGE_WORKERS", "0")
 	f := &retirementFixture{now: time.Date(2027, 1, 1, 0, 10, 0, 0, time.UTC).Unix()}
@@ -263,9 +263,16 @@ func openRetirementFixture(t *testing.T, stage func(string)) *retirementFixture 
 		t.Fatalf("fixture pinned %d files, want six", len(inventory.parts))
 	}
 	dir := filepath.Join(root, "snapshot")
-	m, err := v2core.LinkPartSnapshot(t.Context(), dir, inventory)
+	link := v2core.LinkPartSnapshot
+	if indexed {
+		link = v2core.LinkMoveSnapshot
+	}
+	m, err := link(t.Context(), dir, inventory)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if indexed && retirementDescriptor(t, filepath.Join(dir, m.Parts[1].ID+".part")).NameIndex.Bytes == 0 {
+		t.Fatal("move export did not include its discovery index")
 	}
 	m.Epoch = 7
 	f.manifest = m
@@ -452,7 +459,7 @@ func (f *retirementFixture) reopen(t *testing.T, transfer string, recoverMove bo
 }
 
 func TestMoveRetiresCoverageAfterDonorMerge(t *testing.T) {
-	f := openRetirementFixture(t, nil)
+	f := openRetirementFixture(t, nil, false)
 	mixed := f.replaceParts(t)
 	status := f.copy(t, false)
 	a := f.activation(t, status)
@@ -480,16 +487,17 @@ func TestMoveRetiresCoverageAfterDonorMerge(t *testing.T) {
 
 func TestMoveActivationCopyPaths(t *testing.T) {
 	for _, tt := range []struct {
-		name          string
-		legacy, mount bool
+		name                   string
+		legacy, mount, indexed bool
 	}{
 		{name: "journal"},
 		{name: "legacy", legacy: true},
 		{name: "journal_mount", mount: true},
+		{name: "journal_mount_indexed", mount: true, indexed: true},
 		{name: "legacy_mount", legacy: true, mount: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			f := openRetirementFixture(t, nil)
+			f := openRetirementFixture(t, nil, tt.indexed)
 			source := f.export.URL
 			if tt.legacy {
 				legacy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -515,7 +523,7 @@ func TestMoveActivationCopyPaths(t *testing.T) {
 
 func TestMoveRetirementInterruptions(t *testing.T) {
 	t.Run("before_acknowledgement", func(t *testing.T) {
-		f := openRetirementFixture(t, nil)
+		f := openRetirementFixture(t, nil, false)
 		f.replaceParts(t)
 		first := f.copy(t, true)
 		status := f.reopen(t, first.ID, false)
@@ -532,7 +540,7 @@ func TestMoveRetirementInterruptions(t *testing.T) {
 		f.assertView(t, true)
 	})
 	t.Run("after_acknowledgement_before_record", func(t *testing.T) {
-		f := openRetirementFixture(t, nil)
+		f := openRetirementFixture(t, nil, false)
 		f.replaceParts(t)
 		status := f.copy(t, false)
 		f.assertView(t, true)
@@ -554,7 +562,7 @@ func TestMoveRetirementInterruptions(t *testing.T) {
 			if stage == "merge-written" {
 				pause()
 			}
-		})
+		}, false)
 		status := f.copy(t, false)
 		a := f.activation(t, status)
 		done := make(chan error, 1)
