@@ -59,6 +59,7 @@ func moveAdmin(args []string, out io.Writer) error {
 	source := fs.String("from", "", "retained whole-file snapshot HTTP URL")
 	tokenPath := fs.String("part-token-file", "", "donor bearer token file")
 	now := fs.Int64("now", 0, "adoption Unix clock (default daemon clock)")
+	mount := fs.Bool("mount-empty", false, "mount verified name-keyed parts into empty coverage")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -77,7 +78,10 @@ func moveAdmin(args []string, out io.Writer) error {
 				return errors.New("part token must contain at least 32 characters")
 			}
 		}
-		return copyMoveWithToken(*endpoint, *source, *id, token, *now, out)
+		return copyMoveWithToken(*endpoint, *source, *id, token, *now, *mount, out)
+	}
+	if *mount {
+		return errors.New("--mount-empty requires copy")
 	}
 	method := http.MethodPost
 	var body io.Reader
@@ -124,9 +128,9 @@ func moveAdmin(args []string, out io.Writer) error {
 // copyMove bridges the existing immutable whole-file HTTP protocol to the
 // receiving daemon's durable move inventory. The client has no progress store.
 func copyMove(endpoint, source, id string, now int64, out io.Writer) error {
-	return copyMoveWithToken(endpoint, source, id, "", now, out)
+	return copyMoveWithToken(endpoint, source, id, "", now, false, out)
 }
-func copyMoveWithToken(endpoint, source, id, token string, now int64, out io.Writer) error {
+func copyMoveWithToken(endpoint, source, id, token string, now int64, mount bool, out io.Writer) error {
 	client := &http.Client{Timeout: 2 * time.Minute}
 	call := func(method, action string, body io.Reader) (v2daemon.MoveStatus, error) {
 		var status v2daemon.MoveStatus
@@ -167,7 +171,7 @@ func copyMoveWithToken(endpoint, source, id, token string, now int64, out io.Wri
 		if e = snapshot.Validate(); e != nil {
 			return e
 		}
-		b, e := json.Marshal(v2daemon.MoveCopyRequest{Snapshot: snapshot, Now: now})
+		b, e := json.Marshal(v2daemon.MoveCopyRequest{Snapshot: snapshot, Now: now, Mount: mount})
 		if e != nil {
 			return e
 		}

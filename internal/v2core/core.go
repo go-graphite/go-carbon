@@ -79,6 +79,7 @@ type coreFrontier struct {
 }
 type corePacket struct {
 	operation  func(*coreOwner) error
+	checkOnly  bool // operation checks admission without publishing a generation
 	rows       []row
 	batches    []coreBatch
 	pending    *pendingRows // rollup applications, encoded by the producer (Outbox)
@@ -595,6 +596,9 @@ func openCoreMode(root string, cfg coreConfig, hooks coreHooks, readOnly bool) (
 				}
 				if err != nil {
 					return err
+				}
+				if len(r.mounts) != 0 && (hooks.Expire != nil || identities.partDict() != nil) {
+					return errors.New("mounted coverage requires name-keyed writes without inactivity expiry")
 				}
 				if copied {
 					moveEpoch = 1
@@ -1381,7 +1385,7 @@ func (o *coreOwner) poller() func() (bool, bool) {
 				if err == nil {
 					err = p.operation(o)
 				}
-				if err == nil {
+				if err == nil && !p.checkOnly {
 					o.readGeneration++
 					o.pub.publish(o.db.NewSnapshot())
 					err = publishBatches()

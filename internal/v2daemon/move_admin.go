@@ -32,6 +32,7 @@ type MoveRequest struct {
 type MoveCopyRequest struct {
 	Snapshot v2core.PartSnapshot
 	Now      int64
+	Mount    bool `json:",omitempty"`
 }
 type MoveFileStatus struct {
 	Name     string
@@ -56,6 +57,10 @@ type MoveStatus struct {
 	BytesTransferred      int64
 	FailureCount          uint64
 	VerifyCount           uint64
+	CoverageMount         bool                   `json:",omitempty"`
+	ValidationNanos       int64                  `json:",omitempty"`
+	InstallNanos          int64                  `json:",omitempty"`
+	MountStats            *v2core.MoveMountStats `json:",omitempty"`
 	Failures              []string
 	Owners                []MoveOwnerStatus
 	Parts                 []MoveFileStatus `json:",omitempty"`
@@ -76,6 +81,8 @@ type MoveAdmin struct {
 	store        *Store
 	onOwner      func(int, func() error) error
 	namesVisible func([]string)
+	mountFence   func(func() error) error
+	mountVisible func()
 	rejected     atomic.Uint64
 }
 
@@ -85,6 +92,14 @@ func (a *MoveAdmin) SetNamesVisible(notify func([]string)) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.namesVisible = notify
+}
+
+// EnableCoverageMount supplies an intake fence and a discovery invalidation.
+// The notification runs after publication and must return without listing names.
+func (a *MoveAdmin) EnableCoverageMount(fence func(func() error) error, visible func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.mountFence, a.mountVisible = fence, visible
 }
 
 func NewMoveAdmin(root string, store *Store, onOwner func(int, func() error) error) *MoveAdmin {
@@ -253,7 +268,7 @@ func (m *moveRecord) markDone() {
 	m.Request.Parts = nil
 }
 
-func (a *MoveAdmin) create(id string, now int64, files []MoveFileStatus) (*moveRecord, error) {
+func (a *MoveAdmin) create(id string, now int64, files []MoveFileStatus, mount bool) (*moveRecord, error) {
 	if m, e := a.load(id); e == nil {
 		if now != 0 && now != m.Request.Now {
 			return nil, errors.New("move adoption clock changed")
@@ -269,6 +284,7 @@ func (a *MoveAdmin) create(id string, now int64, files []MoveFileStatus) (*moveR
 		return nil, errors.New("invalid move clock")
 	}
 	m := a.newMoveRecord(id, now, files, "pending")
+	m.CoverageMount = mount
 	// Upgrade the root before publishing move state so older writers refuse it.
 	if e := a.requireMoveVersion(); e != nil {
 		return nil, e
@@ -299,6 +315,7 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			var files []MoveFileStatus
 			var request MoveRequest
 			var snapshot *v2core.PartSnapshot
+			var mount bool
 			var b []byte
 			if action == "begin" {
 				var q MoveCopyRequest
@@ -312,8 +329,16 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return errors.New("empty move inventory")
 				}
 				snapshot = &q.Snapshot
+				mount = q.Mount
 				request.Now = q.Now
 				b, _ = json.Marshal(q.Snapshot)
+				if mount {
+					if a.mountFence == nil {
+						return errors.New("coverage mounting requires an intake fence")
+					}
+					// Keep the pre-existing copy/resume ID for ordinary moves.
+					b, _ = json.Marshal(q)
+				}
 				for _, p := range q.Snapshot.Parts {
 					files = append(files, MoveFileStatus{Name: p.ID, Size: p.Bytes, Checksum: p.SHA256})
 				}
@@ -340,7 +365,7 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			digest := sha256.Sum256(b)
 			id := hex.EncodeToString(digest[:])
 			var e error
-			m, e = a.create(id, request.Now, files)
+			m, e = a.create(id, request.Now, files, mount)
 			if e != nil {
 				return e
 			}
@@ -441,6 +466,9 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if len(m.Request.Parts) == 0 {
 				return errors.New("no move descriptors")
 			}
+			if m.CoverageMount {
+				return a.mount(r.Context(), m)
+			}
 			p, e := v2core.PrepareVerifiedMove(r.Context(), filepath.Join(a.root, m.ID), m.Request.Parts)
 			if e != nil {
 				return e
@@ -533,7 +561,15 @@ func (a *MoveAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *MoveAdmin) verifyPart(ctx context.Context, m *moveRecord, i int, part v2core.MovePart) error {
-	if err := v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary); err != nil {
+	started := time.Now()
+	var err error
+	if m.CoverageMount {
+		err = v2core.VerifyCoverageMovePart(ctx, part)
+		m.ValidationNanos += time.Since(started).Nanoseconds()
+	} else {
+		err = v2core.VerifyMovePart(ctx, part.Path, part.Descriptor, part.Dictionary)
+	}
+	if err != nil {
 		return err
 	}
 	return a.verified(m, i)
@@ -677,6 +713,38 @@ func (a *MoveAdmin) cleanup(m *moveRecord) error {
 	}
 	return syncDir(dir)
 }
+
+func (a *MoveAdmin) mount(ctx context.Context, m *moveRecord) error {
+	if a.store.cfg.Layer != 3 || a.mountFence == nil {
+		return errors.New("coverage mounting requires a fenced L3 receiver")
+	}
+	err := a.mountFence(func() error {
+		started := time.Now()
+		stats, err := a.store.Core.MountVerifiedMove(ctx, m.ID, m.Request.Parts)
+		m.InstallNanos += time.Since(started).Nanoseconds()
+		m.MountStats = &stats
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for i := range m.Parts {
+		m.setPartState(i, "active")
+	}
+	for i := range m.Owners {
+		m.Owners[i].State, m.Owners[i].Reason = "active", ""
+	}
+	m.MoveStatus = m.status()
+	m.markDone()
+	if err := a.save(m); err != nil {
+		return err
+	}
+	if a.mountVisible != nil {
+		a.mountVisible()
+	}
+	return a.cleanup(m)
+}
+
 func (a *MoveAdmin) adopt(ctx context.Context, p *v2core.PreparedMove, now int64) error {
 	if a.store.cfg.Layer != 3 {
 		return errors.New("move requires unplaced L3 daemon")

@@ -152,26 +152,32 @@ func (e *coreEngine) AdoptMove(ctx context.Context, prepared *PreparedMove, ids 
 			}
 			continue
 		}
-		ack := make(chan error, 1)
-		packet := &corePacket{ack: ack, operation: func(o *coreOwner) error { return o.adoptMove(ctx, prepared, local, now, owner, len(e.owners)) }}
-		if err := o.queues[0].push(packet, o.dead); err != nil {
+		if err := o.runMove(func(o *coreOwner) error {
+			return o.adoptMove(ctx, prepared, local, now, owner, len(e.owners))
+		}, true); err != nil {
 			return err
 		}
-		select {
-		case err := <-ack:
-			if err != nil {
+		if prepared.Progress != nil {
+			if err := prepared.Progress(owner, [32]byte{}, "active"); err != nil {
 				return err
 			}
-			if prepared.Progress != nil {
-				if err := prepared.Progress(owner, [32]byte{}, "active"); err != nil {
-					return err
-				}
-			}
-		case <-o.dead:
-			return errors.New("move owner stopped")
 		}
 	}
 	return nil
+}
+
+func (o *coreOwner) runMove(run func(*coreOwner) error, publish bool) error {
+	ack := make(chan error, 1)
+	packet := &corePacket{ack: ack, operation: run, checkOnly: !publish}
+	if err := o.queues[0].push(packet, o.dead); err != nil {
+		return err
+	}
+	select {
+	case err := <-ack:
+		return err
+	case <-o.dead:
+		return errors.New("move owner stopped")
+	}
 }
 
 type moveWinner struct {
@@ -212,6 +218,12 @@ func (o *coreOwner) adoptMove(ctx context.Context, prepared *PreparedMove, ids m
 	}
 	wanted := map[archivePartIdentity]bool{}
 	for name := range ids {
+		shard := v2part.Route(v2part.ID(name))
+		for _, d := range o.rollups.mounts {
+			if _, covered := slices.BinarySearch(d.VShards, shard); covered {
+				return errors.New("move overlaps mounted coverage")
+			}
+		}
 		if metric := prepared.index.metrics[name]; metric != nil {
 			for _, part := range prepared.index.metricParts(name, metric) {
 				wanted[archivePartIdentity{part.part.key.Group, part.part.key.Part}] = true
@@ -288,6 +300,7 @@ func (o *coreOwner) adoptMove(ctx context.Context, prepared *PreparedMove, ids m
 	next.db = o.rollups.db
 	next.rankMu = o.rollups.rankMu
 	next.identities = o.rollups.identities
+	next.mounts = o.rollups.mounts
 	next.parallelism = o.rollups.parallelism
 	next.stage, next.expire, next.now, next.expiryTTL = o.rollups.stage, o.rollups.expire, o.rollups.now, o.rollups.expiryTTL
 	for slot, id := range o.rollups.ids {
@@ -423,7 +436,7 @@ func (o *coreOwner) adoptMove(ctx context.Context, prepared *PreparedMove, ids m
 
 func (s *RollupSnapshot) loadMoveAuthorities() error {
 	for name, m := range s.metrics {
-		if s.moves[m] == nil || !s.moves[m].copied {
+		if s.moves[m] == nil || !s.moves[m].copied || s.moves[m].mounted {
 			continue
 		}
 		value, closer, err := s.snapshot.Get(moveAuthorityKey(name))
