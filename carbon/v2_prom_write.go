@@ -84,6 +84,9 @@ func validateV2PromWritable(cfg *Config) error {
 	if _, err := p.InflightRequestLimit(); err != nil {
 		return fmt.Errorf("v2.prometheus: %w", err)
 	}
+	if _, err := p.InflightRequestBytesLimit(); err != nil {
+		return fmt.Errorf("v2.prometheus: %w", err)
+	}
 	if err := p.BlockUpload.validate(); err != nil {
 		return err
 	}

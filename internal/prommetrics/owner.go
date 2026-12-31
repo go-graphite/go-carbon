@@ -2,6 +2,7 @@ package prommetrics
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -45,6 +46,10 @@ type Owner struct {
 	objectFailures       *prometheus.CounterVec
 	objectSuccess        *prometheus.GaugeVec
 	collectors           []prometheus.Collector
+
+	inflightRequestBytesLimit    prometheus.Gauge
+	inflightRequestBytes         atomic.Pointer[atomic.Int64]
+	inflightRequestBytesRejected prometheus.Counter
 }
 
 var durationBuckets = []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30}
@@ -54,6 +59,15 @@ func NewOwner(reg prometheus.Registerer) (*Owner, error) {
 		inflightRequestLimit: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "prom_write_inflight_request_limit",
 			Help: "Maximum number of concurrent remote-write and OTLP requests admitted by the receiver.",
+		}),
+		inflightRequestBytesLimit: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "prom_write_inflight_request_bytes_limit",
+			Help: "Maximum in-flight request body bytes (wire plus decompressed) shared by remote-write and OTLP. Zero disables the limit.",
+		}),
+		inflightRequestBytesRejected: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "cortex_distributor_instance_rejected_requests_total",
+			Help:        "Requests rejected for exceeding a per-instance limit.",
+			ConstLabels: prometheus.Labels{"reason": "distributor_max_inflight_push_requests_bytes"},
 		}),
 		requestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "prom_write_request_duration_seconds",
@@ -91,7 +105,17 @@ func NewOwner(reg prometheus.Registerer) (*Owner, error) {
 			Help: "Unix time of the last successful S3 operation. A missing series means no success observed.",
 		}, []string{"operation"}),
 	}
-	m.collectors = []prometheus.Collector{m.inflightRequestLimit, m.requestDuration, m.rejected, m.partial, m.journalReceipt,
+	inflightBytes := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "prom_write_inflight_request_bytes",
+		Help: "In-flight request body bytes reserved by the receiver when the byte limit is enabled.",
+	}, func() float64 {
+		if bytes := m.inflightRequestBytes.Load(); bytes != nil {
+			return float64(bytes.Load())
+		}
+		return 0
+	})
+	m.collectors = []prometheus.Collector{m.inflightRequestLimit, m.inflightRequestBytesLimit, inflightBytes, m.inflightRequestBytesRejected,
+		m.requestDuration, m.rejected, m.partial, m.journalReceipt,
 		m.visible, m.objectAttempts, m.objectFailures, m.objectSuccess}
 	for i, c := range m.collectors {
 		if err := reg.Register(c); err != nil {
@@ -119,6 +143,19 @@ func (m *Owner) Unregister(reg prometheus.Registerer) {
 func (m *Owner) SetInflightRequestLimit(limit int) {
 	if m != nil {
 		m.inflightRequestLimit.Set(float64(limit))
+	}
+}
+
+func (m *Owner) SetInflightRequestBytes(limit int64, current *atomic.Int64) {
+	if m != nil {
+		m.inflightRequestBytes.Store(current)
+		m.inflightRequestBytesLimit.Set(float64(limit))
+	}
+}
+
+func (m *Owner) RejectInflightRequestBytes() {
+	if m != nil {
+		m.inflightRequestBytesRejected.Inc()
 	}
 }
 

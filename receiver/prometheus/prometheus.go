@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -63,6 +64,8 @@ type Options struct {
 	Metrics             *prommetrics.Owner      `toml:"-"`
 	MaxMessageSize      uint32                  `toml:"max-message-size,omitempty"`
 	MaxInflightRequests *int                    `toml:"max-inflight-requests,omitempty"`
+
+	MaxInflightRequestBytes int64 `toml:"max-inflight-request-bytes,omitempty"`
 }
 
 // InflightRequestLimit returns the effective shared remote-write and OTLP limit.
@@ -74,6 +77,14 @@ func (options Options) InflightRequestLimit() (int, error) {
 		return 0, errors.New("max-inflight-requests must be positive")
 	}
 	return *options.MaxInflightRequests, nil
+}
+
+// InflightRequestBytesLimit returns the shared byte limit. Zero disables it.
+func (options Options) InflightRequestBytesLimit() (int64, error) {
+	if options.MaxInflightRequestBytes < 0 {
+		return 0, errors.New("max-inflight-request-bytes must be non-negative")
+	}
+	return options.MaxInflightRequestBytes, nil
 }
 
 type Receiver struct {
@@ -90,6 +101,9 @@ type Receiver struct {
 	exemplars   bool
 	buffers     chan *writeBuffer
 	requests    chan struct{}
+
+	maxInflightRequestBytes int64
+	inflightRequestBytes    atomic.Int64
 
 	listener net.Listener
 	server   *http.Server
@@ -109,6 +123,10 @@ func New(options Options, sink Sink) (*Receiver, error) {
 		return nil, errors.New("Prometheus listener and durable sink are required")
 	}
 	inflightLimit, err := options.InflightRequestLimit()
+	if err != nil {
+		return nil, err
+	}
+	inflightBytesLimit, err := options.InflightRequestBytesLimit()
 	if err != nil {
 		return nil, err
 	}
@@ -187,10 +205,12 @@ func New(options Options, sink Sink) (*Receiver, error) {
 	rcv := &Receiver{
 		sink: sink, metrics: options.Metrics, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, limits: options.Limits, exemplars: options.MaxExemplars > 0,
 		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, inflightLimit),
-		listener: listener, done: make(chan struct{}),
+		maxInflightRequestBytes: inflightBytesLimit,
+		listener:                listener, done: make(chan struct{}),
 		rulerSink: rulerSink, rulerTokens: rulerTokens,
 	}
 	options.Metrics.SetInflightRequestLimit(inflightLimit)
+	options.Metrics.SetInflightRequestBytes(inflightBytesLimit, &rcv.inflightRequestBytes)
 	mux := http.NewServeMux()
 	write := rcv.observeWrite(prommetrics.RemoteWrite, rcv.ServeHTTP)
 	mux.HandleFunc("POST /api/v1/push", write)
@@ -314,6 +334,16 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	rejectBytes := func() {
+		http.Error(w, rcv.inflightBytesRejection(w, r).Error(), http.StatusInternalServerError)
+	}
+	bodyBytes, ok := rcv.reserveRequestBody(r.ContentLength)
+	if !ok {
+		rejectBytes()
+		return
+	}
+	defer bodyBytes.release()
+
 	var buffer *writeBuffer
 	select {
 	case buffer = <-rcv.buffers:
@@ -329,8 +359,13 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	if _, err := buffer.compressed.ReadFrom(io.LimitReader(r.Body, rcv.maxSize+1)); err != nil {
-		http.Error(w, "read: "+err.Error(), http.StatusBadRequest)
+	wire := bodyBytes.reader(r.Body, max(r.ContentLength, 0))
+	if _, err := buffer.compressed.ReadFrom(io.LimitReader(wire, rcv.maxSize+1)); err != nil {
+		if errors.Is(err, errInflightRequestBytes) {
+			rejectBytes()
+		} else {
+			http.Error(w, "read: "+err.Error(), http.StatusBadRequest)
+		}
 		return
 	}
 	payload := buffer.compressed.Bytes()
@@ -345,6 +380,10 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if int64(size) > rcv.maxSize {
 		tooLarge()
+		return
+	}
+	if !bodyBytes.reserve(int64(size)) {
+		rejectBytes()
 		return
 	}
 	buffer.raw, err = snappy.Decode(buffer.raw[:cap(buffer.raw)], payload)

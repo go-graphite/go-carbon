@@ -64,7 +64,7 @@ func BenchmarkOTLPRecordedBodyRead(b *testing.B) {
 	for i := 0; b.Loop(); i++ {
 		body := bodies[i%len(bodies)]
 		req := &http.Request{Body: io.NopCloser(bytes.NewReader(body)), ContentLength: int64(len(body))}
-		if got, err := readOTLPBody(nil, req, otlpProtobuf, "", 4<<20); err != nil || len(got) != len(body) {
+		if got, err := readOTLPBody(nil, req, otlpProtobuf, "", 4<<20, nil); err != nil || len(got) != len(body) {
 			b.Fatalf("read returned %d bytes, %v", len(got), err)
 		}
 	}
