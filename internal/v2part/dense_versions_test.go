@@ -54,6 +54,20 @@ func TestDenseRecordVersions(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(live, want) {
 		t.Fatalf("per-slot view: %v\n got %+v\nwant %+v", err, live, want)
 	}
+	// Verification reuses record storage that may still hold version fields.
+	scratch := make([]sealrollup.Record, len(rs))
+	for i := range scratch {
+		scratch[i].Kind, scratch[i].Upto = sealrollup.KindMat, 1
+	}
+	verified, err := VerifySlotsInto(scratch[:0], 1, 3, b)
+	if err != nil || len(verified) != len(want) {
+		t.Fatalf("verified projection: %v, got %d slots, want %d", err, len(verified), len(want))
+	}
+	for i := range want {
+		if verified[i].Slot != want[i].Slot || verified[i].Order != want[i].Order {
+			t.Fatalf("verified slot/order %d: %+v, want %+v", i, verified[i], want[i])
+		}
+	}
 	vs, _, err := DecodeVersionsInto(nil, nil, 1, 3, b)
 	if err != nil || len(vs) != len(rs) {
 		t.Fatal(err)

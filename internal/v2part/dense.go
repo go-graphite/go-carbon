@@ -568,7 +568,11 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 	var rs []sealrollup.Record
 	if cap(dst) >= int(count) {
 		rs = dst[:int(count)]
-		clear(rs)
+		// Verification only uses slots, orders and the version fields.
+		// The linear codec accumulates order planes into zeroed words.
+		if values || mode&denseModeOrderLinear != 0 {
+			clear(rs)
+		}
 	} else {
 		rs = make([]sealrollup.Record, int(count))
 	}
@@ -577,7 +581,9 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 		return nil, errInvalidDenseRun
 	}
 	slot := firstSlot
-	rs[0].Archive = int(archive)
+	if values {
+		rs[0].Archive = int(archive)
+	}
 	rs[0].Slot = slot
 	tail := rs[1:]
 	// Each one-byte delta adds at most 127. Bound the total before accumulating.
@@ -588,7 +594,9 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 				return nil, errInvalidDenseRun
 			}
 			slot += int64(v)
-			tail[i].Archive = int(archive)
+			if values {
+				tail[i].Archive = int(archive)
+			}
 			tail[i].Slot = slot
 		}
 		p = p[len(deltas):]
@@ -599,7 +607,9 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 				return nil, errInvalidDenseRun
 			}
 			slot += int64(v)
-			tail[i].Archive = int(archive)
+			if values {
+				tail[i].Archive = int(archive)
+			}
 			tail[i].Slot = slot
 		}
 	}
@@ -674,7 +684,9 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 			if rs[i].Order == 0 {
 				return nil, errInvalidDenseRun
 			}
-			rs[i].Sample.Sequence = rs[i].Order
+			if values {
+				rs[i].Sample.Sequence = rs[i].Order
+			}
 		}
 	default:
 		for i := range rs {
@@ -694,7 +706,9 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 				return nil, errInvalidDenseRun
 			}
 			rs[i].Order = order
-			rs[i].Sample.Sequence = order
+			if values {
+				rs[i].Sample.Sequence = order
+			}
 		}
 	}
 	nflags := (len(rs) + 7) / 8
@@ -707,10 +721,12 @@ func decodeRun(dst []sealrollup.Record, archive uint32, firstSlot int64, data []
 		return nil, errInvalidDenseRun
 	}
 	if summary {
-		// Fill the compatibility clocks with flags in the same record pass.
 		for i := range rs {
-			rs[i].Order, rs[i].Sample.Sequence = order, order
-			rs[i].Correction = flags[i/8]&(1<<uint(i%8)) != 0
+			rs[i].Order = order
+			if values {
+				rs[i].Sample.Sequence = order
+				rs[i].Correction = flags[i/8]&(1<<uint(i%8)) != 0
+			}
 		}
 	} else if values {
 		// The records are already zeroed.

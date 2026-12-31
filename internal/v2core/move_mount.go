@@ -124,46 +124,58 @@ func VerifyCoverageMovePart(ctx context.Context, part MovePart) error {
 	var records []sealrollup.Record
 	var order uint64
 	var seenName, envelope, summary bool
-	err = v2part.ReadNameRecords(ctx, part.Path, d, func(key v2part.Key, data []byte, newName bool) error {
+	minOrder, maxOrder := d.Source.MinOrder, d.Source.MaxOrder
+	err = v2part.ReadNameRecords(ctx, part.Path, d, func(archive uint32, slot int64, ordinal uint32, data []byte, newName bool) error {
 		if newName {
 			if seenName && !envelope {
 				return errors.New("mounted record lacks metadata")
 			}
 			seenName, order, envelope, summary = true, 0, false, false
 		}
-		if envelope || key.Ordinal != 0 {
+		if envelope || ordinal != 0 {
 			return errors.New("invalid mounted rollup key")
 		}
-		if key.Archive == v2part.MetadataArchive {
-			meta, slim, err := decodeRollupMetadataHeader(data)
+		metadata := data
+		if archive != v2part.MetadataArchive {
+			if uint64(archive) >= uint64(len(schema.Archives)) {
+				return errors.New("mounted archive outside policy")
+			}
+			header, run, err := v2part.SplitHeader(data)
 			if err != nil {
 				return err
 			}
-			if !slim || key.BlockStart != 0 || meta.Version < 1 || meta.Version > 4 || meta.ID == 0 ||
-				meta.Frontier.Policy != digest || meta.Frontier.Order < d.Source.MinOrder || meta.Frontier.Order > d.Source.MaxOrder || meta.Frontier.Order < order ||
-				meta.Version < 4 && meta.ResetOrder > meta.Frontier.Order ||
-				meta.Version == 1 && (meta.ResetOrder != 0 || meta.Expired) ||
-				meta.Expired && meta.Version < 4 && meta.ResetOrder != meta.Frontier.Order ||
-				summary && (len(schema.Archives) != 1 || meta.Version < 4 && meta.ResetOrder != 0) {
-				return errors.New("invalid mounted rollup metadata")
+			summary = summary || v2part.HasOrderSummary(run)
+			records, err = v2part.VerifySlotsInto(records[:0], archive, slot, run)
+			if err != nil {
+				return err
 			}
-			envelope = true
-			return nil
+			count := schema.Archives[archive].Count
+			for i := range records {
+				record := &records[i]
+				if record.Order < minOrder || record.Order > maxOrder || record.Slot >= count {
+					return errors.New("mounted record outside source frontier or policy")
+				}
+				order = max(order, record.Order)
+			}
+			if header == nil {
+				return nil
+			}
+			metadata = header
+			slot = 0 // The logical envelope key of a folded header.
 		}
-		if uint64(key.Archive) >= uint64(len(schema.Archives)) {
-			return errors.New("mounted archive outside policy")
-		}
-		summary = summary || v2part.HasOrderSummary(data)
-		records, err = v2part.VerifySlotsInto(records[:0], key.Archive, key.BlockStart, data)
+		meta, slim, err := decodeRollupMetadataHeader(metadata)
 		if err != nil {
 			return err
 		}
-		for _, record := range records {
-			if record.Order < d.Source.MinOrder || record.Order > d.Source.MaxOrder || record.Slot >= schema.Archives[key.Archive].Count {
-				return errors.New("mounted record outside source frontier or policy")
-			}
-			order = max(order, record.Order)
+		if !slim || slot != 0 || meta.Version < 1 || meta.Version > 4 || meta.ID == 0 ||
+			meta.Frontier.Policy != digest || meta.Frontier.Order < minOrder || meta.Frontier.Order > maxOrder || meta.Frontier.Order < order ||
+			meta.Version < 4 && meta.ResetOrder > meta.Frontier.Order ||
+			meta.Version == 1 && (meta.ResetOrder != 0 || meta.Expired) ||
+			meta.Expired && meta.Version < 4 && meta.ResetOrder != meta.Frontier.Order ||
+			summary && (len(schema.Archives) != 1 || meta.Version < 4 && meta.ResetOrder != 0) {
+			return errors.New("invalid mounted rollup metadata")
 		}
+		envelope = true
 		return nil
 	})
 	if err == nil && !envelope {

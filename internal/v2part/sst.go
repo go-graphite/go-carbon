@@ -286,16 +286,16 @@ func ReadKeys(ctx context.Context, path string, expected *Descriptor, visit func
 	return read(ctx, path, expected, nil, visit, nil)
 }
 
-// ReadNameRecords verifies a name-keyed part as Read does. The callback
-// receives a first-record flag for each name, with Key.Metric left empty.
-func ReadNameRecords(ctx context.Context, path string, expected Descriptor, visit func(Key, []byte, bool) error) error {
+// ReadNameRecords verifies the file and walks its physical name-keyed records.
+// The callback receives the borrowed value, key suffix and first-record flag.
+func ReadNameRecords(ctx context.Context, path string, expected Descriptor, visit func(archive uint32, slot int64, ordinal uint32, value []byte, first bool) error) error {
 	if expected.DictGeneration != 0 {
 		return errors.New("expected a name-keyed part")
 	}
 	return read(ctx, path, &expected, nil, nil, visit)
 }
 
-func read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error, visitKey func(Key) error, visitName func(Key, []byte, bool) error) (err error) {
+func read(ctx context.Context, path string, expected *Descriptor, visit func(Key, []byte) error, visitKey func(Key) error, visitName func(uint32, int64, uint32, []byte, bool) error) (err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -414,11 +414,7 @@ func read(ctx context.Context, path string, expected *Descriptor, visit func(Key
 			}
 		}
 		if visitName != nil {
-			if e = visitLogical(k, data, func(key Key, value []byte) error {
-				err := visitName(key, value, newName)
-				newName = false // A folded envelope belongs to the same name.
-				return err
-			}); e != nil {
+			if e = visitName(k.Archive, k.BlockStart, k.Ordinal, data, newName); e != nil {
 				return e
 			}
 		}

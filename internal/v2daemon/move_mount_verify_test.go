@@ -14,13 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble/sstable"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func coverageMoveFiles(t *testing.T, prefix string) ([]byte, v2part.Descriptor) {
+func coverageMoveFiles(t *testing.T, prefix string) ([]byte, v2part.Descriptor, uint64) {
 	t.Helper()
 	root := t.TempDir()
 	donor, err := Open(root, Config{Layer: 3, Producers: 1, Shards: 1, SealInterval: time.Hour})
@@ -71,12 +72,31 @@ func coverageMoveFiles(t *testing.T, prefix string) ([]byte, v2part.Descriptor) 
 	if err != nil || len(d.VShards) != 3 {
 		t.Fatalf("want three distinct vshards, got %v: %v", d.VShards, err)
 	}
-	return sst, d
+	f, err := os.Open(files[0].Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readable, err := sstable.NewSimpleReadable(f)
+	if err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	table, err := sstable.NewReader(readable, sstable.ReaderOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer table.Close()
+	layout, err := table.Layout()
+	if err != nil || len(layout.Data) == 0 {
+		t.Fatalf("want at least one SST data block: %v", err)
+	}
+	first := layout.Data[0]
+	return sst, d, first.Offset + first.Length/2
 }
 
 func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
-	sst, descriptor := coverageMoveFiles(t, "mount")
-	goodSST, goodDescriptor := coverageMoveFiles(t, "other")
+	sst, descriptor, dataOffset := coverageMoveFiles(t, "mount")
+	goodSST, goodDescriptor, _ := coverageMoveFiles(t, "other")
 	goodSidecar, err := goodDescriptor.MarshalBinary()
 	if err != nil {
 		t.Fatal(err)
@@ -87,6 +107,7 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 	}{
 		{name: "valid"},
 		{name: "SST-body", uploadErr: "checksum or size mismatch"},
+		{name: "SST-data-block", uploadErr: "checksum mismatch at"},
 		{name: "descriptor"},
 		{name: "undeclared-vshard", uploadErr: "part vshard inventory mismatch"},
 		{name: "archive-policy", uploadErr: "invalid mounted rollup metadata"},
@@ -98,7 +119,14 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			d := descriptor
+			transfer := sst
 			switch tc.name {
+			case "SST-data-block":
+				// Both SHA-256 checks must pass. The original Pebble block
+				// checksum must still reject the changed data.
+				transfer = bytes.Clone(sst)
+				transfer[dataOffset] ^= 1
+				d.SHA256 = sha256.Sum256(transfer)
 			case "undeclared-vshard", "bad-first", "bad-last":
 				// Keep both key bounds valid so the full walk must find the omitted interior shard.
 				d.VShards = []uint16{d.VShards[0], d.VShards[2]}
@@ -123,7 +151,7 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body := sst
+			body := transfer
 			switch tc.name {
 			case "SST-body":
 				body = bytes.Clone(sst)
@@ -150,7 +178,7 @@ func TestCoverageMoveRejectsInvalidFiles(t *testing.T) {
 				id := fmt.Sprintf("%x", sha256.Sum256(body))
 				return v2core.SnapshotPart{ID: id, SHA256: id, Bytes: int64(len(body))}
 			}
-			sstFile, sidecarFile := file(sst), file(sidecar)
+			sstFile, sidecarFile := file(transfer), file(sidecar)
 			files := []v2core.SnapshotPart{sstFile, sidecarFile}
 			goodFile, goodSidecarFile := file(goodSST), file(goodSidecar)
 			if tc.name == "bad-first" || tc.name == "bad-last" {
