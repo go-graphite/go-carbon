@@ -436,6 +436,7 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 		}
 	}
 	cacheKey := archiveRange{name, archive, first, last}
+	move := s.moves[m]
 	// Keep a small bounded history: concurrent requests can pin different
 	// generations. A single latest entry forces older pins into full rescans.
 	var candidates [8]*archiveResult
@@ -474,7 +475,7 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	if cached != nil && len(cached.parts) == len(parts) {
 		for _, item := range cached.records {
 			source := cached.sources[item.source]
-			if s.recordVisible(m, source.origin, source.sequence, item.order) {
+			if move.recordVisible(m, source.origin, source.sequence, item.order) {
 				if err := yield(item.record(archive, source.sequence), source.origin); err != nil {
 					return err
 				}
@@ -516,7 +517,7 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	if cached != nil {
 		for _, item := range cached.records {
 			source := cached.sources[item.source]
-			if s.recordVisible(m, source.origin, source.sequence, item.order) {
+			if move.recordVisible(m, source.origin, source.sequence, item.order) {
 				collect(item.record(archive, source.sequence), source.origin)
 			}
 		}
@@ -642,6 +643,7 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 // version (kinds and Upto included).
 func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, visit func(sealrollup.Record, partOrigin) error) error {
 	archiveCount := m.latest.schema().Archives[archive].Count
+	move := s.moves[m]
 	if s.directory != "" {
 		ctx = WithRollupDirectory(ctx, s.directory)
 	}
@@ -734,7 +736,7 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 				return nil
 			}
 		}
-		if !s.recordVisible(m, origin, seq, part.meta.Frontier.Order) {
+		if !move.recordVisible(m, origin, seq, part.meta.Frontier.Order) {
 			return nil
 		}
 		emit := func(record sealrollup.Record) error {
@@ -744,7 +746,7 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 			if record.Slot >= archiveCount || record.Order > part.meta.Frontier.Order {
 				return errors.New("invalid rollup slot/frontier")
 			}
-			if record.Slot >= first && record.Slot < last && s.recordVisible(m, origin, seq, record.Order) {
+			if record.Slot >= first && record.Slot < last && move.recordVisible(m, origin, seq, record.Order) {
 				if versions && s.hasCopied {
 					var err error
 					record, err = moveVersionRecord(record, part.part.imported)
@@ -788,7 +790,7 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 		}
 		prefix := lower[:archivePrefixLen(lower, key.ByID)]
 		summaryAllowed := len(m.latest.schema().Archives) == 1 && (part.meta.Version >= 4 || part.meta.ResetOrder == 0) && (m.latest.meta.Version >= 4 || m.latest.meta.ResetOrder == 0)
-		if move := s.moves[m]; move != nil && move.copied {
+		if move != nil && move.copied {
 			meta := move.origins[origin]
 			summaryAllowed = summaryAllowed && (meta.Version >= 4 || meta.ResetOrder == 0)
 		}
@@ -1206,14 +1208,14 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 
 // Resets are source-local counters too. A receiver reset also masks all donor
 // history, since every imported part precedes every local lifecycle event.
-func (s *RollupSnapshot) recordVisible(m *snapshotMetric, origin partOrigin, seq, order uint64) bool {
-	if s.moves[m] == nil || !s.moves[m].copied {
+func (move *snapshotMove) recordVisible(m *snapshotMetric, origin partOrigin, seq, order uint64) bool {
+	if move == nil || !move.copied {
 		return !m.latest.meta.Expired && !m.latest.meta.beforeReset(seq, order)
 	}
-	if s.moves[m].origin.Class == LivePart && origin.Class == CopiedPart && m.latest.meta.ResetOrder != 0 {
+	if move.origin.Class == LivePart && origin.Class == CopiedPart && m.latest.meta.ResetOrder != 0 {
 		return false
 	}
-	meta := s.moves[m].origins[origin]
+	meta := move.origins[origin]
 	return !meta.Expired && !meta.metricMetadata.beforeReset(seq, order)
 }
 
