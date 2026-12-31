@@ -35,7 +35,7 @@ func TestPrometheusCompactReplacement(t *testing.T) {
 	var mergedDir string
 	publish := func() error {
 		mergedDir = filepath.Join(t.TempDir(), "merged")
-		return p.reclaim.PublishCompactReplacement(ctx, mergedDir, plan, before.Base.Catalog)
+		return p.reclaim.PublishCompactReplacement(ctx, mergedDir, plan, before.Base.Catalog, nil)
 	}
 	if err := publish(); err == nil {
 		t.Fatal("replacement accepted before loose proof completion")
@@ -73,6 +73,7 @@ func TestPrometheusCompactReplacement(t *testing.T) {
 		}
 		views, err := store.Reader().PlanFloatExpiry(time.Unix(1_800_000_000, 0), func(string) time.Duration { return time.Hour })
 		require(t, err)
+		delete(views, prompart.FloatGeneration{First: 5, Last: 5})
 		expected := children
 		if merged.First != 0 {
 			expected = []prompart.CompactArchiveIdentity{merged}
@@ -128,6 +129,16 @@ func TestPrometheusCompactReplacement(t *testing.T) {
 		setCheckpointTestHook(source, nil)
 		restart(cut.stage, before.Base)
 	}
+	require(t, appendJournalTestPoint(t, p, 4*promHeadHalfBlockMS, 0x4014000000000000))
+	require(t, p.publishCompactCatalog(ctx))
+	if source.snapshot()[compactTestPointer].etag != old[compactTestPointer].etag {
+		t.Fatal("cascade ran with the setting off")
+	}
+	crashRetirementOwner(t, source, p)
+	cfg.CompactCascade = true
+	p = openJournalTestStore(t, cfg)
+	before = p.journalLease.CheckpointFrontier()
+
 	setCheckpointTestHook(source, func(w http.ResponseWriter, r *http.Request, body []byte, persist func()) {
 		if strings.HasSuffix(r.URL.Path, "/retention") && !bytes.Contains(body, []byte(`"compact-publish-`)) &&
 			source.snapshot()[compactTestPointer].etag != old[compactTestPointer].etag {
@@ -136,7 +147,7 @@ func TestPrometheusCompactReplacement(t *testing.T) {
 		}
 		persist()
 	})
-	if err := publish(); err == nil || source.snapshot()[compactTestPointer].etag == old[compactTestPointer].etag {
+	if err := p.publishCompactCatalog(ctx); err == nil || source.snapshot()[compactTestPointer].etag == old[compactTestPointer].etag {
 		t.Fatalf("expected a committed pointer with its publication hold still pending: %v", err)
 	}
 	setCheckpointTestHook(source, nil)
@@ -184,16 +195,18 @@ func TestPrometheusCompactReplacement(t *testing.T) {
 		}
 		persist()
 	})
-	if err := p.reclaim.CommitCompactCheckpoint(ctx, p.journalLease.CheckpointFrontier(), next); err == nil {
+	commitBefore := p.journalLease.CheckpointFrontier()
+	commitErr := p.reclaim.CommitCompactCheckpoint(ctx, commitBefore, next)
+	if commitErr == nil {
 		t.Fatal("expected to stop between owner CAS and its registry receipt")
 	}
 	setCheckpointTestHook(source, nil)
-	if after := p.journalLease.CheckpointFrontier(); after.Base != next || after.Checkpoint != before.Checkpoint ||
+	if after := p.journalLease.CheckpointFrontier(); after.Base != next || after.Checkpoint != commitBefore.Checkpoint ||
 		next.Catalog == before.Base.Catalog || !slices.Equal(want, replies(replica)) {
-		t.Fatal("checkpoint or mirror did not switch at the same ordinal")
+		t.Fatalf("checkpoint or mirror did not switch at the same ordinal: %v", commitErr)
 	}
 	restart("owner CAS before registry receipt", next)
-	require(t, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
+	require(t, p.publishCompactCatalog(ctx))
 	for _, id := range children {
 		_, err := os.Stat(filepath.Join(p.archive.dir, promSequence("archive", id.Last), "seal.json"))
 		require(t, err)

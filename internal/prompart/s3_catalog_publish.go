@@ -125,6 +125,14 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 			return err
 		}
 		if receipt.state.Compact != nil {
+			for _, h := range receipt.state.Holds {
+				if h.Replacement != nil {
+					return ErrS3CatalogCoverage
+				}
+			}
+			if len(catalog.Owners) == 1 && catalog.replacesRoot(hex.EncodeToString(receipt.state.Compact.Base.Catalog.Root[:])) {
+				return ErrS3CatalogCoverage
+			}
 			g.SourceProof, err = m.VerifiedArchive.sourceProof()
 			if err != nil {
 				return err
@@ -165,7 +173,7 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	shard := catalogShard(prefix, identity, g)
 	held := receipt.state.Compact != nil
 	if held {
-		if err := p.holdCompactPublication(ctx, prefix, shard, pin, catalog, root, m, receipt); err != nil {
+		if err := p.holdCompactPublication(ctx, prefix, shard, pin, catalog, root, m, receipt, nil); err != nil {
 			return err
 		}
 	}

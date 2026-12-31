@@ -204,6 +204,44 @@ func (s FloatSeal) bindArchive(m floatSealManifest) error {
 	return nil
 }
 
+// PinClosedFloatArchiveSpan rechecks exact mounts and overlapping archive,
+// seal and head windows. The caller also pins admission while using the result.
+func (r *Reader) PinClosedFloatArchiveSpan(plan FloatArchiveCompaction, floor func(string) int64) (func(), bool) {
+	window := sourceWindow{plan.start, ownerChunkRangeEnd(plan.start)}
+	for tenant := range plan.groups {
+		if floor(tenant) <= window.end {
+			return nil, false
+		}
+	}
+	r.mu.RLock()
+	if r.closedFloatArchiveSpan(plan, window) {
+		return r.mu.RUnlock, true
+	}
+	r.mu.RUnlock()
+	return nil, false
+}
+
+func (r *Reader) closedFloatArchiveSpan(plan FloatArchiveCompaction, window sourceWindow) bool {
+	blocks := r.snapshotBlocks()
+	next := 0
+	for i := 0; i < len(blocks); {
+		if next < len(plan.children) && i < r.floatArchived {
+			if n := mountedArchiveParts(blocks[i:r.floatArchived], plan.source.Incarnation, plan.children[next]); n != 0 {
+				next++
+				i += n
+				continue
+			}
+		}
+		b := blocks[i].manifest
+		if next != 0 && next < len(plan.children) ||
+			len(plan.groups[b.Tenant]) != 0 && window.overlaps(b.SourceBounds.MinTime, b.SourceBounds.MaxTime-1) {
+			return false
+		}
+		i++
+	}
+	return next == len(plan.children)
+}
+
 // ReplaceFloatArchives opens and authenticates a merged archive before
 // changing the reader. The catalog caller supplies the exact child identities
 // in journal order and keeps their committed directories available.

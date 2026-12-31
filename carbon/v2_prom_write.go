@@ -44,6 +44,7 @@ type promRemoteRetentionConfig struct {
 	CompactCatalogPrefix    string                      `toml:"compact-catalog-prefix,omitempty"`
 	CompactDataStorageClass types.StorageClass          `toml:"compact-data-storage-class,omitempty"`
 	RequireManagedCompact   bool                        `toml:"require-managed-compact,omitempty"`
+	CompactCascade          bool                        `toml:"compact-cascade,omitempty"`
 	Window                  *Duration                   `toml:"retention-window,omitempty"`
 	CompactExpiryWindow     *Duration                   `toml:"compact-expiry-window,omitempty"`
 	CompactMirror           *promCompactMirrorConfig    `toml:"compact-mirror,omitempty"`
@@ -233,6 +234,7 @@ func (v *v2Config) promPublicationConfig() v2daemon.PrometheusConfig {
 		cfg.CompactCatalogPrefix = options.RemoteRetention.CompactCatalogPrefix
 		cfg.CompactDataStorageClass = options.RemoteRetention.CompactDataStorageClass
 		cfg.RequireManagedCompact = options.RemoteRetention.RequireManagedCompact
+		cfg.CompactCascade = options.RemoteRetention.CompactCascade
 		cfg.CompactMirror = options.RemoteRetention.CompactMirror.readConfig()
 		cfg.CompactStock = options.RemoteRetention.CompactStock
 		if window := options.RemoteRetention.CompactExpiryWindow; window != nil {

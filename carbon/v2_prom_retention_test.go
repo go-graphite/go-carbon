@@ -96,6 +96,9 @@ reclamation-keys = 40
 		{"compact reclaim rejects missing mirror prefix", managed + enrollment + strings.Replace(mirror, "catalog-prefix = \"mirror-archive\"\n", "", 1) + stock, "discovery prefix", ""},
 		{"compact reclaim rejects unreserved stock", managed + enrollment + mirror + strings.Replace(stock, "reclamation-keys = 40", "reclamation-keys = 0", 1), "stock limits", ""},
 		{"managed compact reclaim", managed + enrollment + mirror + stock, "", prompart.S3RetentionReclaim},
+		{"managed compact cascade", managed + enrollment + "compact-cascade = true\n" + mirror + stock, "", prompart.S3RetentionReclaim},
+		{"cascade requires managed compact", common + checkpoint + archive + stores + section + "'off'\n" + compact +
+			"compact-cascade = true\n", "compact-cascade requires managed compact", ""},
 		{"managed compact expiry", managed + enrollment + "compact-expiry-window = '720h'\n" + mirror + stock, "", prompart.S3RetentionReclaim},
 		{"compact expiry rejects negative window", managed + enrollment + "compact-expiry-window = '-1h'\n" + mirror + stock, "compact-expiry-window must be non-negative", ""},
 		{"compact expiry needs mirror and stock", managed + enrollment + "compact-expiry-window = '720h'\n", "requires require-managed-compact, compact-mirror and compact-stock", ""},
@@ -140,7 +143,7 @@ reclamation-keys = 40
 			}
 			publication := cfg.V2.promPublicationConfig()
 			switch tc.name {
-			case "managed compact reclaim", "managed compact expiry":
+			case "managed compact reclaim", "managed compact expiry", "managed compact cascade":
 				if publication.CompactMirror.Bucket != "replica" || publication.CompactMirror.CatalogPrefix != "mirror-archive" ||
 					publication.CompactStock.Keys != 1000 {
 					t.Fatalf("compact mirror or stock settings were not mapped: %+v", publication)
@@ -156,6 +159,9 @@ reclamation-keys = 40
 				if publication.CompactMirror != nil || publication.CompactStock != nil || publication.CompactExpiryWindow != 0 {
 					t.Fatalf("unexpected managed compact reclamation settings: %+v", publication)
 				}
+			}
+			if publication.CompactCascade != (tc.name == "managed compact cascade") {
+				t.Fatalf("compact cascade = %t", publication.CompactCascade)
 			}
 			class := publication.CompactDataStorageClass
 			if (class == "GLACIER_IR") != strings.Contains(tc.body, storageClass) {

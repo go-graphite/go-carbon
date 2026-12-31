@@ -168,12 +168,22 @@ func (p *PrometheusStore) expireManagedCompact(ctx context.Context) error {
 }
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
-	if p.archive.compact != nil {
+	if catalog := p.archive.compact; catalog != nil {
+		if catalog.cascade {
+			if !catalog.cascadeMu.TryLock() {
+				return nil
+			}
+			defer catalog.cascadeMu.Unlock()
+			defer catalog.notify()
+		}
 		var copyErr error
 		if p.copyCompact {
 			if err := p.reclaim.SyncCompactCatalog(ctx); err != nil {
 				copyErr = fmt.Errorf("sync Prometheus compact mirror: %w", err)
 			}
+		}
+		if catalog.replacing {
+			return errors.Join(copyErr, p.reclaim.SweepCompactProofs(ctx, p.verifyRemoteRecoveryBase))
 		}
 		if p.catalogExpiry != nil && p.remoteRetentionWindow > 0 {
 			return errors.Join(copyErr, p.expireManagedCompact(ctx))

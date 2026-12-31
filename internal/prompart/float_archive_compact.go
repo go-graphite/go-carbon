@@ -38,6 +38,22 @@ type FloatArchiveCompaction struct {
 // order from the owner's pinned archive and seal inventories. The caller
 // must establish that any unsealed head is above closedBefore.
 func PlanFloatArchiveCompaction(archives, writable []FloatArchiveInput, closedBefore int64) (FloatArchiveCompaction, error) {
+	return planFloatArchiveCompaction(archives, writable, closedBefore, nil)
+}
+
+// PlanFloatArchiveReplacement also checks the live reader and each tenant's
+// admission floor before choosing a span.
+func (r *Reader) PlanFloatArchiveReplacement(archives []FloatArchiveInput, floor func(string) int64) (FloatArchiveCompaction, error) {
+	return planFloatArchiveCompaction(archives, nil, math.MaxInt64, func(plan FloatArchiveCompaction) bool {
+		release, ok := r.PinClosedFloatArchiveSpan(plan, floor)
+		if ok {
+			release()
+		}
+		return ok
+	})
+}
+
+func planFloatArchiveCompaction(archives, writable []FloatArchiveInput, closedBefore int64, closed func(FloatArchiveCompaction) bool) (FloatArchiveCompaction, error) {
 	var refusal error = FloatArchiveCompactionRefusal("no adjacent generations in one logical block")
 	for first := 0; first+1 < len(archives); {
 		last := first + 1
@@ -51,7 +67,10 @@ func PlanFloatArchiveCompaction(archives, writable []FloatArchiveInput, closedBe
 				plan, err := planFloatArchiveSpan(archives[first:last], start, closedBefore,
 					archives[:first], archives[last:], writable)
 				if err == nil {
-					return plan, nil
+					if closed == nil || closed(plan) {
+						return plan, nil
+					}
+					err = FloatArchiveCompactionRefusal("archive span is still writable")
 				}
 				refusal = err
 			}

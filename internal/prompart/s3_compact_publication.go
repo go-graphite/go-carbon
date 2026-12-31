@@ -22,7 +22,7 @@ const compactPublishHoldPrefix = "compact-publish-"
 // Pin the staged content addresses and their canonical inputs before any
 // upload. A failed attempt remains protected and can resume under the same ID.
 func (p *S3BlockPublisher) holdCompactPublication(ctx context.Context, prefix, shard string, pin v2part.Digest,
-	catalog queryCatalog, root *os.Root, m floatSealManifest, receipt catalogStateReceipt,
+	catalog queryCatalog, root *os.Root, m floatSealManifest, receipt catalogStateReceipt, replacement *catalogReplacement,
 ) error {
 	s := p.catalogReadback()
 	if err := s.verifyManagedCompactRoot(ctx, prefix, receipt.state, catalog, true); err != nil {
@@ -67,10 +67,11 @@ func (p *S3BlockPublisher) holdCompactPublication(ctx context.Context, prefix, s
 	name := compactPublishHoldPrefix + hex.EncodeToString(pin[:])
 	keys := slices.Sorted(maps.Keys(held))
 	old := receipt.state.Holds[name]
-	if old.Kind != "" && (old.Kind != catalogHoldPendingPublish || !slices.Equal(keys, old.Keys)) {
+	if old.Kind != "" && (old.Kind != catalogHoldPendingPublish || !slices.Equal(keys, old.Keys) ||
+		(old.Replacement == nil) != (replacement == nil) || replacement != nil && !sameCatalogReplacement(*old.Replacement, *replacement)) {
 		return ErrS3CatalogCoverage
 	}
-	return s.installCatalogHold(ctx, prefix, p.prefix, name, catalogHold{Kind: catalogHoldPendingPublish, Keys: keys}, receipt)
+	return s.installCatalogHold(ctx, prefix, p.prefix, name, catalogHold{Kind: catalogHoldPendingPublish, Keys: keys, Replacement: replacement}, receipt)
 }
 
 func (p *S3BlockPublisher) finishCompactPublication(ctx context.Context, prefix, owner string, g catalogGeneration,

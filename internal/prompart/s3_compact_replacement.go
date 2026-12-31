@@ -13,7 +13,7 @@ import (
 // pins the local inputs of plan and supplies a fresh staging directory name
 // for each attempt. A retry of an already published replacement only finishes
 // its publication hold.
-func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir string, plan FloatArchiveCompaction, expected IntakeCatalogAnchor) error {
+func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir string, plan FloatArchiveCompaction, expected IntakeCatalogAnchor, check func() (func(), error)) error {
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
 	m := r.compact
@@ -54,8 +54,7 @@ func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir str
 	}
 	children := o.Generations[i : i+n]
 	eligible := func(proof *compactProofRegistry) bool {
-		return proof != nil && proof.Binding == r.binding && proof.Base.Catalog == expected &&
-			proof.LooseComplete >= last && proof.Pending == "" && len(proof.Committed) == 0 && proof.Expiry == nil
+		return r.compactReplacementReady(proof, expected, last)
 	}
 	receipt, err := s.readCatalogState(ctx, prefix)
 	if err != nil || !eligible(receipt.state.Compact) {
@@ -67,6 +66,7 @@ func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir str
 		}
 	}
 	archive, _, err := plan.Write(ctx, dir, false)
+	tenants := catalogTenants(archive.blocks)
 	if err := errors.Join(err, archive.Close()); err != nil {
 		return err
 	}
@@ -80,26 +80,34 @@ func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir str
 		return err
 	}
 	pin := sha256.Sum256(raw)
-	g := catalogGeneration{First: first, Last: last, Precedence: last, Revision: 1, Manifest: fmt.Sprintf("%x", pin)}
+	g := catalogGeneration{First: first, Last: last, Precedence: last, Revision: 1, Manifest: fmt.Sprintf("%x", pin), Tenants: tenants}
+	replacement := catalogReplacement{Previous: prior, Children: children, Merged: g}
+	if !replacement.valid() {
+		return ErrS3CatalogCoverage
+	}
+	for _, hold := range receipt.state.Holds {
+		if hold.Replacement != nil && !sameCatalogReplacement(*hold.Replacement, replacement) {
+			return ErrS3CatalogCoverage
+		}
+	}
 	inventory, err := parseFloatSealManifest(raw, r.owner, first, last, floatArchiveStream)
 	if err != nil || pin != archive.ManifestDigest() {
 		return errors.Join(err, ErrS3Corrupt)
 	}
 	shard := catalogShard(prefix, o.Owner, g)
-	if err := p.holdCompactPublication(ctx, prefix, shard, pin, current.root, root, inventory, receipt); err != nil {
+	if err := p.holdCompactPublication(ctx, prefix, shard, pin, current.root, root, inventory, receipt, &replacement); err != nil {
 		return err
 	}
 	if err := p.putCatalogParts(ctx, root, shard, inventory.Parts, p.compactDataClass); err != nil {
 		return err
 	}
 	verified := &verifiedCompactArchive{Bodies: true}
-	g.Tenants, err = p.finishCatalogGeneration(ctx, shard, o.Owner, pin, raw, g, verified)
-	if err != nil {
-		return err
+	observed, err := p.finishCatalogGeneration(ctx, shard, o.Owner, pin, raw, g, verified)
+	if err != nil || !slices.Equal(observed, tenants) {
+		return errors.Join(err, ErrS3CatalogCoverage)
 	}
-	replacement := catalogReplacement{Previous: prior, Children: children, Merged: g}
 	next, exact := o.applyReplacement(replacement)
-	if !exact || !replacement.valid() {
+	if !exact {
 		return ErrS3CatalogCoverage
 	}
 	next.Replacements = append(slices.Clone(o.Replacements), replacement)
@@ -113,12 +121,28 @@ func (r *IntakeReclaimer) PublishCompactReplacement(ctx context.Context, dir str
 			return ErrS3CatalogCoverage
 		}
 		fence := func(ctx context.Context) (context.Context, context.CancelFunc, error) {
+			unpin := func() {}
+			if check != nil {
+				var err error
+				unpin, err = check()
+				if err != nil {
+					return nil, nil, err
+				}
+			}
 			call, release, err := r.lease.CatalogCommitContext(ctx)
-			if err == nil && (r.lease.checkpoint.Base != proof.Base || r.lease.checkpoint.RetainedBeforeMS != o.RetainedBeforeMS) {
+			if err != nil {
+				unpin()
+				return nil, nil, err
+			}
+			done := func() {
 				release()
+				unpin()
+			}
+			if r.lease.checkpoint.Base != proof.Base || r.lease.checkpoint.RetainedBeforeMS != o.RetainedBeforeMS {
+				done()
 				return nil, nil, ErrIntakeJournalConflict
 			}
-			return call, release, err
+			return call, done, nil
 		}
 		_, err := p.publishCatalogRoot(call, prefix, current.etag, successor, fence)
 		return err

@@ -46,6 +46,7 @@ type PrometheusConfig struct {
 	RemoteRetentionWindow time.Duration
 	CompactCatalogPrefix  string
 	RequireManagedCompact bool
+	CompactCascade        bool
 	CompactMirror         *prompart.S3ReadConfig
 	CompactStock          *prompart.IntakeStockBudget
 	CompactExpiryWindow   time.Duration
@@ -448,7 +449,7 @@ func openPrometheusStore(ctx context.Context, cfg PrometheusConfig) (_ *Promethe
 			return nil, err
 		}
 	}
-	if err := p.openCompactCatalog(ctx, cfg.CompactCatalogPrefix, cfg.RequireManagedCompact || cfg.reclaim != nil && cfg.CompactCatalogPrefix != ""); err != nil {
+	if err := p.openCompactCatalog(ctx, cfg.CompactCatalogPrefix, cfg.RequireManagedCompact || cfg.reclaim != nil && cfg.CompactCatalogPrefix != "", cfg.CompactCascade); err != nil {
 		return nil, err
 	}
 	requireExisting := journal != nil && journal.RequireExisting
