@@ -272,7 +272,7 @@ func ingestCopiedParts(ctx context.Context, db *pebble.DB, dir string, parts []c
 			return 0, err
 		}
 		paths = append(paths, data)
-		if p.indexed != nil && p.indexed.NameIndex != nil {
+		if p.indexed != nil && p.indexed.NameIndex.Bytes != 0 {
 			p.path = data
 			indexes = append(indexes, p)
 		}

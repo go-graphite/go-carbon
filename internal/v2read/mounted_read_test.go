@@ -66,7 +66,7 @@ func TestMountedReadRestartAndCompaction(t *testing.T) {
 			t.Fatal(err)
 		}
 		descriptor, err := v2part.ParseDescriptor(raw)
-		if err != nil || descriptor.NameIndex == nil {
+		if err != nil || descriptor.NameIndex.Bytes == 0 {
 			t.Fatalf("seal omitted its name index: %v", err)
 		}
 		part := v2core.MovePart{Path: files[i].Path, Descriptor: descriptor}

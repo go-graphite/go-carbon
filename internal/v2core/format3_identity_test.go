@@ -210,12 +210,9 @@ func sameAsLiveSeal(t *testing.T, what, root string, paths []string, livePath st
 	normalized := d
 	// Conversions write baseline parts without Seq: they sort before every seal.
 	normalized.SHA256, normalized.Bytes, normalized.Source.Seq = live.SHA256, live.Bytes, live.Source.Seq
-	// Packing changes the physical index offset but preserves its length.
-	if normalized.NameIndex != nil && live.NameIndex != nil {
-		index := *normalized.NameIndex
-		index.Offset = live.NameIndex.Offset
-		normalized.NameIndex = &index
-	}
+	// The offset is a physical coordinate in the respective SST. The encoded
+	// name index itself has the same length across the two packing modes.
+	normalized.NameIndex.Offset = live.NameIndex.Offset
 	if partPath == "" || !reflect.DeepEqual(normalized, live) {
 		t.Fatalf("%s changed the live seal descriptor", what)
 	}

@@ -127,11 +127,7 @@ func TestRollupGroupPackingArenaAndAbort(t *testing.T) {
 		sd.VShards = fd.VShards
 		sd.Coverage.MinExpiry, sd.Coverage.MaxExpiry = fd.Coverage.MinExpiry, fd.Coverage.MaxExpiry
 		sd.SHA256, sd.Bytes = fd.SHA256, fd.Bytes
-		if sd.NameIndex != nil && fd.NameIndex != nil {
-			index := *sd.NameIndex
-			index.Offset = fd.NameIndex.Offset
-			sd.NameIndex = &index
-		}
+		sd.NameIndex.Offset = fd.NameIndex.Offset
 		if !same || !reflect.DeepEqual(fd, sd) {
 			t.Fatal("planned spec changed portable part records/descriptor")
 		}

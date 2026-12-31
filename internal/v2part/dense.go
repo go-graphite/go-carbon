@@ -1401,7 +1401,7 @@ func (w *DenseWriter) Close() (Descriptor, error) {
 	}
 	d, err := w.writer.Close()
 	if index := w.writer.sst.(*denseSSTWriter).nameIndexRange; err == nil && index.Bytes != 0 {
-		d.NameIndex = &index
+		d.NameIndex = index
 	}
 	return d, err
 }

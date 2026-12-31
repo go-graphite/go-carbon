@@ -156,7 +156,7 @@ func lsmContainsOnlyMounts(snapshot *pebble.Snapshot) (bool, error) {
 
 func visitMountNameIndex(ctx context.Context, snapshot *pebble.Snapshot, d v2part.Descriptor, visit func([]byte, bool)) error {
 	index := d.NameIndex
-	if index == nil {
+	if index.Bytes == 0 {
 		return visitLegacyMountNames(ctx, snapshot, d, visit)
 	}
 	prefix := partBinding(mountNameIndexPrefix, d.SHA256)
