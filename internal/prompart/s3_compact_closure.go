@@ -197,8 +197,7 @@ func compactGenerationIndex(generations []catalogGeneration, g catalogGeneration
 	if !ok {
 		return 0, false
 	}
-	a := generations[i]
-	return i, a.First == g.First && a.Revision == g.Revision && a.Manifest == g.Manifest && slices.Equal(a.Tenants, g.Tenants)
+	return i, sameCatalogGeneration(generations[i], g)
 }
 
 type compactClosureAuditKey struct{}

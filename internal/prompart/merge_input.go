@@ -2,8 +2,10 @@ package prompart
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -17,9 +19,10 @@ import (
 // descriptors only. The caller must keep the generation on disk until the
 // merge returns.
 type FloatArchiveInput struct {
-	parts   []archiveInputPart
-	source  v2part.Provenance
-	expired bool
+	parts           []archiveInputPart
+	source          v2part.Provenance
+	expired         bool
+	catalogManifest string
 }
 
 type archiveInputPart struct {
@@ -65,6 +68,13 @@ func openFloatArchiveInput(ctx context.Context, dir string, id v2part.PartID, fi
 		return FloatArchiveInput{}, err
 	}
 	out := FloatArchiveInput{source: m.Source, expired: len(expired.names) != 0}
+	if stream == floatArchiveStream {
+		raw, err := compactCatalogManifest(m)
+		if err != nil {
+			return FloatArchiveInput{}, err
+		}
+		out.catalogManifest = fmt.Sprintf("%x", sha256.Sum256(raw))
+	}
 	seen := make(map[string]bool)
 	for _, name := range m.Parts {
 		if err := ctx.Err(); err != nil {

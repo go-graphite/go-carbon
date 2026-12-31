@@ -33,8 +33,10 @@ func (p *S3BlockPublisher) holdCompactPublication(ctx context.Context, prefix, s
 		return ErrS3CatalogCoverage
 	}
 	held := map[string]struct{}{s3ObjectKey(shard, "manifest", pin): {}}
-	for _, end := range m.VerifiedArchive.SealEnds {
-		held[p.sealKey(m.Source.Incarnation, end)] = struct{}{}
+	if m.VerifiedArchive != nil {
+		for _, end := range m.VerifiedArchive.SealEnds {
+			held[p.sealKey(m.Source.Incarnation, end)] = struct{}{}
+		}
 	}
 	for _, name := range m.Parts {
 		part, err := root.OpenRoot(name)

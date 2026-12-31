@@ -68,13 +68,31 @@ type compactProofCohort struct {
 func (r *IntakeReclaimer) validCompactTransition(before IntakeCheckpointFrontier, after IntakeCheckpointBase) bool {
 	if before.Owner != r.owner || before.Checkpoint > before.Journal ||
 		!after.Valid() || !after.Compact || after.Catalog.Scope != catalogScope(r.compact.prefix, r.compact.publisher.prefix) ||
-		!canAdvanceCheckpointBase(before.Base, after, before.RetainedBeforeMS) {
+		!canAdvanceCheckpointBase(before.Base, after, before.RetainedBeforeMS) && !sameCompactRootBoundary(before.Base, after) {
 		return false
 	}
 	if after.Through == before.Base.Through {
-		return after.Link == before.Base.Link && (after.Catalog.Through > before.Base.Catalog.Through || sameCompactExpiryBoundary(before.Base, after))
+		return after.Link == before.Base.Link && (after.Catalog.Through > before.Base.Catalog.Through || sameCompactRootBoundary(before.Base, after))
 	}
 	return after.Through == before.Checkpoint && after.Link == before.Digest
+}
+
+func (p *compactProofRoots) verifyRootRebind(before IntakeCheckpointFrontier, after IntakeCheckpointBase) (replacement bool, err error) {
+	if !sameCompactRootBoundary(before.Base, after) {
+		return false, nil
+	}
+	proof := p.fence.state.Compact
+	if batch := proof.Expiry; batch != nil {
+		if mustCatalogPin(batch.Before) == before.Base.Catalog.Root && mustCatalogPin(batch.After) == after.Catalog.Root &&
+			before.RetainedBeforeMS >= batch.CutoffMS {
+			return false, nil
+		}
+	} else if p.catalog.root.replacesRoot(fmt.Sprintf("%x", before.Base.Catalog.Root)) &&
+		(p.destinationRoot == "" || p.destinationRoot == p.catalog.pointer.Root &&
+			proof.Mirror != nil && proof.Mirror.matches(p.destination, p.mirror)) {
+		return true, nil
+	}
+	return false, ErrS3CatalogCoverage
 }
 
 func (r *IntakeReclaimer) validCompactPlan(p intakeDeletePlan) bool {
@@ -201,6 +219,9 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 		if roots.Catalog != after.Catalog || state.Pending != "" || state.Base != before.Base ||
 			len(state.Committed) >= compactProofLimit || !r.compactClockAgrees(now, proof.receipt.now) {
 			return ErrS3CatalogCoverage
+		}
+		if _, err := proof.verifyRootRebind(before, after); err != nil {
+			return err
 		}
 		catalog = proof.catalog
 		plan = intakeDeletePlan{Version: 3, Scope: r.binding, Owner: r.owner, Epoch: r.lease.CheckpointEpoch(),
@@ -490,14 +511,11 @@ func (r *IntakeReclaimer) CommitCompactCheckpoint(ctx context.Context, before In
 			proof.destinationRoot != first.Compact.Destination {
 			return ErrS3CatalogCoverage
 		}
-		if sameCompactExpiryBoundary(before.Base, after) {
-			batch := actual.Expiry
-			if batch == nil || mustCatalogPin(batch.Before) != before.Base.Catalog.Root ||
-				mustCatalogPin(batch.After) != after.Catalog.Root || before.RetainedBeforeMS < batch.CutoffMS {
-				return ErrS3CatalogCoverage
-			}
+		replacement, err := proof.verifyRootRebind(before, after)
+		if err != nil {
+			return err
 		}
-		if err := r.lease.commitCheckpointBase(call, before, after, func(ctx context.Context) error {
+		if err := r.lease.commitCheckpointBase(call, before, after, replacement, func(ctx context.Context) error {
 			return r.compact.publisher.source.catalogStillCurrent(ctx, r.compact.prefix, proof.catalog)
 		}); err != nil {
 			return err

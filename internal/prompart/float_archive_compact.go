@@ -28,9 +28,10 @@ const (
 // FloatArchiveCompaction holds an adjacent span in one closed, aligned
 // initial TSDB block. Hold the source inventory and files until Write returns.
 type FloatArchiveCompaction struct {
-	source v2part.Provenance
-	start  int64
-	groups map[string][]archiveInputPart
+	source   v2part.Provenance
+	start    int64
+	groups   map[string][]archiveInputPart
+	children []string
 }
 
 // PlanFloatArchiveCompaction chooses the first eligible span in journal
@@ -108,6 +109,7 @@ func planFloatArchiveSpan(children []FloatArchiveInput, start, closedBefore int6
 			}
 			plan.groups[d.Tenant] = append(plan.groups[d.Tenant], part)
 		}
+		plan.children = append(plan.children, child.catalogManifest)
 		plan.source.MaxOrder, plan.source.Seq = src.MaxOrder, src.Seq
 		maxTime = childMax
 	}

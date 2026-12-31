@@ -174,20 +174,11 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 		tags = &compactWriteTags{}
 		ctx = context.WithValue(ctx, compactWriteTagsKey{}, tags)
 	}
-	group, work := errgroup.WithContext(ctx)
-	group.SetLimit(cap(p.slots))
 	var dataClass types.StorageClass
 	if compactOnly {
 		dataClass = p.compactDataClass
 	}
-	for _, name := range m.Parts {
-		if work.Err() != nil {
-			break
-		}
-		part, _ := catalogDigest(name)
-		group.Go(func() error { return p.putPart(work, root, shard, publicationPart{name: name, pin: part}, dataClass) })
-	}
-	if err := group.Wait(); err != nil {
+	if err := p.putCatalogParts(ctx, root, shard, m.Parts, dataClass); err != nil {
 		return err
 	}
 	var bounds []catalogTenant
@@ -227,6 +218,19 @@ func (p *S3BlockPublisher) AmendCatalogSeal(ctx context.Context, prefix, dir str
 		return err
 	}
 	return p.publishCatalogGeneration(ctx, prefix, dir, owner, first, last, replaces, true, false, lease.CatalogCommitContext)
+}
+
+func (p *S3BlockPublisher) putCatalogParts(ctx context.Context, root *os.Root, shard string, parts []string, dataClass types.StorageClass) error {
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(cap(p.slots))
+	for _, name := range parts {
+		if work.Err() != nil {
+			break
+		}
+		part, _ := catalogDigest(name)
+		group.Go(func() error { return p.putPart(work, root, shard, publicationPart{name: name, pin: part}, dataClass) })
+	}
+	return group.Wait()
 }
 
 func (p *S3BlockPublisher) finishCatalogGeneration(ctx context.Context, shard, owner string, pin v2part.Digest, raw []byte,
