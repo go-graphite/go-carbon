@@ -160,14 +160,7 @@ func (f *Versions) image() map[key]Sample {
 	f.index()
 	top := uint64(math.MaxUint64)
 	out := map[key]Sample{}
-	for l := range f.c.Archives {
-		slots := map[int64]bool{}
-		for s := range f.bySlot[l] {
-			slots[s] = true
-		}
-		for s := range f.wins[l] {
-			slots[s] = true
-		}
+	for l, slots := range f.slots {
 		for s := range slots {
 			if v := f.slotAt(l, s, top); v.ok {
 				out[key{l, s}] = v.s
