@@ -134,7 +134,8 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 			}
 			d, err := g.discover(ctx)
 			var overlap map[string]bool
-			if err == nil && g.parts.HasMounts() {
+			mounted := err == nil && g.parts.HasMounts()
+			if mounted {
 				o.names = make([]string, 0, g.parts.MountedNameCountHint())
 				overlap, err = g.discoverMounted(ctx, d, visit)
 			}
@@ -168,7 +169,11 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 					visit(n, m.meta)
 				}
 			}
-			slices.Sort(o.names)
+			if mounted {
+				sortMountedNames(o.names, 0, mountedSortMaxPartitions)
+			} else {
+				slices.Sort(o.names)
+			}
 			o.names = slices.Compact(o.names)
 		})
 	}
