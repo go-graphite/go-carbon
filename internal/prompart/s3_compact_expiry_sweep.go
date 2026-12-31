@@ -15,8 +15,20 @@ import (
 
 var errCompactExpiryQuarantined = errors.New("compact expiry identity is quarantined")
 
+// SweepCompactOrphanRoots reclaims superseded root documents while
+// generation expiry is disabled. A pending generation batch retains its roots.
+func (r *IntakeReclaimer) SweepCompactOrphanRoots(ctx context.Context,
+	verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error)) error {
+	r.sweepMu.Lock()
+	defer r.sweepMu.Unlock()
+	if r.managedExpiry == nil {
+		return ErrS3CatalogCoverage
+	}
+	return r.sweepManagedCompactExpiry(ctx, verify, true)
+}
+
 func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
-	verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error),
+	verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error), rootsOnly bool,
 ) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
@@ -31,6 +43,9 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 	}
 	f := r.lease.CheckpointFrontier()
 	batch := proof.Expiry
+	if rootsOnly && batch != nil {
+		return nil
+	}
 	if f.Base != proof.Base || proof.Pending != "" || len(proof.Committed) != 0 || !f.Base.Compact ||
 		batch != nil && (f.Base.Catalog.Root == mustCatalogPin(batch.Before) || f.RetainedBeforeMS < batch.CutoffMS) {
 		return nil
@@ -38,7 +53,7 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 	if err := r.verifyBucket(ctx); err != nil {
 		return err
 	}
-	if batch == nil && f.RetainedBeforeMS == 0 {
+	if !rootsOnly && batch == nil && f.RetainedBeforeMS == 0 {
 		return r.discardCompactExpiryDrafts(ctx, f)
 	}
 	if seal, err := verify(ctx, f.Base); err != nil || seal == (v2part.Digest{}) {

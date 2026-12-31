@@ -347,7 +347,7 @@ func TestPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) 
 	p := openJournalTestStore(t, cfg)
 	p.blockPublication.stop()
 	fixture := compactExpiryFixture{p: p, source: source, mirror: mirror, mirrorRead: mirrorRead}
-	fixture.copy(t, "initial", false)
+	initial := fixture.copy(t, "initial", false)
 	require(t, p.trimWriterCache(t.Context()))
 	if len(p.writerCache.seals) != 2 || len(p.archive.recent) != 2 {
 		t.Fatalf("expected two cached loose seals, got %d cached and %d loose", len(p.writerCache.seals), len(p.archive.recent))
@@ -376,12 +376,20 @@ func TestPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) 
 	if len(covered) == 0 {
 		t.Fatal("no loose keys to reclaim")
 	}
-	for range 40 {
-		require(t, p.sweepRemoteProofs(t.Context()))
+	oldRoot := "prom-query-catalog-v1/" + compactTestPrefix + "/root/" + initial.Root
+	if _, exists := source.snapshot()[oldRoot]; !exists {
+		t.Fatal("test needs a superseded root to reclaim")
+	}
+	for range 64 {
+		require(t, p.reclaimRemoteProofs(t.Context()))
 		fixture.advance(reclaimTestGrace)
-		if state := source.snapshot()[compactLooseRegistry].data; strings.Contains(string(state), `"LooseComplete":4`) {
+		current := source.snapshot()
+		if _, exists := current[oldRoot]; !exists && strings.Contains(string(current[compactLooseRegistry].data), `"LooseComplete":4`) {
 			break
 		}
+	}
+	if _, exists := source.snapshot()[oldRoot]; exists || p.journalLease.CheckpointFrontier().RetainedBeforeMS != 0 {
+		t.Fatalf("superseded root did not drain independently of generation expiry: %s", source.snapshot()[compactLooseRegistry].data)
 	}
 	for key := range source.snapshot() {
 		if covered[key] != "" {

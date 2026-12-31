@@ -150,10 +150,14 @@ func (p *PrometheusStore) expireManagedCompact(ctx context.Context) error {
 
 func (p *PrometheusStore) reclaimRemoteProofs(ctx context.Context) error {
 	if p.archive.compact != nil {
-		if p.catalogExpiry != nil {
+		if p.catalogExpiry != nil && p.remoteRetentionWindow > 0 {
 			return p.expireManagedCompact(ctx)
 		}
-		return errors.Join(p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
+		err := errors.Join(p.publishCompactCheckpoint(ctx), p.sweepRemoteProofs(ctx))
+		if p.catalogExpiry != nil {
+			return errors.Join(err, p.catalogExpiry.SweepCompactOrphanRoots(ctx, p.verifyRemoteRecoveryBase))
+		}
+		return err
 	}
 	through := ^uint64(0)
 	if p.blockPublication.catalog == nil {
