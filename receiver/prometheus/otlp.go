@@ -160,11 +160,25 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 	case rcv.requests <- struct{}{}:
 		defer func() { <-rcv.requests }()
 	default:
-		unavailable()
+		writeOTLPError(w, contentType, http.StatusServiceUnavailable, codes.Internal, rcv.inflightRequestsRejection(w, r))
 		return
 	}
 
-	body, err := readOTLPBody(w, r, contentType, encoding, settings.maxSize)
+	rejectBytes := func() {
+		writeOTLPError(w, contentType, http.StatusServiceUnavailable, codes.Internal, rcv.inflightBytesRejection(w, r))
+	}
+	bodyBytes, ok := rcv.reserveRequestBody(r.ContentLength)
+	if !ok {
+		rejectBytes()
+		return
+	}
+	defer bodyBytes.release()
+
+	body, err := readOTLPBody(w, r, contentType, encoding, settings.maxSize, bodyBytes)
+	if bodyBytes != nil && bodyBytes.exceeded {
+		rejectBytes()
+		return
+	}
 	if err != nil {
 		var sizeErr *http.MaxBytesError
 		if errors.As(err, &sizeErr) {
@@ -291,11 +305,11 @@ func otlpSizeError(contentLength, limit int64) error {
 	return fmt.Errorf("the incoming OTLP request has been rejected because its message size%s is larger than the allowed limit of %d bytes (err-mimir-distributor-max-otlp-request-size). To adjust the related limit, configure -distributor.max-otlp-request-size, or contact your service administrator.", size, limit)
 }
 
-func readOTLPBody(w http.ResponseWriter, r *http.Request, contentType, encoding string, limit int64) ([]byte, error) {
+func readOTLPBody(w http.ResponseWriter, r *http.Request, contentType, encoding string, limit int64, bodyBytes *requestBodyBytes) ([]byte, error) {
 	if r.ContentLength > limit {
 		return nil, &http.MaxBytesError{Limit: limit}
 	}
-	var reader io.Reader = http.MaxBytesReader(w, r.Body, limit)
+	reader := bodyBytes.reader(http.MaxBytesReader(w, r.Body, limit), max(r.ContentLength, 0))
 	switch encoding {
 	case "gzip":
 		gz, err := gzip.NewReader(reader)
@@ -316,6 +330,9 @@ func readOTLPBody(w http.ResponseWriter, r *http.Request, contentType, encoding 
 		}
 		defer decoder.Close()
 		reader = decoder
+	}
+	if encoding != "" {
+		reader = bodyBytes.reader(reader, 0)
 	}
 	reader = io.LimitReader(reader, limit+1)
 	var body []byte

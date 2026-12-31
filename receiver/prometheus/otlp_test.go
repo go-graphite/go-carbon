@@ -751,16 +751,16 @@ allow-delta-temporality = true
 		rcv.server.Handler.ServeHTTP(w, request)
 		return w
 	}
+	for range cap(rcv.requests) {
+		rcv.requests <- struct{}{}
+	}
 	w := send("wrong", "native")
 	assert.Equal(t, http.StatusUnauthorized, w.Code)
 	assert.Equal(t, "Bearer", w.Header().Get("WWW-Authenticate"))
 	assert.Empty(t, sink.stored)
-	for range cap(rcv.requests) {
-		rcv.requests <- struct{}{}
-	}
 	w = send("secret", "native")
 	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
-	assert.Equal(t, "1", w.Header().Get("Retry-After"))
+	expectRetryAfter(t, w, 6, 9)
 	assert.Empty(t, sink.stored)
 	for range cap(rcv.requests) {
 		<-rcv.requests

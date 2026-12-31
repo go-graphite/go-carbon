@@ -110,7 +110,7 @@ func TestOTLPKnownLengthBodyRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := &http.Request{Body: io.NopCloser(tc.reader), ContentLength: int64(len(body))}
-			got, err := readOTLPBody(nil, req, otlpProtobuf, "", tc.limit)
+			got, err := readOTLPBody(nil, req, otlpProtobuf, "", tc.limit, nil)
 			var tooLarge *http.MaxBytesError
 			switch tc.wantErr.(type) {
 			case *http.MaxBytesError:

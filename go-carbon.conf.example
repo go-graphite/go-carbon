@@ -1577,6 +1577,14 @@ encoding-duration = "seconds"
 # Keep block-uploads-prefix for loose seals and uploaded blocks. A reader
 # mounting a compact-only copy can use the catalog prefix by itself.
 #
+# On a writable owner, remote-write and OTLP share a per-receiver limit.
+# Set a positive request count. Omission uses 32.
+# [v2.prometheus]
+# max-inflight-requests = 32
+# Aggregate body bytes held through the reply. Counts wire and decompressed
+# bytes (uncompressed OTLP is counted once). Omit or set to 0 to disable.
+# max-inflight-request-bytes = 0
+#
 # With an S3 journal and block publication configured for the same destination,
 # enable portable intake checkpoints on a writable owner:
 # [v2.prometheus]

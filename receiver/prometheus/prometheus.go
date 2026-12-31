@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
@@ -52,16 +53,38 @@ type RulerGenerationOptions struct {
 }
 
 type Options struct {
-	RulerGenerations *RulerGenerationOptions `toml:"ruler-generations,omitempty"`
-	OTLP             *OTLPOptions            `toml:"otlp,omitempty"`
-	Listen           string                  `toml:"listen"`
-	TenantHeader     string                  `toml:"tenant-header,omitempty"`
-	TokenFiles       map[string]string       `toml:"token-files,omitempty"`
-	MaxLabels        uint32                  `toml:"max-label-names-per-series,omitempty"`
-	MaxExemplars     int                     `toml:"max-global-exemplars-per-user,omitempty"`
-	Limits           *prom.WriteLimitPolicy  `toml:"-"`
-	Metrics          *prommetrics.Owner      `toml:"-"`
-	MaxMessageSize   uint32                  `toml:"max-message-size,omitempty"`
+	RulerGenerations    *RulerGenerationOptions `toml:"ruler-generations,omitempty"`
+	OTLP                *OTLPOptions            `toml:"otlp,omitempty"`
+	Listen              string                  `toml:"listen"`
+	TenantHeader        string                  `toml:"tenant-header,omitempty"`
+	TokenFiles          map[string]string       `toml:"token-files,omitempty"`
+	MaxLabels           uint32                  `toml:"max-label-names-per-series,omitempty"`
+	MaxExemplars        int                     `toml:"max-global-exemplars-per-user,omitempty"`
+	Limits              *prom.WriteLimitPolicy  `toml:"-"`
+	Metrics             *prommetrics.Owner      `toml:"-"`
+	MaxMessageSize      uint32                  `toml:"max-message-size,omitempty"`
+	MaxInflightRequests *int                    `toml:"max-inflight-requests,omitempty"`
+
+	MaxInflightRequestBytes int64 `toml:"max-inflight-request-bytes,omitempty"`
+}
+
+// InflightRequestLimit returns the effective shared remote-write and OTLP limit.
+func (options Options) InflightRequestLimit() (int, error) {
+	if options.MaxInflightRequests == nil {
+		return 32, nil
+	}
+	if *options.MaxInflightRequests <= 0 {
+		return 0, errors.New("max-inflight-requests must be positive")
+	}
+	return *options.MaxInflightRequests, nil
+}
+
+// InflightRequestBytesLimit returns the shared byte limit. Zero disables it.
+func (options Options) InflightRequestBytesLimit() (int64, error) {
+	if options.MaxInflightRequestBytes < 0 {
+		return 0, errors.New("max-inflight-request-bytes must be non-negative")
+	}
+	return options.MaxInflightRequestBytes, nil
 }
 
 type Receiver struct {
@@ -79,6 +102,9 @@ type Receiver struct {
 	buffers     chan *writeBuffer
 	requests    chan struct{}
 
+	maxInflightRequestBytes int64
+	inflightRequestBytes    atomic.Int64
+
 	listener net.Listener
 	server   *http.Server
 	mu       sync.RWMutex // Stop waits for admitted requests before closing the sink.
@@ -95,6 +121,14 @@ type writeBuffer struct {
 func New(options Options, sink Sink) (*Receiver, error) {
 	if options.Listen == "" || sink == nil {
 		return nil, errors.New("Prometheus listener and durable sink are required")
+	}
+	inflightLimit, err := options.InflightRequestLimit()
+	if err != nil {
+		return nil, err
+	}
+	inflightBytesLimit, err := options.InflightRequestBytesLimit()
+	if err != nil {
+		return nil, err
 	}
 	header := options.TenantHeader
 	if header == "" {
@@ -170,10 +204,13 @@ func New(options Options, sink Sink) (*Receiver, error) {
 	}
 	rcv := &Receiver{
 		sink: sink, metrics: options.Metrics, now: time.Now, header: header, tokens: tokens, maxSize: maxSize, maxLabels: maxLabels, limits: options.Limits, exemplars: options.MaxExemplars > 0,
-		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, 32),
-		listener: listener, done: make(chan struct{}),
+		buffers: make(chan *writeBuffer, 8), requests: make(chan struct{}, inflightLimit),
+		maxInflightRequestBytes: inflightBytesLimit,
+		listener:                listener, done: make(chan struct{}),
 		rulerSink: rulerSink, rulerTokens: rulerTokens,
 	}
+	options.Metrics.SetInflightRequestLimit(inflightLimit)
+	options.Metrics.SetInflightRequestBytes(inflightBytesLimit, &rcv.inflightRequestBytes)
 	mux := http.NewServeMux()
 	write := rcv.observeWrite(prommetrics.RemoteWrite, rcv.ServeHTTP)
 	mux.HandleFunc("POST /api/v1/push", write)
@@ -293,10 +330,22 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rcv.requests <- struct{}{}:
 		defer func() { <-rcv.requests }()
 	default:
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
+		if rw2 {
+			writeCounts{}.setHeaders(w.Header())
+		}
+		http.Error(w, rcv.inflightRequestsRejection(w, r).Error(), http.StatusInternalServerError)
 		return
 	}
+	rejectBytes := func() {
+		http.Error(w, rcv.inflightBytesRejection(w, r).Error(), http.StatusInternalServerError)
+	}
+	bodyBytes, ok := rcv.reserveRequestBody(r.ContentLength)
+	if !ok {
+		rejectBytes()
+		return
+	}
+	defer bodyBytes.release()
+
 	var buffer *writeBuffer
 	select {
 	case buffer = <-rcv.buffers:
@@ -312,8 +361,13 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
-	if _, err := buffer.compressed.ReadFrom(io.LimitReader(r.Body, rcv.maxSize+1)); err != nil {
-		http.Error(w, "read: "+err.Error(), http.StatusBadRequest)
+	wire := bodyBytes.reader(r.Body, max(r.ContentLength, 0))
+	if _, err := buffer.compressed.ReadFrom(io.LimitReader(wire, rcv.maxSize+1)); err != nil {
+		if errors.Is(err, errInflightRequestBytes) {
+			rejectBytes()
+		} else {
+			http.Error(w, "read: "+err.Error(), http.StatusBadRequest)
+		}
 		return
 	}
 	payload := buffer.compressed.Bytes()
@@ -328,6 +382,10 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if int64(size) > rcv.maxSize {
 		tooLarge()
+		return
+	}
+	if !bodyBytes.reserve(int64(size)) {
+		rejectBytes()
 		return
 	}
 	buffer.raw, err = snappy.Decode(buffer.raw[:cap(buffer.raw)], payload)
@@ -349,9 +407,7 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// A decoded empty RW2 request aborts the pinned Mimir response.
 			panic(http.ErrAbortHandler)
 		}
-		w.Header().Set("X-Prometheus-Remote-Write-Samples-Written", strconv.Itoa(counts.samples))
-		w.Header().Set("X-Prometheus-Remote-Write-Histograms-Written", strconv.Itoa(counts.histograms))
-		w.Header().Set("X-Prometheus-Remote-Write-Exemplars-Written", strconv.Itoa(counts.exemplars))
+		counts.setHeaders(w.Header())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -462,6 +518,14 @@ func matchWriteToken(expected [sha256.Size]byte, values []string) bool {
 	}
 	actual := sha256.Sum256([]byte(token))
 	return subtle.ConstantTimeCompare(expected[:], actual[:]) == 1
+}
+
+var errInflightRequests = errors.New("the write request has been rejected because the distributor exceeded the allowed number of inflight push requests (err-mimir-distributor-max-inflight-push-requests). To adjust the related limit, configure -distributor.instance-limits.max-inflight-push-requests, or contact your service administrator.")
+
+func (rcv *Receiver) inflightRequestsRejection(w http.ResponseWriter, r *http.Request) error {
+	rcv.metrics.RejectInflightRequests()
+	w.Header().Set("Retry-After", retryAfter(r.Header.Get("Retry-Attempt")))
+	return errInflightRequests
 }
 
 func retryAfter(attempt string) string {

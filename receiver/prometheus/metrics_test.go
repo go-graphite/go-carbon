@@ -62,17 +62,19 @@ func TestOwnerWriteRequestMetrics(t *testing.T) {
 		failed   error
 		status   int
 		contains string
+		body     string
 	}{
 		{name: "accepted", request: push(good), status: 200},
 		{name: "invalid labels", request: push(bad), status: 400},
 		{name: "first final status", request: unknownProto, status: 400, contains: "proto=future"},
 		{name: "missing tenant", request: writeRequest("", "", remoteWrite(t, good)), status: 401},
-		{name: "unavailable", request: push(good), failed: prom.ErrWriteOwnerUnavailable, status: 500},
-		{name: "failed", request: push(good), failed: errors.New("unavailable"), status: 503},
+		{name: "owner unavailable", request: push(good), failed: prom.ErrWriteOwnerUnavailable, status: 500, body: "send data to ingesters: DoBatch: InstancesCount <= 0\n"},
+		{name: "journal failure", request: push(good), failed: errors.New("journal failed"), status: 503, body: "durable write unavailable\n"},
 		{name: "otlp accepted", request: otlp(), status: 200},
 		{name: "otlp partial", request: otlp(), rejected: errors.New("some points rejected"), status: 200, contains: "partial_success"},
 		{name: "otlp invalid type", request: badOTLP, status: 415},
-		{name: "otlp failure", request: otlp(), failed: errors.New("unavailable"), status: 503},
+		{name: "otlp journal failure", request: otlp(), failed: errors.New("journal failed"), status: 503, body: `{"code":14,"message":"durable write unavailable"}`},
+		{name: "otlp owner unavailable", request: otlp(), failed: prom.ErrWriteOwnerUnavailable, status: 503, body: `{"code":13,"message":"send data to ingesters: DoBatch: InstancesCount \u003c= 0"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sink.reject, sink.err = tc.rejected, tc.failed
@@ -80,6 +82,15 @@ func TestOwnerWriteRequestMetrics(t *testing.T) {
 			rcv.server.Handler.ServeHTTP(w, tc.request)
 			if w.Code != tc.status || !strings.Contains(w.Body.String(), tc.contains) {
 				t.Fatalf("got %d %q, want %d containing %q", w.Code, w.Body, tc.status, tc.contains)
+			}
+			if tc.body != "" && w.Body.String() != tc.body {
+				t.Fatalf("body = %q, want %q", w.Body, tc.body)
+			}
+			switch {
+			case errors.Is(tc.failed, prom.ErrWriteOwnerUnavailable):
+				expectRetryAfter(t, w, 6, 9)
+			case tc.failed != nil && w.Header().Get("Retry-After") != "1":
+				t.Fatalf("Retry-After = %q, want 1", w.Header().Get("Retry-After"))
 			}
 		})
 	}
@@ -110,7 +121,7 @@ func TestOwnerWriteRequestMetrics(t *testing.T) {
 		`prom_write_request_duration_seconds_count{route="remote_write",status_code="503"} 1`,
 		`prom_write_request_duration_seconds_count{route="otlp",status_code="200"} 2`,
 		`prom_write_request_duration_seconds_count{route="otlp",status_code="415"} 1`,
-		`prom_write_request_duration_seconds_count{route="otlp",status_code="503"} 1`,
+		`prom_write_request_duration_seconds_count{route="otlp",status_code="503"} 2`,
 		`prom_write_request_duration_seconds_bucket{route="remote_write",status_code="200",le="2.5"} 1`,
 		`prom_write_request_duration_seconds_bucket{route="remote_write",status_code="200",le="+Inf"} 1`,
 		`prom_write_rejected_points_total{reason="invalid_labels",route="remote_write"} 2`,
@@ -124,6 +135,7 @@ func TestOwnerWriteRequestMetrics(t *testing.T) {
 	if count := strings.Count(got, requestCount); count != 8 {
 		t.Errorf("unexpected statuses (%d) in exposition", count)
 	}
+	expectInstanceRejections(t, reg, 0, 0)
 }
 
 func TestOwnerWriteMetricsKeepFirstStatus(t *testing.T) {
