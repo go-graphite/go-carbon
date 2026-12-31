@@ -34,11 +34,18 @@ func (m *metricState) hasSealedArchive(ctx context.Context, archive int) (bool, 
 	return false, err
 }
 func (s *sealedSource) Scan(ctx context.Context, id uint64, a Archive, from, until int64, yield func(Sample) error) error {
+	return s.scan(ctx, id, a, from, until, yield, nil)
+}
+
+func (s *sealedSource) scan(ctx context.Context, id uint64, a Archive, from, until int64, yield func(Sample) error, write func(slot, stamp int64, bits uint64) bool) error {
 	archive := s.archive(a.Step)
 	if archive < 0 || id != s.metric.meta.ID {
 		return nil
 	}
 	ranges, n := SlotRanges(a, from, until)
+	if write != nil && n != 0 && archive == 0 {
+		return s.metric.sealed.ScanRawArchiveRender(ctx, s.metric.name, ranges[0].From, ranges[n-1].Until, n == 2, yield, write)
+	}
 	if n == 2 && archive == 0 {
 		return s.metric.sealed.ScanWrappedRawArchiveSamples(ctx, s.metric.name, ranges[0].From, ranges[1].Until, yield)
 	}
