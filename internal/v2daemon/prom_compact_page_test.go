@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ func TestPrometheusCompactProofPageRequests(t *testing.T) {
 		{1001, 3, 3, []int{1000, 1}},
 	} {
 		t.Run(fmt.Sprint(tc.keys), func(t *testing.T) {
+			var backend http.Handler
 			var tracking bool
 			var mu sync.Mutex
 			var initial map[string]journalObject
@@ -104,8 +106,18 @@ func TestPrometheusCompactProofPageRequests(t *testing.T) {
 			}
 			objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{
 				additionalJournalGroups: max(0, tc.keys-4),
+				wrap: func(next http.Handler) http.Handler {
+					backend = next
+					return next
+				},
 				configure: func(cfg *PrometheusConfig) {
-					client := retirementListTestEndpoint(t, cfg.JournalS3.Client, hook)
+					client := cfg.JournalS3.Client
+					client.HTTPClient = retirementListTestClient(func(r *http.Request) (*http.Response, error) {
+						response := httptest.NewRecorder()
+						backend.ServeHTTP(response, r)
+						return response.Result(), nil
+					})
+					client = retirementListTestEndpoint(t, client, hook)
 					cfg.JournalS3.Client, cfg.BlockS3.Read.Client = client, client
 				},
 			})
