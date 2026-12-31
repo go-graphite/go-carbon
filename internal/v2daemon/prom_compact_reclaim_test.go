@@ -22,6 +22,11 @@ import (
 func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journalObjectTestServer, PrometheusConfig, prompart.IntakeCheckpointBase) {
 	t.Helper()
 	objects, cfg := compactCheckpointTestConfig(t)
+	predecessorSettle := 2 * time.Second
+	if sharded {
+		setShardedReclaimTestTimeouts(&cfg)
+		predecessorSettle = shardedReclaimTestSettle
+	}
 	now := time.Unix(1_800_000_000, 0).UTC()
 	objects.mu.Lock()
 	objects.serverTime = now
@@ -78,7 +83,7 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool) (*journal
 	p := openJournalTestStore(t, cfg)
 	publishCompactReclaimArchive(t, p, 1, covered)
 	require(t, p.Close())
-	objects.advanceRetentionTime(2 * time.Second)
+	objects.advanceRetentionTime(predecessorSettle)
 	cfg.CompactCatalogPrefix = compactTestPrefix
 	cfg.reclaim = &promRemoteReclaim{manual: true, budget: prompart.IntakeStockBudget{
 		Bytes: 16 << 30, Keys: 1000, PublicationBytes: 1 << 30, PublicationKeys: 40,
@@ -127,11 +132,11 @@ func compactReclaimKeys(snapshot map[string]journalObject, after, through uint64
 	return keys
 }
 
-func drainCompactReclaim(t *testing.T, objects *journalObjectTestServer, p *PrometheusStore) {
+func drainCompactReclaim(t *testing.T, objects *journalObjectTestServer, p *PrometheusStore, grace time.Duration) {
 	t.Helper()
 	for range 24 {
 		require(t, p.sweepRemoteProofs(t.Context()))
-		objects.advanceRetentionTime(reclaimTestGrace)
+		objects.advanceRetentionTime(grace)
 		pending := false
 		for key := range objects.snapshot() {
 			pending = pending || strings.Contains(key, "/cohort/")
@@ -187,7 +192,7 @@ func TestPrometheusCompactProofRecovery(t *testing.T) {
 				t.Fatalf("grace permitted %d proof DELETE attempts", got)
 			}
 			objects.advanceRetentionTime(time.Second)
-			drainCompactReclaim(t, objects, p)
+			drainCompactReclaim(t, objects, p, reclaimTestGrace)
 			got := objects.proofDeleteKeys()
 			// The phase orders journals before links even though the key
 			// namespace sorts links first.
@@ -311,7 +316,7 @@ func TestPrometheusCompactProofSamePDraftAfterTakeover(t *testing.T) {
 	objects, cfg, _ := compactReclaimFixture(t, 2, false)
 	p := openJournalTestStore(t, cfg)
 	require(t, p.publishCompactCheckpoint(t.Context()))
-	drainCompactReclaim(t, objects, p)
+	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 	appendIncrementTestBatch(t, p, 45, 0x4012000000000000)
 	require(t, p.Close())
 	objects.advanceRetentionTime(2 * time.Second)
@@ -369,7 +374,7 @@ func TestPrometheusCompactProofSamePDraftAfterTakeover(t *testing.T) {
 		t.Fatal("same-P predecessor hold was ignored")
 	}
 	require(t, publisher.SetCatalogRetentionHold(t.Context(), compactTestPrefix, "older-base", prompart.CatalogHoldRollback, nil))
-	drainCompactReclaim(t, objects, p)
+	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 	if !slices.Contains(objects.proofDeleteKeys(), oldBase) {
 		t.Fatal("new owner did not retire the exact predecessor base")
 	}
@@ -394,7 +399,7 @@ func TestPrometheusCompactProofShardedPredecessor(t *testing.T) {
 			t.Fatalf("replacement checkpoint is sharded: %s", key)
 		}
 	}
-	drainCompactReclaim(t, objects, p)
+	drainCompactReclaim(t, objects, p, shardedReclaimTestGrace)
 	got := objects.proofDeleteKeys()
 	if len(got) != len(want) || !slices.Equal(got[len(got)-3:], want[:3]) {
 		t.Fatalf("expected header before shards after links, got %v", got)
@@ -488,7 +493,7 @@ func TestPrometheusCompactProofDestination(t *testing.T) {
 	r, err := prompart.OpenS3Reader(t.Context(), read, prompart.ReaderOptions{})
 	require(t, err)
 	verified := retirementReplies(t, r)
-	drainCompactReclaim(t, objects, p)
+	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 	if got := retirementReplies(t, r); !slices.Equal(got, verified) {
 		t.Fatal("primary proof sweep changed independent destination responses")
 	}
@@ -531,7 +536,7 @@ func TestPrometheusCompactProofResumePartialPage(t *testing.T) {
 	if got := retirementReplies(t, p.Reader()); !slices.Equal(got, before) {
 		t.Fatal("partial proof sweep changed exact owner recovery")
 	}
-	drainCompactReclaim(t, objects, p)
+	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 	attempts := objects.proofDeleteKeys()
 	if got := len(slices.DeleteFunc(slices.Clone(attempts), func(key string) bool { return key != missing })); got != 2 {
 		t.Fatalf("resume did not retry exactly the unresolved journal group: %v", attempts)
@@ -550,7 +555,7 @@ func TestPrometheusCompactProofAdvancesPWhileArchiveLags(t *testing.T) {
 	p := openJournalTestStore(t, cfg)
 	require(t, p.publishCompactCheckpoint(t.Context()))
 	first := p.journalLease.CheckpointFrontier().Base
-	drainCompactReclaim(t, objects, p)
+	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 	appendIncrementTestBatch(t, p, 45, 0x4012000000000000)
 	require(t, p.Close())
 	objects.advanceRetentionTime(2 * time.Second)
@@ -564,7 +569,7 @@ func TestPrometheusCompactProofAdvancesPWhileArchiveLags(t *testing.T) {
 	if second.Through != 5 || second.Catalog != first.Catalog || second.FirstLoose != first.FirstLoose {
 		t.Fatalf("lagging coverage did not permit a higher P: first %+v, second %+v", first, second)
 	}
-	drainCompactReclaim(t, objects, p)
+	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 	got := objects.proofDeleteKeys()[attempts:]
 	slices.Sort(got)
 	if len(want) != 3 || !slices.Equal(got, want) {
@@ -628,6 +633,6 @@ func TestPrometheusCompactProofRecoversUncertainReceipts(t *testing.T) {
 		t.Fatalf("recovered activation skipped grace: %v", got)
 	}
 	objects.advanceRetentionTime(time.Second)
-	drainCompactReclaim(t, objects, p)
+	drainCompactReclaim(t, objects, p, reclaimTestGrace)
 	require(t, p.Close())
 }
