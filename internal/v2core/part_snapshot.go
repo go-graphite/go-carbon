@@ -1,7 +1,7 @@
 package v2core
 
 // Immutable-part transport boundary. A format owner supplies a coherent,
-// retained inventory; this code never walks a live database or decodes rows.
+// retained inventory so exports never walk a live database.
 import (
 	"bufio"
 	"context"
@@ -13,6 +13,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 // SnapshotPart identifies an immutable file by its complete encoded bytes.
@@ -128,7 +131,17 @@ func (s PartSnapshot) Digest() ([sha256.Size]byte, error) {
 // LinkPartSnapshot pins whole files with hard links, hashes encoded bytes once,
 // and publishes only after file and directory sync. There is no copy fallback:
 // crossing filesystems fails rather than silently rewriting the history.
-func LinkPartSnapshot(ctx context.Context, dir string, reader PartSnapshotReader) (out PartSnapshot, err error) {
+func LinkPartSnapshot(ctx context.Context, dir string, reader PartSnapshotReader) (PartSnapshot, error) {
+	return linkPartSnapshot(ctx, dir, reader, false)
+}
+
+// LinkMoveSnapshot adds discovery data only for parts offered to an empty
+// coverage mount. The data files retain their original content addresses.
+func LinkMoveSnapshot(ctx context.Context, dir string, reader PartSnapshotReader) (PartSnapshot, error) {
+	return linkPartSnapshot(ctx, dir, reader, true)
+}
+
+func linkPartSnapshot(ctx context.Context, dir string, reader PartSnapshotReader, indexNames bool) (out PartSnapshot, err error) {
 	files, err := reader.ReadPartFiles(ctx)
 	if err != nil {
 		return out, err
@@ -143,6 +156,13 @@ func LinkPartSnapshot(ctx context.Context, dir string, reader PartSnapshotReader
 	}()
 	out.Version = 1
 	seen := make(map[string]bool)
+	var paths map[string]bool
+	if indexNames {
+		paths = make(map[string]bool, len(files))
+		for _, part := range files {
+			paths[part.Path] = true
+		}
+	}
 	for i, p := range files {
 		if err = ctx.Err(); err != nil {
 			return out, err
@@ -174,6 +194,12 @@ func LinkPartSnapshot(ctx context.Context, dir string, reader PartSnapshotReader
 		id := hex.EncodeToString(h.Sum(nil))
 		if (p.ID != "" && p.ID != id) || (p.SHA256 != "" && p.SHA256 != id) || (p.Bytes != 0 && p.Bytes != n) {
 			return out, errors.New("source part checksum or size mismatch")
+		}
+		if data, descriptor := strings.CutSuffix(p.Path, ".sst.descriptor"); descriptor && paths[data+".sst"] && n <= v2part.MaxDescriptorBytes {
+			id, n, err = pinMoveDescriptor(ctx, stage, data+".sst", id, n)
+			if err != nil {
+				return out, err
+			}
 		}
 		if seen[id] {
 			_ = os.Remove(stage)

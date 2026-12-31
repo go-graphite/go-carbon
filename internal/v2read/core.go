@@ -245,6 +245,9 @@ func (r *Reader) HasPreparedCopiedView() bool {
 		if g == nil || g.snapshot == nil {
 			continue
 		}
+		if g.parts.HasMounts() {
+			return true
+		}
 		g.cache.mu.Lock()
 		copied := g.cache.index.MatchesCopiedSnapshot(g.snapshot)
 		g.cache.mu.Unlock()

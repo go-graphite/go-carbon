@@ -94,8 +94,8 @@ func (r *Reader) Names(ctx context.Context) ([]string, error) {
 
 // NamesWithMasks projects visible names and classic reset barriers together.
 // Each owner is pinned once; masks never sample a later publication than names.
-// Owners are independent, so up to GOMAXPROCS of them discover at once; each
-// holds one decoded part at a time. Errors surface in owner order.
+// Owners are independent, so up to GOMAXPROCS of them discover at once.
+// Mounted parts are read in bounded blocks. Errors surface in owner order.
 func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool, error) {
 	pins, err := r.loadOwners(ctx)
 	if err != nil {
@@ -133,6 +133,12 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 				}
 			}
 			d, err := g.discover(ctx)
+			var overlap map[string]bool
+			mounted := err == nil && g.parts.HasMounts()
+			if mounted {
+				o.names = make([]string, 0, g.parts.MountedNameCountHint())
+				overlap, err = g.discoverMounted(ctx, d, visit)
+			}
 			if err == nil {
 				// Ordinary renders already have direct part lookups. Copied
 				// renders reuse the directory prepared for this publication.
@@ -144,6 +150,9 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 					g.cache.mu.Unlock()
 				}()
 				err = d.sealed.MetadataContext(ctx, func(n string, _ v2core.RollupPolicy, meta v2core.RollupMetadata) {
+					if overlap[n] {
+						return
+					}
 					if pending := d.metrics[n]; pending != nil {
 						meta = pending.meta
 					}
@@ -156,9 +165,15 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 				return
 			}
 			for n, m := range d.metrics {
-				visit(n, m.meta)
+				if !overlap[n] {
+					visit(n, m.meta)
+				}
 			}
-			slices.Sort(o.names)
+			if mounted {
+				sortMountedNames(o.names, 0, mountedSortMaxPartitions)
+			} else {
+				slices.Sort(o.names)
+			}
 			o.names = slices.Compact(o.names)
 		})
 	}
@@ -182,6 +197,56 @@ func (r *Reader) NamesWithMasks(ctx context.Context) ([]string, map[string]bool,
 		}
 	}
 	return MergeNames(lists...), masks, nil
+}
+
+func (g *generation) discoverMounted(ctx context.Context, local *generation, visit func(string, v2core.RollupMetadata)) (map[string]bool, error) {
+	// Most moved names are visible without any lifecycle work. A pending
+	// write or a donor lifecycle flag sends just that name to exact lookup.
+	lookup := make([]string, 0, 256)
+	flush := func() error {
+		if len(lookup) == 0 {
+			return nil
+		}
+		exact, err := g.forNames(ctx, lookup, &g.reader.stages)
+		if err != nil {
+			return err
+		}
+		for _, name := range lookup {
+			if m := exact.lookup(name); m != nil {
+				visit(name, m.meta)
+			}
+		}
+		lookup = lookup[:0]
+		return nil
+	}
+	// The local projection must skip names already resolved with the mounts.
+	var overlap map[string]bool
+	err := g.parts.VisitMountedNames(ctx, g.snapshot, func(name string, lifecycle bool) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pending := local.metrics[name] != nil
+		_, meta, sealed := local.sealed.LookupMetadata(name)
+		if pending || sealed {
+			if overlap == nil {
+				overlap = make(map[string]bool)
+			}
+			overlap[name] = true
+		}
+		if pending || lifecycle {
+			lookup = append(lookup, name)
+			if len(lookup) == cap(lookup) {
+				return flush()
+			}
+		} else {
+			visit(name, meta)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return overlap, flush()
 }
 
 // MergeNames merges sorted, duplicate-free lists into one sorted list, keeping

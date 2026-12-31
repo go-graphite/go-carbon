@@ -53,6 +53,7 @@ func partSyncMain(args []string) error {
 	portable := fs.String("portable-manifest", "", "retained canonical v2part manifest; files are <sha256>.sst beside it")
 	source := fs.String("snapshot-source", "", "trusted JSON inventory from a retained format reader (local Paths)")
 	dir := fs.String("snapshot-dir", "", "hard-link snapshot directory (new when --snapshot-source is set)")
+	mount := fs.Bool("mount-empty", false, "index the selected sealed parts for an empty coverage mount")
 	listen := fs.String("part-listen", "", "serve this immutable snapshot until stopped")
 	from := fs.String("part-from", "", "snapshot server URL")
 	target := fs.String("part-target", "", "offline part repository; reuse unchanged to resume")
@@ -64,6 +65,9 @@ func partSyncMain(args []string) error {
 	}
 	if fs.NArg() != 0 {
 		return errors.New("unexpected part-copy arguments")
+	}
+	if *mount && *source == "" {
+		return errors.New("--mount-empty requires --snapshot-source")
 	}
 	var token string
 	if *tokenPath != "" {
@@ -91,7 +95,11 @@ func partSyncMain(args []string) error {
 		if e != nil {
 			return e
 		}
-		if _, e = v2core.LinkPartSnapshot(context.Background(), *dir, partManifestReader{s.Parts}); e != nil {
+		link := v2core.LinkPartSnapshot
+		if *mount {
+			link = v2core.LinkMoveSnapshot
+		}
+		if _, e = link(context.Background(), *dir, partManifestReader{s.Parts}); e != nil {
 			return e
 		}
 	}

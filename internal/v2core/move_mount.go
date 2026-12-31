@@ -87,11 +87,12 @@ func (e *coreEngine) MountVerifiedMove(ctx context.Context, id string, parts []M
 	}
 	// Check every destination before publishing any owner. Hold the intake
 	// fence through installation so another producer cannot fill the coverage.
+	legacy := make([]bool, len(byOwner))
 	for owner, parts := range byOwner {
 		if len(parts) == 0 {
 			continue
 		}
-		err := e.owners[owner].runMove(func(o *coreOwner) error { return o.checkMount(ctx, id, parts) }, false)
+		err := e.owners[owner].runMove(func(o *coreOwner) error { return o.checkMount(ctx, id, parts, &legacy[owner]) }, false)
 		if err != nil {
 			return stats, err
 		}
@@ -100,7 +101,7 @@ func (e *coreEngine) MountVerifiedMove(ctx context.Context, id string, parts []M
 		if len(parts) == 0 {
 			continue
 		}
-		err := e.owners[owner].runMove(func(o *coreOwner) error { return o.mount(ctx, parts, &stats) }, true)
+		err := e.owners[owner].runMove(func(o *coreOwner) error { return o.mount(ctx, parts, legacy[owner], &stats) }, true)
 		if err != nil {
 			return stats, err
 		}
@@ -210,7 +211,7 @@ func mountCatalogKey(d v2part.Descriptor) ([]byte, error) {
 // The owner operation has flushed all accepted and young rows before checking
 // immutable inventories. Treat expiry envelopes and unknown legacy coverage
 // as occupied. Only bindings staged by this exact move can be resumed.
-func (o *coreOwner) checkMount(ctx context.Context, id string, parts []mountedPart) error {
+func (o *coreOwner) checkMount(ctx context.Context, id string, parts []mountedPart, legacy *bool) error {
 	if o.rollups.expire != nil {
 		return errors.New("coverage mount requires inactivity expiry to be disabled")
 	}
@@ -227,7 +228,8 @@ func (o *coreOwner) checkMount(ctx context.Context, id string, parts []mountedPa
 	pin := o.db.NewSnapshot()
 	o.gc.mu.Unlock()
 	defer pin.Close()
-	active, err := checkMountBindings(pin, id, expected, &covered)
+	mounted := make(map[string]bool)
+	active, err := checkMountBindings(pin, id, expected, &covered, mounted)
 	if err != nil {
 		return err
 	}
@@ -281,6 +283,7 @@ func (o *coreOwner) checkMount(ctx context.Context, id string, parts []mountedPa
 				return errors.New("coverage mount intersects existing archive rows")
 			}
 		}
+		*legacy = *legacy || !mounted[string(catalogKey)]
 		scope, err := partScopeKey(k)
 		if err != nil {
 			return err
@@ -290,7 +293,7 @@ func (o *coreOwner) checkMount(ctx context.Context, id string, parts []mountedPa
 	return it.Error()
 }
 
-func checkMountBindings(pin *pebble.Snapshot, id string, expected map[string]v2part.Digest, covered *[v2part.VirtualShards]bool) (int, error) {
+func checkMountBindings(pin *pebble.Snapshot, id string, expected map[string]v2part.Digest, covered *[v2part.VirtualShards]bool, mounted map[string]bool) (int, error) {
 	it, err := pin.NewIter(&pebble.IterOptions{LowerBound: movePartPrefix, UpperBound: v2part.PrefixEnd(movePartPrefix)})
 	if err != nil {
 		return 0, err
@@ -301,6 +304,9 @@ func checkMountBindings(pin *pebble.Snapshot, id string, expected map[string]v2p
 		var binding partImport
 		if err := json.Unmarshal(it.Value(), &binding); err != nil {
 			return 0, err
+		}
+		if binding.Mount != "" {
+			mounted[string(it.Key())] = true
 		}
 		checksum, present := expected[string(it.Key())]
 		if present {
@@ -327,7 +333,7 @@ func checkMountBindings(pin *pebble.Snapshot, id string, expected map[string]v2p
 	return active, it.Error()
 }
 
-func (o *coreOwner) mount(ctx context.Context, parts []mountedPart, stats *MoveMountStats) error {
+func (o *coreOwner) mount(ctx context.Context, parts []mountedPart, legacy bool, stats *MoveMountStats) error {
 	stage := filepath.Join(o.dir, ".move-mount-stage")
 	if err := os.RemoveAll(stage); err != nil {
 		return err
@@ -347,6 +353,11 @@ func (o *coreOwner) mount(ctx context.Context, parts []mountedPart, stats *MoveM
 	if batch.Empty() {
 		stats.PartsPublished += uint64(len(parts))
 		return nil
+	}
+	if !legacy {
+		if err := batch.Set(mountOnlyLSMKey, []byte{1}, nil); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -422,7 +433,7 @@ func (o *coreOwner) stageMount(ctx context.Context, parts []mountedPart, stage s
 					return err
 				}
 			}
-			pending = append(pending, copiedPartIngest{path: p.path, coreKV: coreKV{Key: p.key, Value: hidden}})
+			pending = append(pending, copiedPartIngest{path: p.path, coreKV: coreKV{Key: p.key, Value: hidden}, indexed: &p.Descriptor})
 			lastKey = p.Descriptor.LastKey
 		} else {
 			return err

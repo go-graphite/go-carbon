@@ -980,6 +980,11 @@ storectl sync --parts --snapshot-dir /scratch/snapshot-1 --part-listen 127.0.0.1
 storectl sync --parts --part-from http://127.0.0.1:8048 --part-target /scratch/replica --part-streams 8
 ```
 
+When preparing a snapshot for `move --action copy --mount-empty`, add
+`--mount-empty` to the `sync --parts --snapshot-source` command. The donor
+builds the discovery index for the selected sealed parts in their descriptor
+companions. The data SSTs keep their original content addresses and hard links.
+
 Make a fresh hard-link snapshot from the reader's next committed inventory and
 reuse the target directory. Only new content-addressed part IDs are downloaded.
 Restart the same receiver command after interruption: completed files are

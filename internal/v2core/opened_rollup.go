@@ -18,14 +18,16 @@ import (
 // owner's registry: files and SST indexes open once per owner and stay open
 // while any publication holds them.
 type OpenedRollupParts struct {
-	registry   *partRegistry
-	blockCache *pebble.Cache
-	cacheBytes int64
-	routes     map[uint16][]*openedRollupPart
-	byIdentity map[archivePartIdentity]*openedRollupPart
-	inventory  *RollupInventory
-	directory  string
-	identities *PolicyCatalog
+	registry    *partRegistry
+	blockCache  *pebble.Cache
+	cacheBytes  int64
+	routes      map[uint16][]*openedRollupPart
+	byIdentity  map[archivePartIdentity]*openedRollupPart
+	inventory   *RollupInventory
+	directory   string
+	identities  *PolicyCatalog
+	mounts      []*partImport
+	mountRoutes map[uint16][]*partImport
 	// legacyRows records whether the opening snapshot holds GCP3 rows in the
 	// LSM itself. Core never ingests rollup rows there, so reads skip the
 	// Pebble iterator unless an older store or fixture put rows in it.
@@ -93,14 +95,21 @@ func (r *partRegistry) held(id v2part.Digest) bool {
 // owners may share; each part takes a reference until Close. Pebble keys
 // cached blocks by a per-reader cache ID, so parts never alias. accountBytes
 // is the share charged to reads. It performs no file I/O. A nil result (no
-// inventory, copied parts, or a part without vshards) reads the snapshot.
+// inventory, legacy copied parts, or a part without vshards) reads the snapshot.
 func OpenRollupParts(ctx context.Context, snapshot *pebble.Snapshot, inventory *RollupInventory, identities *PolicyCatalog, cache *pebble.Cache, accountBytes int64) (*OpenedRollupParts, error) {
 	if inventory == nil {
 		return nil, nil
 	}
 	copied, err := snapshotHasCopiedParts(snapshot)
-	if err != nil || copied {
+	if err != nil {
 		return nil, err
+	}
+	var mounts []*partImport
+	if copied {
+		mounts, err = readIndexedMounts(snapshot)
+		if err != nil || len(mounts) == 0 {
+			return nil, err
+		}
 	}
 	directory, _ := ctx.Value(archiveDirectoryContext{}).(string)
 	if directory == "" {
@@ -116,11 +125,22 @@ func OpenRollupParts(ctx context.Context, snapshot *pebble.Snapshot, inventory *
 	if identities == nil {
 		identities = &PolicyCatalog{}
 	}
-	legacyRows, err := snapshotHasLegacyRows(snapshot)
-	if err != nil {
-		return nil, err
+	var legacyRows bool
+	if !copied {
+		legacyRows, err = snapshotHasLegacyRows(snapshot)
+		if err != nil {
+			return nil, err
+		}
 	}
 	out := &OpenedRollupParts{inventory: inventory, registry: inventory.registry, blockCache: cache, cacheBytes: accountBytes, routes: map[uint16][]*openedRollupPart{}, byIdentity: make(map[archivePartIdentity]*openedRollupPart, len(inventory.bindings)+len(inventory.young)), directory: directory, identities: identities, legacyRows: legacyRows}
+	if len(mounts) != 0 {
+		out.mounts, out.mountRoutes = mounts, make(map[uint16][]*partImport)
+		for _, mount := range mounts {
+			for _, shard := range mount.Descriptor.VShards {
+				out.mountRoutes[shard] = append(out.mountRoutes[shard], mount)
+			}
+		}
+	}
 	inventory.retainYoung()
 	cache.Ref()
 	ok := false
@@ -182,7 +202,11 @@ func (s *OpenedRollupParts) HasYoungParts() bool {
 // stores with legacy LSM rows, copied parts or no inventory (nil parts). Other
 // readers close the snapshot once parts are open; registry references keep
 // the files.
-func (s *OpenedRollupParts) NeedsSnapshot() bool { return s == nil || s.legacyRows }
+func (s *OpenedRollupParts) NeedsSnapshot() bool {
+	return s == nil || s.legacyRows || len(s.mounts) != 0
+}
+
+func (s *OpenedRollupParts) HasMounts() bool { return s != nil && len(s.mounts) != 0 }
 
 // Retain takes the caller's own registry reference on every part, for a
 // publication that binds the same parts. The caller holds s; the immutable
@@ -255,6 +279,9 @@ func (p *openedRollupPart) open(ctx context.Context, directory string, cache *pe
 // SnapshotForNames decodes only requested metadata entries in the name's exact
 // vshard. It owns no shared maps and borrows the caller's generation pin.
 func (s *OpenedRollupParts) SnapshotForNames(ctx context.Context, snapshot *pebble.Snapshot, names []string, cache *RollupReadCache) (*RollupSnapshot, error) {
+	if s.HasMounts() {
+		return s.mountedSnapshotForNames(ctx, snapshot, names, cache)
+	}
 	out := &RollupSnapshot{identities: s.identities, snapshot: snapshot, directory: s.directory, parts: map[string]*readPart{}, metrics: map[string]*snapshotMetric{}, routes: map[partRoute][]*readPart{}, opened: s, cache: cache}
 	out.directoryBytes = s.cacheBytes + int64(len(s.inventory.bindings))*256
 	var definition []byte
