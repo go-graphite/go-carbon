@@ -66,7 +66,7 @@ func TestReaderAdmissionHeldUntilConsumed(t *testing.T) {
 }
 
 func TestPhysicalSlotWinnerBeforeTimestampFilter(t *testing.T) {
-	s, err := testRender(t, sources{Freeze([]Record{{7, 1, Sample{10, math.Float64bits(1), 1}}}), Freeze([]Record{{7, 1, Sample{20, math.Float64bits(2), 2}}})}, []Archive{{1, 10}}, 9, 10, 10, 1<<20)
+	s, err := testRender(t, sources{Freeze([]Record{{7, 1, Sample{Time: 10, Bits: math.Float64bits(1), Sequence: 1}}}), Freeze([]Record{{7, 1, Sample{Time: 20, Bits: math.Float64bits(2), Sequence: 2}}})}, []Archive{{1, 10}}, 9, 10, 10, 1<<20)
 	if err != nil || !math.IsNaN(s.Values[0]) || !s.Occupied[0] {
 		t.Fatal("resurrected overwritten timestamp", s, err)
 	}
@@ -74,16 +74,16 @@ func TestPhysicalSlotWinnerBeforeTimestampFilter(t *testing.T) {
 func TestHeadPartBlockMergeExactBits(t *testing.T) {
 	nan := uint64(0x7ff8000000000042)
 	negzero := uint64(1) << 63
-	blocks := Freeze([]Record{{7, 1, Sample{10, 0, 1}}, {7, 1, Sample{11, 0, 1}}})
-	parts := Freeze([]Record{{7, 1, Sample{10, nan, 2}}})
-	head := Freeze([]Record{{7, 1, Sample{11, negzero, 3}}})
+	blocks := Freeze([]Record{{7, 1, Sample{Time: 10, Bits: 0, Sequence: 1}}, {7, 1, Sample{Time: 11, Bits: 0, Sequence: 1}}})
+	parts := Freeze([]Record{{7, 1, Sample{Time: 10, Bits: nan, Sequence: 2}}})
+	head := Freeze([]Record{{7, 1, Sample{Time: 11, Bits: negzero, Sequence: 3}}})
 	s, err := testRender(t, sources{blocks, parts, head}, []Archive{{1, 100}}, 9, 11, 11, 1<<20)
 	if err != nil || math.Float64bits(s.Values[0]) != nan || math.Float64bits(s.Values[1]) != negzero {
 		t.Fatal(s, err)
 	}
 }
 func TestConflictingSequenceFails(t *testing.T) {
-	f := Freeze([]Record{{7, 1, Sample{10, 0, 1}}, {7, 1, Sample{10, 1, 1}}})
+	f := Freeze([]Record{{7, 1, Sample{Time: 10, Bits: 0, Sequence: 1}}, {7, 1, Sample{Time: 10, Bits: 1, Sequence: 1}}})
 	if _, err := testRender(t, f, []Archive{{1, 100}}, 9, 10, 10, 1<<20); !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestQueryAdmissionAndCancellation(t *testing.T) {
 func BenchmarkSparseRender(b *testing.B) {
 	for _, width := range []int64{1, 60, 720, 1440, 3600, 10080, 43200, 86400} {
 		b.Run(fmt.Sprint(width), func(b *testing.B) {
-			source := Freeze([]Record{{7, 1, Sample{1800000000, math.Float64bits(42), 1}}})
+			source := Freeze([]Record{{7, 1, Sample{Time: 1800000000, Bits: math.Float64bits(42), Sequence: 1}}})
 			m := testMetric([]Archive{{1, 86400}})
 			ctx := context.Background()
 			b.ReportAllocs()
@@ -131,7 +131,7 @@ func TestRenderWorkspaceLifetimeAndReset(t *testing.T) {
 			const bits uint64 = 0x7ff8000000000042
 			ctx := context.Background()
 			m := testMetric([]Archive{{1, 86400}})
-			source := Freeze([]Record{{7, 1, Sample{now, bits, 0}}})
+			source := Freeze([]Record{{7, 1, Sample{Time: now, Bits: bits, Sequence: 0}}})
 			first, w1, e := render(ctx, m, source, now-width, now, now, 8<<20)
 			if e != nil {
 				t.Fatal(e)
@@ -171,9 +171,9 @@ func TestRenderWorkspaceResetAfterPartialFailure(t *testing.T) {
 	const now int64 = 64
 	var records []Record
 	for ts := int64(1); ts <= now; ts++ {
-		records = append(records, Record{7, 1, Sample{ts, math.Float64bits(float64(ts)), 0}})
+		records = append(records, Record{7, 1, Sample{Time: ts, Bits: math.Float64bits(float64(ts)), Sequence: 0}})
 	}
-	records = append(records, Record{7, 1, Sample{now, 0x7ff8000000000042, 0}})
+	records = append(records, Record{7, 1, Sample{Time: now, Bits: 0x7ff8000000000042, Sequence: 0}})
 	_, w, err := render(context.Background(), testMetric([]Archive{{1, 128}}), Freeze(records), 0, now, now, 4096)
 	if !errors.Is(err, ErrConflict) {
 		t.Fatal("expected a partially filled conflicting result", err)
@@ -199,7 +199,7 @@ func TestSlotRangesAndFrozenVersions(t *testing.T) {
 	a := Archive{Step: 7, Points: 13}
 	var input []Record
 	for slot := int64(-80); slot <= 80; slot++ {
-		input = append(input, Record{7, 7, Sample{slot * 7, uint64(slot + 100), uint64(slot + 100)}})
+		input = append(input, Record{7, 7, Sample{Time: slot * 7, Bits: uint64(slot + 100), Sequence: uint64(slot + 100)}})
 	}
 	f := Freeze(input)
 	for from := int64(-26); from < 26; from++ {

@@ -5,6 +5,8 @@ package v2read
 import (
 	"context"
 	"errors"
+
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
 )
 
 var (
@@ -23,10 +25,7 @@ type Metric struct {
 	XFilesFactor      float32
 }
 
-type Sample struct {
-	Time           int64
-	Bits, Sequence uint64
-}
+type Sample = sealrollup.Sample
 
 // Source owns a frozen head, part set or sealed archive block set. Scan streams
 // all versions occupying the physical ring slots addressed by [from, until),

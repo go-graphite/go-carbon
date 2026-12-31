@@ -260,6 +260,14 @@ func TestMoveScanChecksOriginVisibilityAcrossCache(t *testing.T) {
 					if !maps.Equal(got, want) {
 						t.Fatalf("visible records: got %x, want %x", got, want)
 					}
+					samples := make(map[int64]uint64)
+					err := after.ScanArchiveSamples(t.Context(), "move.metric", 0, 0, 100, func(p sealrollup.Sample) error {
+						samples[p.Time] = p.Bits
+						return nil
+					})
+					if err != nil || !maps.Equal(samples, want) {
+						t.Fatalf("visible cached samples: got %x, want %x: %v", samples, want, err)
+					}
 				})
 			}
 		})
