@@ -45,7 +45,6 @@ func (f *continuationFile) pointBlockAccess(key []byte, mutable bool) (*store.Po
 			return block, nil
 		}
 	}
-	var block store.PointBlock
 	read := f.fs.kv.Get
 	reuse := f.fs.reuseClassicGroupReads && !f.data.layout.Compressed
 	// Reuse open tables for classic anchor and rollup reads. Groups about to
@@ -60,22 +59,25 @@ func (f *continuationFile) pointBlockAccess(key []byte, mutable bool) (*store.Po
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
+	block := f.fs.updateScratch.pointBlock()
 	if err == nil {
-		if err := store.DecodePointBlock(value, &block); err != nil {
+		if err := store.DecodePointBlock(value, block); err != nil {
 			return nil, err
 		}
+	} else {
+		*block = store.PointBlock{}
 	}
 	if buffer != nil {
 		switch {
-		case !reuse:
-			buffer.remember(key, &block)
+		case !reuse && (mutable || buffer.scratch == nil):
+			buffer.remember(key, block)
 		case !mutable:
-			buffer.rememberRead(key, &block)
+			buffer.rememberRead(key, block)
 		}
 		// Classic writes hand this group straight back to the buffer via
 		// setPointBlock. There is no need to copy it into the clean cache.
 	}
-	return &block, nil
+	return block, nil
 }
 
 // skipUnallocatedGroups lets classicGroup answer from the page allocation
@@ -117,7 +119,7 @@ func (f *continuationFile) classicGroup(archive int, a whisper.StorageArchiveLay
 	if skipUnallocatedGroups && !f.classicGroupAllocated(a, groupIndex) {
 		unallocatedGroupSkips.Add(1)
 		if mutable {
-			return &store.PointBlock{}, nil
+			return f.fs.updateScratch.emptyPointBlock(), nil
 		}
 		return &emptyPointBlock, nil
 	}
@@ -526,7 +528,7 @@ func (f *continuationFile) appendStorageBlock(block whisper.ContinuationBlock, p
 			// one (same descriptor and key) decoded above into an owned block.
 			group = predecessor
 		} else {
-			group = &store.PointBlock{}
+			group = f.fs.updateScratch.emptyPointBlock()
 		}
 		if position != 0 && position%128 != 0 {
 			previousTime = group.Points[position%128-1].Timestamp
@@ -661,7 +663,7 @@ func (f *continuationFile) RewriteStorageBlock(block whisper.ContinuationBlock, 
 	}
 	for position := from; position < len(points); {
 		key := desc.groupKey(f.data.id, block.Archive, block.Index, position/128)
-		group := &store.PointBlock{}
+		var group *store.PointBlock
 		if position%128 != 0 {
 			if group, err = f.pointBlock(key); err != nil {
 				return err
@@ -672,6 +674,8 @@ func (f *continuationFile) RewriteStorageBlock(block whisper.ContinuationBlock, 
 					return errors.New("continuation rewrite prefix differs from the stored points")
 				}
 			}
+		} else {
+			group = f.fs.updateScratch.emptyPointBlock()
 		}
 		previous := int64(0)
 		if position > 0 {

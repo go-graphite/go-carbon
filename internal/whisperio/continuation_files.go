@@ -25,6 +25,7 @@ var continuationNames atomic.Uint64
 // Only headers and file identities stay in memory. Historical values live in
 // shared exact blocks; no raw Whisper body or per-metric OS file is retained.
 type continuationFiles struct {
+	updateScratch *continuationUpdateScratch
 	// snapshotReads is enabled only after private OOO folding has finished.
 	// Archive materialization then performs no writes.
 	snapshotReads bool
@@ -260,10 +261,13 @@ func continuationFilePrefix(id uint64) []byte {
 func continuationManifestKey(id uint64) []byte { return append(continuationFilePrefix(id), 'h') }
 
 func continuationBodyKey(id uint64, kind byte, archive, block, group int) []byte {
-	b := append(continuationFilePrefix(id), kind)
-	b = binary.BigEndian.AppendUint16(b, uint16(archive))
-	b = binary.BigEndian.AppendUint32(b, uint32(block))
-	return binary.BigEndian.AppendUint32(b, uint32(group))
+	b := make([]byte, 20)
+	b[0], b[9] = 'f', kind
+	binary.BigEndian.PutUint64(b[1:], id)
+	binary.BigEndian.PutUint16(b[10:], uint16(archive))
+	binary.BigEndian.PutUint32(b[12:], uint32(block))
+	binary.BigEndian.PutUint32(b[16:], uint32(group))
+	return b
 }
 func continuationBlockPrefix(id uint64, kind byte, archive, block int) []byte {
 	return continuationBodyKey(id, kind, archive, block, 0)[:16]
@@ -275,7 +279,7 @@ var errContinuationNamespaceLarge = errors.New("continuation namespace exceeds p
 // Call before opening files, and retain no decoded header across operations.
 func (fs *continuationFiles) prefetchNames() error {
 	names := make(map[string]uint64)
-	err := fs.kv.Visit([]byte("n/"), func(key, value []byte) error {
+	err := fs.visitMetadata(continuationNamesPrefix, func(key, value []byte) error {
 		if len(names) == 64 || len(key) > 2+255 {
 			return errContinuationNamespaceLarge
 		}
@@ -327,12 +331,12 @@ func (fs *continuationFiles) load(name string) (*continuationFileData, error) {
 		if err != nil {
 			return nil, err
 		}
-		d, err = decodeContinuationManifest(encoded)
-		if err != nil {
+		d = fs.updateScratch.manifest()
+		if err := decodeContinuationManifestInto(encoded, d); err != nil {
 			return nil, err
 		}
 		if d.headerPaged {
-			if d.header, err = fs.loadHeader(id, d.layout.HeaderSize); err != nil {
+			if d.header, err = fs.loadHeader(id, d.layout.HeaderSize, d.header); err != nil {
 				return nil, err
 			}
 		}
@@ -343,11 +347,23 @@ func (fs *continuationFiles) load(name string) (*continuationFileData, error) {
 	return d, nil
 }
 
-func (fs *continuationFiles) loadHeader(id uint64, size int) ([]byte, error) {
-	header := make([]byte, size)
+func (fs *continuationFiles) visitMetadata(prefix []byte, visit func([]byte, []byte) error) error {
+	if fs.updateScratch != nil {
+		if kv, ok := fs.kv.(store.ContinuationBorrowedVisitor); ok {
+			return kv.VisitBorrowed(prefix, visit)
+		}
+	}
+	return fs.kv.Visit(prefix, visit)
+}
+
+func (fs *continuationFiles) loadHeader(id uint64, size int, header []byte) ([]byte, error) {
+	if cap(header) < size {
+		header = make([]byte, size)
+	}
+	header = header[:size]
 	prefix := continuationHeaderPrefix(id)
 	pages := 0
-	err := fs.kv.Visit(prefix, func(key, value []byte) error {
+	err := fs.visitMetadata(prefix, func(key, value []byte) error {
 		if len(key) != len(prefix)+2 {
 			return errors.New("invalid continuation header page key")
 		}
@@ -743,11 +759,21 @@ func encodeContinuationManifest(d *continuationFileData) ([]byte, error) {
 // Takes ownership of data, as returned by ContinuationIO.Get. No returned
 // header is shared with the database or with another metric operation.
 func decodeContinuationManifest(data []byte) (*continuationFileData, error) {
+	d := new(continuationFileData)
+	if err := decodeContinuationManifestInto(data, d); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// d is empty except for cleared scratch storage from a previous update.
+func decodeContinuationManifestInto(data []byte, d *continuationFileData) error {
 	capacity := cap(data)
 	if len(data) < 2 || data[0] < 1 || data[0] > 4 || data[1] > 1 || data[0] > 2 && data[1] != 0 {
-		return nil, errors.New("invalid continuation manifest")
+		return errors.New("invalid continuation manifest")
 	}
-	d := &continuationFileData{layout: whisper.StorageFileLayout{Compressed: data[1] == 1}, pages: make(map[uint32]bool), headerPaged: data[0]%2 == 0, references: data[0] > 2}
+	d.layout.Compressed = data[1] == 1
+	d.headerPaged, d.references = data[0]%2 == 0, data[0] > 2
 	data = data[2:]
 	read := func() (int, error) {
 		value, size := binary.Uvarint(data)
@@ -759,51 +785,57 @@ func decodeContinuationManifest(data []byte) (*continuationFileData, error) {
 	}
 	var err error
 	if d.layout.Size, err = read(); err != nil {
-		return nil, err
+		return err
 	}
 	if d.layout.HeaderSize, err = read(); err != nil {
-		return nil, err
+		return err
 	}
 	count, err := read()
 	if err != nil || count <= 0 || count > 64 {
-		return nil, errors.New("invalid continuation archive count")
+		return errors.New("invalid continuation archive count")
 	}
-	d.layout.Archives = make([]whisper.StorageArchiveLayout, count)
+	if cap(d.layout.Archives) < count {
+		d.layout.Archives = make([]whisper.StorageArchiveLayout, count)
+	}
+	d.layout.Archives = d.layout.Archives[:count]
 	for i := range d.layout.Archives {
 		a := &d.layout.Archives[i]
 		for _, field := range []*int{&a.Offset, &a.Step, &a.Count, &a.BlockSize, &a.BlockCount} {
 			if *field, err = read(); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
 	if err := validateContinuationLayout(d.layout); err != nil {
-		return nil, err
+		return err
 	}
 	count, err = read()
 	if err != nil || count > len(data) || count > (d.layout.Size+4095)/4096 {
-		return nil, errors.New("invalid continuation allocation pages")
+		return errors.New("invalid continuation allocation pages")
+	}
+	if d.pages == nil {
+		d.pages = make(map[uint32]bool, count)
 	}
 	page := uint64(0)
 	for i := 0; i < count; i++ {
 		delta, err := read()
 		if err != nil || (i > 0 && delta == 0) {
-			return nil, errors.New("invalid continuation page delta")
+			return errors.New("invalid continuation page delta")
 		}
 		page += uint64(delta)
 		if page >= uint64((d.layout.Size+4095)/4096) {
-			return nil, errors.New("continuation allocation outside file")
+			return errors.New("continuation allocation outside file")
 		}
 		d.pages[uint32(page)] = true
 	}
 	if d.headerPaged {
 		if len(data) != 0 {
-			return nil, errors.New("invalid paged continuation manifest")
+			return errors.New("invalid paged continuation manifest")
 		}
-		return d, nil
+		return nil
 	}
 	if len(data) != d.layout.HeaderSize {
-		return nil, errors.New("invalid continuation header length")
+		return errors.New("invalid continuation header length")
 	}
 	// Compressed manifests usually have only a short layout before the header.
 	// Reuse their already-owned storage, but bound the extra retained capacity.
@@ -813,9 +845,9 @@ func decodeContinuationManifest(data []byte) (*continuationFileData, error) {
 	if d.layout.Compressed && capacity-len(data) <= 256 {
 		d.header = data[:len(data):len(data)]
 	} else {
-		d.header = append([]byte(nil), data...)
+		d.header = append(d.header[:0], data...)
 	}
-	return d, nil
+	return nil
 }
 
 type continuationFileInfo struct {
