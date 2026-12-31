@@ -158,6 +158,71 @@ func TestMarshalRenderProtoV2AbsentBlocks(t *testing.T) {
 	}
 }
 
+func TestMarshalRenderProtoV2AbsentGroups(t *testing.T) {
+	const n, group = 64, 512
+	nanBits := [...]uint64{
+		0x7ff0000000000001, 0x7ff7ffffffffffff, // positive signaling
+		0x7ff8000000000000, 0x7fffffffffffffff, // positive quiet
+		0xfff0000000000001, 0xfff7ffffffffffff, // negative signaling
+		0xfff8000000000000, 0xffffffffffffffff, // negative quiet
+	}
+	for _, tc := range []struct {
+		name        string
+		length      int
+		present     int
+		touchedNaNs bool
+		unknown     bool
+	}{
+		{name: "consecutive empty groups", length: 2 * group, present: -1},
+		{name: "only first point set", length: 2 * group, present: 0},
+		{name: "only last point set", length: 2 * group, present: group - 1},
+		{name: "partial trailing group", length: group + n + 3, present: group + n + 2},
+		{name: "touched NaNs", length: group, present: -1, touchedNaNs: true},
+		{name: "unknown occupancy", length: group + 1, present: group - 1, unknown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := make([]float64, tc.length)
+			occupied := make([]bool, tc.length)
+			for i := range values {
+				values[i] = math.Float64frombits(nanBits[i%len(nanBits)])
+			}
+			if tc.present >= 0 {
+				values[tc.present] = math.Copysign(0, -1)
+				occupied[tc.present] = true
+			}
+			if tc.touchedNaNs {
+				for i := range nanBits {
+					occupied[i] = true
+				}
+			}
+			if tc.unknown {
+				occupied = nil
+			}
+			series := []response{
+				{Name: "short", Values: []float64{1}},
+				{Name: "groups", Values: values, occupied: occupied},
+			}
+			var reference protov2.MultiFetchResponse
+			size := 0
+			for i := range series {
+				reference.Metrics = append(reference.Metrics, series[i].proto2())
+				size += renderProtoV2DelimitedSize(renderProtoV2MetricSize(&series[i]))
+			}
+			want, err := reference.MarshalVT()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := marshalRenderProtoV2(series, size)
+			if len(got) != size || len(got) != len(want) {
+				t.Fatalf("wire length %d, predicted %d, MarshalVT %d", len(got), size, len(want))
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatal("wire bytes differ from MarshalVT")
+			}
+		})
+	}
+}
+
 func TestMarshalRenderProtoV2ReaderOccupancy(t *testing.T) {
 	const n = renderProtoV2BlockPoints
 	ctx := context.Background()
