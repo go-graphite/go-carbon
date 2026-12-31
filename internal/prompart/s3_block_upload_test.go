@@ -3,8 +3,10 @@ package prompart
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"github.com/go-graphite/go-carbon/internal/prommetrics"
@@ -32,14 +34,17 @@ import (
 )
 
 type publicationS3 struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	puts    []string
-	gets    []string
-	lists   []publicationList
-	fault   func(http.ResponseWriter, *http.Request, string, bool) bool
-	now     func() time.Time
-	read    func(http.ResponseWriter, *http.Request, string, []byte)
+	mu           sync.Mutex
+	objects      map[string][]byte
+	puts         []string
+	gets         []string
+	lists        []publicationList
+	fault        func(http.ResponseWriter, *http.Request, string, bool) bool
+	now          func() time.Time
+	read         func(http.ResponseWriter, *http.Request, string, []byte)
+	md5ETags     bool
+	opaqueETags  map[string]string
+	listPageSize int
 }
 
 type publicationList struct {
@@ -77,11 +82,12 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 			query := r.URL.Query()
 			list := publicationList{query.Get("prefix"), query.Get("delimiter"), query.Get("start-after")}
 			s.lists = append(s.lists, list)
+			token := query.Get("continuation-token")
 			var keys []string
 			common := make(map[string]bool)
 			for key := range s.objects {
 				relative, found := strings.CutPrefix(key, list.prefix)
-				if !found || key <= list.after {
+				if !found || key <= max(list.after, token) {
 					continue
 				}
 				if before, _, found := strings.Cut(relative, list.delimiter); list.delimiter != "" && found {
@@ -90,11 +96,27 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 				}
 				keys = append(keys, key)
 			}
-			s.mu.Unlock()
+			defer s.mu.Unlock()
 			slices.Sort(keys)
-			_, _ = fmt.Fprint(w, "<ListBucketResult><IsTruncated>false</IsTruncated>")
+			next := ""
+			if s.listPageSize > 0 && len(keys) > s.listPageSize {
+				keys = keys[:s.listPageSize]
+				next = keys[len(keys)-1]
+			}
+			_, _ = fmt.Fprintf(w, "<ListBucketResult><IsTruncated>%t</IsTruncated><KeyCount>%d</KeyCount>", next != "", len(keys)+len(common))
+			for _, field := range []struct{ name, value string }{{"ContinuationToken", token}, {"NextContinuationToken", next}} {
+				if field.value != "" {
+					_, _ = fmt.Fprintf(w, "<%s>", field.name)
+					_ = xml.EscapeText(w, []byte(field.value))
+					_, _ = fmt.Fprintf(w, "</%s>", field.name)
+				}
+			}
 			for _, name := range keys {
-				_, _ = fmt.Fprintf(w, "<Contents><Key>%s</Key></Contents>", name)
+				_, _ = fmt.Fprint(w, "<Contents><Key>")
+				_ = xml.EscapeText(w, []byte(name))
+				_, _ = fmt.Fprintf(w, "</Key><Size>%d</Size><ETag>", len(s.objects[name]))
+				_ = xml.EscapeText(w, []byte(s.etag(name, s.objects[name])))
+				_, _ = fmt.Fprint(w, "</ETag></Contents>")
 			}
 			for name := range common {
 				_, _ = fmt.Fprintf(w, "<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>", name)
@@ -105,7 +127,7 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(key, catalogRoot) {
 			s.gets = append(s.gets, key)
 		}
-		read := s.read
+		read, etag := s.read, s.etag(key, raw)
 		s.mu.Unlock()
 		if raw == nil {
 			publicationHTTPError(w, 404, "NoSuchKey")
@@ -114,7 +136,7 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 		if read != nil {
 			read(w, r, key, raw)
 		}
-		w.Header().Set("ETag", publicationETag(raw))
+		w.Header().Set("ETag", etag)
 		http.ServeContent(w, r, key, time.Time{}, bytes.NewReader(raw))
 		return
 	}
@@ -142,10 +164,14 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	old, exists := s.objects[key]
-	precondition := !exists && match == "" || exists && match == publicationETag(old)
+	precondition := !exists && match == "" || exists && match == s.etag(key, old)
 	if precondition {
 		s.objects[key] = raw
 		s.puts = append(s.puts, key)
+		if s.md5ETags {
+			w.Header().Set("ETag", s.etag(key, raw))
+			w.Header().Set("X-Amz-Checksum-Sha256", base64.StdEncoding.EncodeToString(digest[:]))
+		}
 	}
 	s.mu.Unlock()
 	if !precondition {
@@ -156,6 +182,16 @@ func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
 }
 
 func publicationETag(raw []byte) string { return fmt.Sprintf("\"%x\"", sha256.Sum256(raw)) }
+
+func (s *publicationS3) etag(key string, raw []byte) string {
+	if tag, ok := s.opaqueETags[key]; ok {
+		return tag
+	}
+	if s.md5ETags {
+		return fmt.Sprintf("\"%x\"", md5.Sum(raw))
+	}
+	return publicationETag(raw)
+}
 
 func (s *publicationS3) copyCatalogObject(w http.ResponseWriter, key, copySource string) {
 	source, err := url.PathUnescape(copySource)
@@ -177,7 +213,14 @@ func (s *publicationS3) copyCatalogObject(w http.ResponseWriter, key, copySource
 	}
 	s.objects[key] = bytes.Clone(raw)
 	s.puts = append(s.puts, key)
-	_, _ = fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag></CopyObjectResult>", publicationETag(raw))
+	_, _ = fmt.Fprint(w, "<CopyObjectResult><ETag>")
+	_ = xml.EscapeText(w, []byte(s.etag(key, raw)))
+	_, _ = fmt.Fprint(w, "</ETag>")
+	if s.md5ETags {
+		digest := sha256.Sum256(raw)
+		_, _ = fmt.Fprintf(w, "<ChecksumSHA256>%s</ChecksumSHA256>", base64.StdEncoding.EncodeToString(digest[:]))
+	}
+	_, _ = fmt.Fprint(w, "</CopyObjectResult>")
 }
 
 func publicationHTTPError(w http.ResponseWriter, status int, code string) {

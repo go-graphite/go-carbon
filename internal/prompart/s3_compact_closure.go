@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -42,8 +43,9 @@ type verifiedCompactArchive struct {
 }
 
 type compactArchiveObject struct {
-	Pin  v2part.Digest
-	Size int64
+	Pin         v2part.Digest
+	Size        int64
+	ContentETag string `json:",omitempty"`
 }
 
 // Compact archive manifests cannot reference loose sidecars and compact
@@ -106,7 +108,7 @@ func readCompactClosureReceipt(path string, binding v2part.Digest, mirror bool) 
 			return nil
 		}
 		for _, o := range a.Objects {
-			if o.Size <= 0 || o.Pin == (v2part.Digest{}) {
+			if o.Size <= 0 || o.Pin == (v2part.Digest{}) || o.ContentETag != "" && !validCompactContentETag(o.ContentETag) {
 				return nil
 			}
 		}
@@ -123,17 +125,24 @@ func (cache *compactClosureCache) store(r *compactClosureReceipt) {
 			return
 		}
 		if r.Root == old.Root {
+			merged := *r
+			merged.Archive = slices.Clone(r.Archive)
 			upgraded := false
-			for i := range r.Archive {
-				if old.Archive[i].Bodies {
-					r.Archive[i] = old.Archive[i]
-				} else if r.Archive[i].Bodies {
-					upgraded = true
+			for i, a := range r.Archive {
+				prior := old.Archive[i]
+				if prior.Bodies && !a.Bodies {
+					prior.inheritContentETags(a)
+					a = prior
+				} else {
+					a.inheritContentETags(prior)
 				}
+				upgraded = upgraded || a.Bodies != prior.Bodies || !slices.Equal(a.Objects, prior.Objects)
+				merged.Archive[i] = a
 			}
 			if !upgraded {
 				return
 			}
+			r = &merged
 		}
 	}
 	cache.latest.Store(r)
@@ -236,19 +245,49 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 		retained = floor.Owners[0].Generations
 	}
 	audit, _ := ctx.Value(compactClosureAuditKey{}).(compactClosureAudit)
+	audited := func(g catalogGeneration) bool {
+		return audit.through > audit.after && g.Last > audit.after && g.First <= audit.through
+	}
+	expected := make(map[string]compactArchiveObject)
+	if input.previous != nil && s.supportsCompactContentETags() {
+		for _, g := range generations {
+			_, committed := compactGenerationIndex(retained, g)
+			requireBodies := verification == floatVerifyBodies && !committed
+			checked, ok := compactClosureArchive(input.checked, g)
+			if audited(g) || ok && (checked.Bodies || !requireBodies) {
+				continue
+			}
+			if a, ok := compactClosureArchive(input.previous, g); ok && (a.Bodies || !requireBodies) {
+				shard := catalogShard(prefix, name, g)
+				for i, o := range a.Objects {
+					if o.ContentETag != "" {
+						expected[a.key(shard, i)] = o
+					}
+				}
+			}
+		}
+	}
+	scope := s3PublicationRoot + hex.EncodeToString([]byte(catalogShard(prefix, name, catalogGeneration{})))
+	listed, err := s.listCompactArchiveObjects(ctx, scope, expected)
+	if err != nil {
+		return nil, err
+	}
 	// Overlap small generations while the source limits endpoint requests.
 	// Join all workers before adding any keys to a copy hold.
 	if err := openLocalParts(ctx, len(generations), func(ctx context.Context, i int) error {
 		g := generations[i]
 		var a verifiedCompactArchive
 		var err error
-		if audit.through > audit.after && g.Last > audit.after && g.First <= audit.through {
+		if audited(g) {
 			// A byte check also catches damage hidden by stale endpoint
 			// metadata. Reclaim reads the archives covering its proof.
 			a, err = s.readCompactArchive(ctx, prefix, name, g, floatVerifyBodies)
+			if prior, ok := compactClosureArchive(input.previous, g); ok {
+				a.inheritContentETags(prior)
+			}
 		} else {
 			_, committed := compactGenerationIndex(retained, g)
-			a, err = s.verifyCompactArchive(ctx, prefix, name, g, input, committed, verification)
+			a, err = s.verifyCompactArchive(ctx, prefix, name, g, input, committed, verification, listed)
 		}
 		r.Archive[i] = a
 		return err
@@ -269,7 +308,7 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 }
 
 func (s *s3ReadSource) verifyCompactArchive(ctx context.Context, prefix, name string, g catalogGeneration,
-	input compactClosureInputs, committed bool, verification floatPublicationVerification,
+	input compactClosureInputs, committed bool, verification floatPublicationVerification, listed map[string]compactArchiveObject,
 ) (verifiedCompactArchive, error) {
 	bodies := verification == floatVerifyBodies
 	requireBodies := bodies && !committed
@@ -281,20 +320,88 @@ func (s *s3ReadSource) verifyCompactArchive(ctx context.Context, prefix, name st
 		// The root pins the same structure in both buckets. The
 		// destination still checks every object in its own namespace.
 		a, retained = compactClosureArchive(input.copiedFrom, g)
+		a.updateContentETags(func(int, compactArchiveObject) string { return "" })
 	}
 	if retained && (a.Bodies || !requireBodies) {
-		return a, s.checkCompactArchiveObjects(ctx, catalogShard(prefix, name, g), a)
+		return a, s.checkCompactArchiveObjects(ctx, catalogShard(prefix, name, g), a, listed)
 	}
 	if committed && bodies {
 		verification = floatVerifyRetainedArchive
 	}
-	return s.readCompactArchive(ctx, prefix, name, g, verification)
+	a, err := s.readCompactArchive(ctx, prefix, name, g, verification)
+	if prior, ok := compactClosureArchive(input.previous, g); ok {
+		a.inheritContentETags(prior)
+	}
+	return a, err
 }
 
-func (s *s3ReadSource) checkCompactArchiveObjects(ctx context.Context, shard string, a verifiedCompactArchive) error {
+// Verify one owner's eligible objects using lexically ordered pages. A
+// failed or malformed walk delegates every check to the existing HEAD path.
+func (s *s3ReadSource) listCompactArchiveObjects(ctx context.Context, prefix string, expected map[string]compactArchiveObject) (map[string]compactArchiveObject, error) {
+	if len(expected) == 0 {
+		return nil, nil
+	}
+	call, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	select {
+	case s.slots <- struct{}{}:
+	case <-call.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-s.slots }()
+	pages := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix})
+	last, token := "", ""
+	tokens := make(map[string]struct{})
+	seen := make(map[string]types.Object)
+	for range 128 { // Bound walks through unrelated objects in the same scope.
+		page, err := pages.NextPage(call)
+		if err != nil || page.IsTruncated == nil || page.KeyCount == nil || len(page.Contents) != int(*page.KeyCount) ||
+			len(page.CommonPrefixes) != 0 || aws.ToString(page.ContinuationToken) != token {
+			return nil, ctx.Err()
+		}
+		for _, obj := range page.Contents {
+			key := aws.ToString(obj.Key)
+			if key <= last || !strings.HasPrefix(key, prefix) || obj.Size == nil || *obj.Size < 0 {
+				return nil, ctx.Err()
+			}
+			last = key
+			if _, ok := expected[key]; ok {
+				seen[key] = obj
+			}
+		}
+		token = aws.ToString(page.NextContinuationToken)
+		if !*page.IsTruncated && token == "" {
+			break
+		}
+		if _, duplicate := tokens[token]; duplicate || token == "" || !*page.IsTruncated || len(page.Contents) == 0 {
+			return nil, ctx.Err()
+		}
+		tokens[token] = struct{}{}
+	}
+	for key, want := range expected {
+		obj, ok := seen[key]
+		switch {
+		case !ok && (token == "" || key <= last):
+			return nil, fmt.Errorf("%w: missing object %q", ErrS3Incomplete, key)
+		case !ok:
+			delete(expected, key)
+		case *obj.Size != want.Size:
+			return nil, fmt.Errorf("%w: object length differs for %q", ErrS3Corrupt, key)
+		case compactContentETag(aws.ToString(obj.ETag)) != want.ContentETag:
+			delete(expected, key)
+		}
+	}
+	return expected, nil
+}
+
+func (s *s3ReadSource) checkCompactArchiveObjects(ctx context.Context, shard string, a verifiedCompactArchive, listed map[string]compactArchiveObject) error {
 	return openParts(ctx, len(a.Objects), cap(s.slots), func(ctx context.Context, i int) error {
 		ref := a.Objects[i]
-		return s.checkCompactArchiveObject(ctx, compactRecoveryObject{a.key(shard, i), ref.Size, ref.Pin})
+		key := a.key(shard, i)
+		if _, ok := listed[key]; ok {
+			return nil
+		}
+		return s.checkCompactArchiveObject(ctx, compactRecoveryObject{key, ref.Size, ref.Pin})
 	})
 }
 

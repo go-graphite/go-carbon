@@ -323,6 +323,10 @@ func (p *S3BlockPublisher) putObject(ctx context.Context, key string, body io.Re
 		StorageClass: class,
 	})
 	if err == nil {
+		if tags, ok := ctx.Value(compactWriteTagsKey{}).(*compactWriteTags); ok {
+			tags.record(key, out.ETag, out.ChecksumSHA256, out.ChecksumType, out.ServerSideEncryption,
+				out.SSECustomerAlgorithm != nil || out.SSEKMSKeyId != nil)
+		}
 		if !p.writerChecksums || aws.ToString(out.ChecksumSHA256) == checksum {
 			return nil
 		}

@@ -3,12 +3,17 @@ package prompart
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"maps"
 	"os"
 	"slices"
+	"strings"
+	"sync"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
@@ -97,7 +102,7 @@ func (p *S3BlockPublisher) finishCompactPublication(ctx context.Context, prefix,
 			return err
 		}
 		verified = &a
-	} else if err := s.checkCompactArchiveObjects(ctx, catalogShard(prefix, owner, published), *verified); err != nil {
+	} else if err := s.checkCompactArchiveObjects(ctx, catalogShard(prefix, owner, published), *verified, nil); err != nil {
 		return err
 	}
 	if err := s.catalogStillCurrent(ctx, prefix, current); err != nil {
@@ -110,4 +115,75 @@ func (p *S3BlockPublisher) finishCompactPublication(ctx context.Context, prefix,
 		p.reclaim.compact.rememberPublishedArchive(current, published.Last, *verified)
 	}
 	return nil
+}
+
+// Only general-purpose AWS buckets have the required LIST ordering and
+// single-write content MD5 contract. Custom endpoints keep checksum checks.
+func (s *s3ReadSource) supportsCompactContentETags() bool {
+	o := s.client.Options()
+	return (o.BaseEndpoint == nil || *o.BaseEndpoint == "https://s3."+o.Region+".amazonaws.com") &&
+		!strings.ContainsAny(s.bucket, ":/") && !strings.HasSuffix(s.bucket, "--x-s3") &&
+		!strings.HasSuffix(s.bucket, "-s3alias") && !strings.HasSuffix(s.bucket, "--ol-s3") && !strings.HasSuffix(s.bucket, ".mrap")
+}
+
+func validCompactContentETag(tag string) bool {
+	return len(tag) == 32 && strings.Trim(tag, "0123456789abcdef") == ""
+}
+
+func compactContentETag(tag string) string {
+	if len(tag) == 34 && tag[0] == '"' && tag[33] == '"' {
+		tag = tag[1:33]
+	}
+	if validCompactContentETag(tag) {
+		return tag
+	}
+	return ""
+}
+
+type compactWriteTagsKey struct{}
+type compactWriteTags struct{ sync.Map } // Exact object key to validated content ETag.
+
+func (tags *compactWriteTags) record(key string, etag, checksum *string, kind types.ChecksumType, sse types.ServerSideEncryption, otherEncryption bool) {
+	tag := compactContentETag(aws.ToString(etag))
+	if tag == "" || otherEncryption || sse != "" && sse != types.ServerSideEncryptionAes256 ||
+		kind != "" && kind != types.ChecksumTypeFullObject {
+		return
+	}
+	pin, ok := catalogDigest(key[strings.LastIndexByte(key, '/')+1:])
+	if ok && aws.ToString(checksum) == base64.StdEncoding.EncodeToString(pin[:]) {
+		tags.Store(key, tag)
+	}
+}
+
+func (tags *compactWriteTags) attach(shard string, a *verifiedCompactArchive) {
+	a.updateContentETags(func(i int, o compactArchiveObject) string {
+		if tag, ok := tags.Load(a.key(shard, i)); ok {
+			return tag.(string)
+		}
+		return o.ContentETag
+	})
+}
+
+func (a *verifiedCompactArchive) inheritContentETags(prior verifiedCompactArchive) {
+	a.updateContentETags(func(i int, o compactArchiveObject) string {
+		if o.ContentETag == "" && i < len(prior.Objects) {
+			if p := prior.Objects[i]; p.Pin == o.Pin && p.Size == o.Size {
+				return p.ContentETag
+			}
+		}
+		return o.ContentETag
+	})
+}
+
+func (a *verifiedCompactArchive) updateContentETags(update func(int, compactArchiveObject) string) {
+	cloned := false
+	for i, o := range a.Objects {
+		if tag := update(i, o); tag != o.ContentETag {
+			if !cloned {
+				a.Objects = slices.Clone(a.Objects)
+				cloned = true
+			}
+			a.Objects[i].ContentETag = tag
+		}
+	}
 }

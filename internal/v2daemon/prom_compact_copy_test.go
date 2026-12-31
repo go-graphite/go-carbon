@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/internal/prompart"
+	"github.com/go-graphite/go-carbon/internal/s3store"
 )
 
 func TestPrometheusCompactCopySampleVerification(t *testing.T) {
@@ -149,5 +154,90 @@ func TestPrometheusCompactCopySampleVerification(t *testing.T) {
 	t.Cleanup(func() { require(t, right.Close()) })
 	if !slices.Equal(retirementReplies(t, left), retirementReplies(t, right)) {
 		t.Fatal("primary and mirror Select statuses or bodies differ")
+	}
+}
+
+type compactFixtureTransport struct{ endpoint *url.URL }
+
+func (f compactFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Host != "s3.us-east-1.amazonaws.com" {
+		return nil, fmt.Errorf("unexpected S3 fixture host %q", r.URL.Host)
+	}
+	call := r.Clone(r.Context())
+	call.URL.Scheme, call.URL.Host = f.endpoint.Scheme, f.endpoint.Host
+	return http.DefaultTransport.RoundTrip(call)
+}
+
+func TestPrometheusCompactWriteETagReceipts(t *testing.T) {
+	localAWS := func(config *s3store.Config) {
+		t.Helper()
+		endpoint, err := url.Parse(config.Endpoint)
+		require(t, err)
+		config.Endpoint = ""
+		config.HTTPClient = &http.Client{Transport: compactFixtureTransport{endpoint}}
+	}
+	source, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{configure: func(cfg *PrometheusConfig) {
+		localAWS(&cfg.JournalS3.Client)
+		localAWS(&cfg.BlockS3.Read.Client)
+	}})
+	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
+	localAWS(&mirrorRead.Client)
+	cfg.reclaim.destination = &mirrorRead
+
+	parts := func(prefix string) string {
+		return "prom-pub-v1/" + hex.EncodeToString([]byte("prom-query-catalog-v1/"+prefix+"/generation/"))
+	}
+	primaryParts, mirrorParts := parts(compactTestPrefix), parts(mirrorRead.CatalogPrefix)
+	for store, prefix := range map[*journalObjectTestServer]string{source: primaryParts, mirror: mirrorParts} {
+		store.mu.Lock()
+		store.md5ETags, store.checksumHeadPrefix = true, prefix
+		store.mu.Unlock()
+	}
+	p := openJournalTestStore(t, cfg)
+	publishCompactReclaimArchive(t, p, 3, 4)
+	ownerPath := hex.EncodeToString([]byte(hex.EncodeToString(p.id[:]) + "/"))
+	primaryScope, mirrorScope := primaryParts+ownerPath, mirrorParts+ownerPath
+	// Older objects predate content-tag receipts. They still need checksum
+	// HEADs. The freshly published generation should use the owner LIST.
+	type requests struct{ list, head, get int }
+	count := func(store *journalObjectTestServer, prefix string) requests {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		n := requests{head: len(store.checksumHeads)}
+		for _, key := range store.gets {
+			if strings.HasPrefix(key, prefix) {
+				n.get++
+			}
+		}
+		for _, key := range store.lists {
+			if key == prefix {
+				n.list++
+			}
+		}
+		store.lists, store.checksumHeads, store.gets = nil, nil, nil
+		return n
+	}
+	count(source, primaryScope)
+	require(t, p.reclaim.SyncCompactCatalog(t.Context()))
+	if got := count(source, primaryScope); got != (requests{list: 1, head: 4}) {
+		t.Fatalf("primary Sync payload requests (LIST, HEAD, GET) = %+v", got)
+	}
+	count(mirror, mirrorScope)
+	mirrored, err := p.reclaim.CommitCompactCatalogCopy(t.Context(), "owner-sync-a")
+	require(t, err)
+	if got := count(mirror, mirrorScope); mirrored.Through != 4 || got != (requests{list: 1, head: 4}) {
+		t.Fatalf("mirror commit receipt = %+v, payload requests = %+v", mirrored, got)
+	}
+
+	primary := cfg.BlockS3.Read
+	primary.CatalogPrefix, primary.RequireManagedCompact = compactTestPrefix, true
+	left, err := prompart.OpenS3Reader(t.Context(), primary, prompart.ReaderOptions{})
+	require(t, err)
+	t.Cleanup(func() { require(t, left.Close()) })
+	right, err := prompart.OpenS3Reader(t.Context(), mirrorRead, prompart.ReaderOptions{})
+	require(t, err)
+	t.Cleanup(func() { require(t, right.Close()) })
+	if !slices.Equal(retirementReplies(t, left), retirementReplies(t, right)) {
+		t.Fatal("primary and mirror Select statuses or bodies differ after verified COPY")
 	}
 }

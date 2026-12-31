@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -24,27 +25,7 @@ func TestCompactClosureReceipts(t *testing.T) {
 	binding := v2part.Digest{2}
 	name := hex.EncodeToString(owner[:])
 	const delta = 33
-	publish := func(g uint64) {
-		t.Helper()
-		first, last := 2*g-1, 2*g
-		seals := make([]FloatSeal, 0, 2)
-		for _, i := range []uint64{first, last} {
-			dir := f.seal(t, owner, i, i, testTenant, points.Point{Timestamp: int64(i), Value: float64(i)})
-			seal, err := OpenFloatSeal(t.Context(), dir, owner, i, i, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			seals = append(seals, seal)
-		}
-		archive := filepath.Join(t.TempDir(), "archive")
-		view, _, err := PublishVerifiedFloatArchive(t.Context(), archive, owner, first, last, seals, []uint64{first, last}, false, nil)
-		if err := errors.Join(err, seals[0].Close(), seals[1].Close(), view.Close()); err != nil {
-			t.Fatal(err)
-		}
-		if err := f.writer.publishCatalogGeneration(t.Context(), testCatalog, archive, owner, first, last, v2part.Digest{}, false, true, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
+	publish := func(g uint64) { publishCompactReceiptGeneration(t, t.Context(), f, owner, g) }
 	for i := uint64(1); i < delta; i++ {
 		publish(i)
 	}
@@ -281,5 +262,27 @@ func TestCompactClosureReceipts(t *testing.T) {
 	}
 	if readCompactClosureReceipt(path, binding, false) != nil {
 		t.Fatal("damaged receipt accepted")
+	}
+}
+
+func publishCompactReceiptGeneration(t *testing.T, ctx context.Context, f catalogFixture, owner v2part.PartID, g uint64) {
+	t.Helper()
+	first, last := 2*g-1, 2*g
+	seals := make([]FloatSeal, 0, 2)
+	for _, i := range []uint64{first, last} {
+		dir := f.seal(t, owner, i, i, testTenant, points.Point{Timestamp: int64(i), Value: float64(i)})
+		seal, err := OpenFloatSeal(t.Context(), dir, owner, i, i, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seals = append(seals, seal)
+	}
+	archive := filepath.Join(t.TempDir(), "archive")
+	view, _, err := PublishVerifiedFloatArchive(t.Context(), archive, owner, first, last, seals, []uint64{first, last}, false, nil)
+	if err := errors.Join(err, seals[0].Close(), seals[1].Close(), view.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.writer.publishCatalogGeneration(ctx, testCatalog, archive, owner, first, last, v2part.Digest{}, false, true, nil); err != nil {
+		t.Fatal(err)
 	}
 }

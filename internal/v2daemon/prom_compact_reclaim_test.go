@@ -20,6 +20,7 @@ import (
 
 type compactReclaimTestOptions struct {
 	wrap          func(http.Handler) http.Handler
+	configure     func(*PrometheusConfig)
 	laterOffsetMS int64
 }
 
@@ -29,9 +30,14 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 	var wrap []func(http.Handler) http.Handler
 	if len(options) != 0 {
 		laterOffsetMS = options[0].laterOffsetMS
-		wrap = append(wrap, options[0].wrap)
+		if options[0].wrap != nil {
+			wrap = append(wrap, options[0].wrap)
+		}
 	}
 	objects, cfg := compactCheckpointTestConfig(t, wrap...)
+	if len(options) != 0 && options[0].configure != nil {
+		options[0].configure(&cfg)
+	}
 	predecessorSettle := 2 * time.Second
 	if sharded {
 		setShardedReclaimTestTimeouts(&cfg)

@@ -169,6 +169,11 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 			return err
 		}
 	}
+	var tags *compactWriteTags
+	if held && p.source.supportsCompactContentETags() {
+		tags = &compactWriteTags{}
+		ctx = context.WithValue(ctx, compactWriteTagsKey{}, tags)
+	}
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(cap(p.slots))
 	var dataClass types.StorageClass
@@ -197,6 +202,9 @@ func (p *S3BlockPublisher) publishCatalogGeneration(ctx context.Context, prefix,
 	}
 	if err != nil {
 		return err
+	}
+	if tags != nil {
+		tags.attach(shard, verified)
 	}
 	g.Tenants = bounds
 	entry.Generations[j] = g
