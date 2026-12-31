@@ -47,10 +47,15 @@ type Owner struct {
 	objectSuccess        *prometheus.GaugeVec
 	collectors           []prometheus.Collector
 
-	inflightRequestBytesLimit    prometheus.Gauge
-	inflightRequestBytes         atomic.Pointer[atomic.Int64]
-	inflightRequestBytesRejected prometheus.Counter
+	inflightRequestBytesLimit prometheus.Gauge
+	inflightRequestBytes      atomic.Pointer[atomic.Int64]
+	instanceRejected          *prometheus.CounterVec
 }
+
+const (
+	inflightRequestsReason     = "distributor_max_inflight_push_requests"
+	inflightRequestBytesReason = "distributor_max_inflight_push_requests_bytes"
+)
 
 var durationBuckets = []float64{.001, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30}
 
@@ -64,11 +69,10 @@ func NewOwner(reg prometheus.Registerer) (*Owner, error) {
 			Name: "prom_write_inflight_request_bytes_limit",
 			Help: "Maximum in-flight request body bytes (wire plus decompressed) shared by remote-write and OTLP. Zero disables the limit.",
 		}),
-		inflightRequestBytesRejected: prometheus.NewCounter(prometheus.CounterOpts{
-			Name:        "cortex_distributor_instance_rejected_requests_total",
-			Help:        "Requests rejected for exceeding a per-instance limit.",
-			ConstLabels: prometheus.Labels{"reason": "distributor_max_inflight_push_requests_bytes"},
-		}),
+		instanceRejected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "cortex_distributor_instance_rejected_requests_total",
+			Help: "Requests rejected for exceeding a per-instance limit.",
+		}, []string{"reason"}),
 		requestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "prom_write_request_duration_seconds",
 			Help:    "Time from public Prometheus write handler entry through its final HTTP response.",
@@ -114,7 +118,9 @@ func NewOwner(reg prometheus.Registerer) (*Owner, error) {
 		}
 		return 0
 	})
-	m.collectors = []prometheus.Collector{m.inflightRequestLimit, m.inflightRequestBytesLimit, inflightBytes, m.inflightRequestBytesRejected,
+	m.instanceRejected.WithLabelValues(inflightRequestsReason)
+	m.instanceRejected.WithLabelValues(inflightRequestBytesReason)
+	m.collectors = []prometheus.Collector{m.inflightRequestLimit, m.inflightRequestBytesLimit, inflightBytes, m.instanceRejected,
 		m.requestDuration, m.rejected, m.partial, m.journalReceipt,
 		m.visible, m.objectAttempts, m.objectFailures, m.objectSuccess}
 	for i, c := range m.collectors {
@@ -155,7 +161,13 @@ func (m *Owner) SetInflightRequestBytes(limit int64, current *atomic.Int64) {
 
 func (m *Owner) RejectInflightRequestBytes() {
 	if m != nil {
-		m.inflightRequestBytesRejected.Inc()
+		m.instanceRejected.WithLabelValues(inflightRequestBytesReason).Inc()
+	}
+}
+
+func (m *Owner) RejectInflightRequests() {
+	if m != nil {
+		m.instanceRejected.WithLabelValues(inflightRequestsReason).Inc()
 	}
 }
 

@@ -330,8 +330,10 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case rcv.requests <- struct{}{}:
 		defer func() { <-rcv.requests }()
 	default:
-		w.Header().Set("Retry-After", "1")
-		http.Error(w, "durable write unavailable", http.StatusServiceUnavailable)
+		if rw2 {
+			writeCounts{}.setHeaders(w.Header())
+		}
+		http.Error(w, rcv.inflightRequestsRejection(w, r).Error(), http.StatusInternalServerError)
 		return
 	}
 	rejectBytes := func() {
@@ -405,9 +407,7 @@ func (rcv *Receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// A decoded empty RW2 request aborts the pinned Mimir response.
 			panic(http.ErrAbortHandler)
 		}
-		w.Header().Set("X-Prometheus-Remote-Write-Samples-Written", strconv.Itoa(counts.samples))
-		w.Header().Set("X-Prometheus-Remote-Write-Histograms-Written", strconv.Itoa(counts.histograms))
-		w.Header().Set("X-Prometheus-Remote-Write-Exemplars-Written", strconv.Itoa(counts.exemplars))
+		counts.setHeaders(w.Header())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -518,6 +518,14 @@ func matchWriteToken(expected [sha256.Size]byte, values []string) bool {
 	}
 	actual := sha256.Sum256([]byte(token))
 	return subtle.ConstantTimeCompare(expected[:], actual[:]) == 1
+}
+
+var errInflightRequests = errors.New("the write request has been rejected because the distributor exceeded the allowed number of inflight push requests (err-mimir-distributor-max-inflight-push-requests). To adjust the related limit, configure -distributor.instance-limits.max-inflight-push-requests, or contact your service administrator.")
+
+func (rcv *Receiver) inflightRequestsRejection(w http.ResponseWriter, r *http.Request) error {
+	rcv.metrics.RejectInflightRequests()
+	w.Header().Set("Retry-After", retryAfter(r.Header.Get("Retry-Attempt")))
+	return errInflightRequests
 }
 
 func retryAfter(attempt string) string {

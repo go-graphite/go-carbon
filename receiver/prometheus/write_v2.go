@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
@@ -21,6 +23,12 @@ var errEmptyWriteV2 = errors.New("empty remote write v2 request")
 
 type writeCounts struct {
 	samples, histograms, exemplars int
+}
+
+func (counts writeCounts) setHeaders(headers http.Header) {
+	headers.Set("X-Prometheus-Remote-Write-Samples-Written", strconv.Itoa(counts.samples))
+	headers.Set("X-Prometheus-Remote-Write-Histograms-Written", strconv.Itoa(counts.histograms))
+	headers.Set("X-Prometheus-Remote-Write-Exemplars-Written", strconv.Itoa(counts.exemplars))
 }
 
 func decodeWriteV2(body []byte, collector *writeSeriesCollector, aux *publicprom.AuxiliaryBatch, exemplars bool) (writeCounts, error) {

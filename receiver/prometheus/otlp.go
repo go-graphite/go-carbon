@@ -160,7 +160,7 @@ func (rcv *Receiver) serveOTLP(w http.ResponseWriter, r *http.Request, settings 
 	case rcv.requests <- struct{}{}:
 		defer func() { <-rcv.requests }()
 	default:
-		unavailable()
+		writeOTLPError(w, contentType, http.StatusServiceUnavailable, codes.Internal, rcv.inflightRequestsRejection(w, r))
 		return
 	}
 

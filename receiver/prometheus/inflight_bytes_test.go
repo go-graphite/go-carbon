@@ -28,7 +28,7 @@ import (
 const (
 	inflightBytesMetric      = "prom_write_inflight_request_bytes"
 	inflightBytesLimitMetric = "prom_write_inflight_request_bytes_limit"
-	inflightBytesRejected    = "cortex_distributor_instance_rejected_requests_total"
+	instanceRejectionsMetric = "cortex_distributor_instance_rejected_requests_total"
 )
 
 func newInflightBytesReceiver(t *testing.T, opts Options, sink Sink) (*Receiver, *metrics.Registry) {
@@ -77,10 +77,14 @@ func expectInflightBytesGauge(t *testing.T, reg *metrics.Registry, name string, 
 	t.Fatalf("gauge %s missing", name)
 }
 
-func expectInflightBytesRejections(t *testing.T, reg *metrics.Registry, want int) {
+func expectInstanceRejections(t *testing.T, reg *metrics.Registry, count, bytes int) {
 	t.Helper()
-	exposition := fmt.Sprintf("# HELP %[1]s Requests rejected for exceeding a per-instance limit.\n# TYPE %[1]s counter\n%[1]s{reason=\"distributor_max_inflight_push_requests_bytes\"} %[2]d\n", inflightBytesRejected, want)
-	if err := testutil.GatherAndCompare(reg, strings.NewReader(exposition), inflightBytesRejected); err != nil {
+	exposition := fmt.Sprintf(`# HELP %[1]s Requests rejected for exceeding a per-instance limit.
+# TYPE %[1]s counter
+%[1]s{reason="distributor_max_inflight_push_requests"} %[2]d
+%[1]s{reason="distributor_max_inflight_push_requests_bytes"} %[3]d
+`, instanceRejectionsMetric, count, bytes)
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(exposition), instanceRejectionsMetric); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -111,9 +115,14 @@ func expectInflightBytesRejection(t *testing.T, w *httptest.ResponseRecorder, st
 	if w.Code != status || message != want {
 		t.Fatalf("byte rejection = %d %q, want %d %q", w.Code, message, status, want)
 	}
+	expectRetryAfter(t, w, 48, 96)
+}
+
+func expectRetryAfter(t *testing.T, w *httptest.ResponseRecorder, minRetry, maxRetry int) {
+	t.Helper()
 	retry, err := strconv.Atoi(w.Header().Get("Retry-After"))
-	if err != nil || retry < 48 || retry > 96 {
-		t.Fatalf("Retry-After = %q, want 48–96 seconds", w.Header().Get("Retry-After"))
+	if err != nil || retry < minRetry || retry > maxRetry {
+		t.Fatalf("Retry-After = %q, want %d–%d seconds", w.Header().Get("Retry-After"), minRetry, maxRetry)
 	}
 }
 
@@ -174,10 +183,11 @@ func TestWriteInflightBytesAdmission(t *testing.T) {
 	second := start()
 	expectInflightBytesGauge(t, reg, inflightBytesMetric, limit)
 	w = reject(bigWire)
-	if w.Code != http.StatusServiceUnavailable || w.Body.String() != "durable write unavailable\n" || w.Header().Get("Retry-After") != "1" {
+	if w.Code != http.StatusInternalServerError || w.Body.String() != inflightRequestsMessage+"\n" {
 		t.Fatalf("full slots returned %d %q with Retry-After %q", w.Code, w.Body, w.Header().Get("Retry-After"))
 	}
-	expectInflightBytesRejections(t, reg, 3)
+	expectRetryAfter(t, w, 48, 96)
+	expectInstanceRejections(t, reg, 1, 3)
 	release()
 	for _, done := range []<-chan *httptest.ResponseRecorder{first, second} {
 		if w := awaitInflightTest(t, done); w.Code != http.StatusOK || w.Body.Len() != 0 {
@@ -235,7 +245,7 @@ func TestWriteInflightBytesReleaseAndParity(t *testing.T) {
 					got.Code, got.Body, got.Header(), want.Code, want.Body, want.Header())
 			}
 			expectInflightBytesGauge(t, reg, inflightBytesMetric, 0)
-			expectInflightBytesRejections(t, reg, 0)
+			expectInstanceRejections(t, reg, 0, 0)
 		})
 	}
 }
@@ -329,7 +339,7 @@ func TestOTLPAndRemoteWriteShareInflightBytes(t *testing.T) {
 		})
 	}
 	expectInflightBytesGauge(t, reg, inflightBytesMetric, charge)
-	expectInflightBytesRejections(t, reg, 4)
+	expectInstanceRejections(t, reg, 0, 4)
 	release()
 	if w := awaitInflightTest(t, done); w.Code != http.StatusOK {
 		t.Fatalf("remote-write returned %d %q", w.Code, w.Body)
