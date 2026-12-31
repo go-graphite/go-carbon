@@ -472,10 +472,24 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 			cached = candidate
 		}
 	}
+	var cachedMetadata []metricMetadata
+	if cached != nil && move != nil && move.copied {
+		// Shared cache entries can outlive this snapshot. Resolve their source
+		// tokens against this scan's immutable move metadata.
+		var local [16]metricMetadata
+		cachedMetadata = slices.Grow(local[:0], len(cached.sources))[:len(cached.sources)]
+		for i, source := range cached.sources {
+			cachedMetadata[i] = move.recordMetadata(m, source.origin)
+		}
+	}
 	if cached != nil && len(cached.parts) == len(parts) {
 		for _, item := range cached.records {
 			source := cached.sources[item.source]
-			if move.recordVisible(m, source.origin, source.sequence, item.order) {
+			meta := &m.latest.meta
+			if cachedMetadata != nil {
+				meta = &cachedMetadata[item.source]
+			}
+			if meta.recordVisible(source.sequence, item.order) {
 				if err := yield(item.record(archive, source.sequence), source.origin); err != nil {
 					return err
 				}
@@ -517,7 +531,11 @@ func (s *RollupSnapshot) scanArchiveParts(ctx context.Context, name string, arch
 	if cached != nil {
 		for _, item := range cached.records {
 			source := cached.sources[item.source]
-			if move.recordVisible(m, source.origin, source.sequence, item.order) {
+			meta := &m.latest.meta
+			if cachedMetadata != nil {
+				meta = &cachedMetadata[item.source]
+			}
+			if meta.recordVisible(source.sequence, item.order) {
 				collect(item.record(archive, source.sequence), source.origin)
 			}
 		}
@@ -736,7 +754,8 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 				return nil
 			}
 		}
-		if !move.recordVisible(m, origin, seq, part.meta.Frontier.Order) {
+		meta := move.recordMetadata(m, origin)
+		if !meta.recordVisible(seq, part.meta.Frontier.Order) {
 			return nil
 		}
 		emit := func(record sealrollup.Record) error {
@@ -746,7 +765,7 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 			if record.Slot >= archiveCount || record.Order > part.meta.Frontier.Order {
 				return errors.New("invalid rollup slot/frontier")
 			}
-			if record.Slot >= first && record.Slot < last && move.recordVisible(m, origin, seq, record.Order) {
+			if record.Slot >= first && record.Slot < last && meta.recordVisible(seq, record.Order) {
 				if versions && s.hasCopied {
 					var err error
 					record, err = moveVersionRecord(record, part.part.imported)
@@ -791,7 +810,6 @@ func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *sna
 		prefix := lower[:archivePrefixLen(lower, key.ByID)]
 		summaryAllowed := len(m.latest.schema().Archives) == 1 && (part.meta.Version >= 4 || part.meta.ResetOrder == 0) && (m.latest.meta.Version >= 4 || m.latest.meta.ResetOrder == 0)
 		if move != nil && move.copied {
-			meta := move.origins[origin]
 			summaryAllowed = summaryAllowed && (meta.Version >= 4 || meta.ResetOrder == 0)
 		}
 		// A run may straddle the lower bound. Never cross metric/archive/part.
@@ -1208,15 +1226,18 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 
 // Resets are source-local counters too. A receiver reset also masks all donor
 // history, since every imported part precedes every local lifecycle event.
-func (move *snapshotMove) recordVisible(m *snapshotMetric, origin partOrigin, seq, order uint64) bool {
+func (move *snapshotMove) recordMetadata(m *snapshotMetric, origin partOrigin) metricMetadata {
 	if move == nil || !move.copied {
-		return !m.latest.meta.Expired && !m.latest.meta.beforeReset(seq, order)
+		return m.latest.meta
 	}
 	if move.origin.Class == LivePart && origin.Class == CopiedPart && m.latest.meta.ResetOrder != 0 {
-		return false
+		return metricMetadata{Expired: true}
 	}
-	meta := move.origins[origin]
-	return !meta.Expired && !meta.metricMetadata.beforeReset(seq, order)
+	return move.origins[origin].metricMetadata
+}
+
+func (meta *metricMetadata) recordVisible(seq, order uint64) bool {
+	return !meta.Expired && !meta.beforeReset(seq, order)
 }
 
 // The scan and its cache store only raw winners. The range identifies the

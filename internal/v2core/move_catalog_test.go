@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -201,7 +202,7 @@ func TestMoveRangeCacheReusesMixedOrigins(t *testing.T) {
 	}
 }
 
-func TestMoveScanFiltersExpiredOriginAcrossCache(t *testing.T) {
+func TestMoveScanChecksOriginVisibilityAcrossCache(t *testing.T) {
 	dir := t.TempDir()
 	db, err := pebble.Open(dir, &pebble.Options{})
 	if err != nil {
@@ -218,25 +219,48 @@ func TestMoveScanFiltersExpiredOriginAcrossCache(t *testing.T) {
 		t.Fatalf("mixed-origin fixture: %x", got)
 	}
 
-	for _, tt := range []struct {
+	origin := partOrigin{Class: CopiedPart, Incarnation: donor.descriptor.Source.Incarnation, Stream: donor.descriptor.Source.Stream}
+	for _, path := range []struct {
 		name  string
 		prior *RollupSnapshot
 	}{{"first", nil}, {"warm", before}} {
-		t.Run(tt.name, func(t *testing.T) {
-			after := moveIndex(t, db, tt.prior)
-			m := after.metrics["move.metric"]
-			move := after.moves[m]
-			origin := partOrigin{Class: CopiedPart, Incarnation: donor.descriptor.Source.Incarnation, Stream: donor.descriptor.Source.Stream}
-			meta, ok := move.origins[origin]
-			if !ok || !move.copied || m == before.metrics["move.metric"] {
-				t.Fatal("expected a fresh copied-history directory")
-			}
-			// Model source-local expiry before the first scan of this directory.
-			meta.Expired = true
-			move.origins[origin] = meta
+		t.Run(path.name, func(t *testing.T) {
+			for _, tt := range []struct {
+				name         string
+				setMetadata  func(*snapshotMetric, *snapshotMove)
+				donorVisible bool
+			}{
+				{"expired", func(_ *snapshotMetric, move *snapshotMove) {
+					meta := move.origins[origin]
+					meta.Expired = true
+					move.origins[origin] = meta
+				}, false},
+				{"receiver reset", func(m *snapshotMetric, _ *snapshotMove) {
+					m.latest.meta.ResetOrder = 1
+				}, false},
+				{"missing origin", func(_ *snapshotMetric, move *snapshotMove) {
+					delete(move.origins, origin)
+				}, true},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					after := moveIndex(t, db, path.prior)
+					m := after.metrics["move.metric"]
+					move := after.moves[m]
+					if _, ok := move.origins[origin]; !ok || !move.copied || m == before.metrics["move.metric"] {
+						t.Fatal("expected a fresh copied-history directory")
+					}
+					// Model metadata from the consuming directory before its first scan.
+					tt.setMetadata(m, move)
 
-			if got := moveRaw(t, after); len(got) != 1 || got[1001] != math.Float64bits(2) {
-				t.Fatalf("expired donor remained visible: %x", got)
+					got := moveRaw(t, after)
+					want := map[int64]uint64{1001: math.Float64bits(2)}
+					if tt.donorVisible {
+						want[1000] = math.Float64bits(1)
+					}
+					if !maps.Equal(got, want) {
+						t.Fatalf("visible records: got %x, want %x", got, want)
+					}
+				})
 			}
 		})
 	}
@@ -271,11 +295,14 @@ func TestMoveRecordVisibilityReset(t *testing.T) {
 		{"local sequence at reset", copied, current, live, 5, 50, false},
 		{"local sequence after reset", copied, current, live, 6, 1, true},
 		{"local reset masks donor history", copied, current, donor, 50, 50, false},
-		{"missing origin retains zero-value metadata", copied, metricMetadata{}, partOrigin{Class: CopiedPart, Stream: "absent"}, 0, 1, true},
+		{"missing origin retains zero-value metadata", copied, expired, partOrigin{Class: CopiedPart, Stream: "absent"}, 0, 1, true},
+		{"missing origin uses zero-order boundary", copied, metricMetadata{}, partOrigin{Class: CopiedPart, Stream: "absent"}, 50, 0, false},
+		{"local reset also masks missing donor", copied, current, partOrigin{Class: CopiedPart, Stream: "absent"}, 50, 50, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			m := &snapshotMetric{latest: readMetricState{meta: tt.latest}}
-			if got := tt.move.recordVisible(m, tt.origin, tt.seq, tt.order); got != tt.visible {
+			meta := tt.move.recordMetadata(m, tt.origin)
+			if got := meta.recordVisible(tt.seq, tt.order); got != tt.visible {
 				t.Fatalf("recordVisible = %t, want %t", got, tt.visible)
 			}
 		})
