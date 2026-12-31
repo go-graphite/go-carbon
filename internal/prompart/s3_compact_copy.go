@@ -5,10 +5,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"io/fs"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"golang.org/x/sync/errgroup"
 )
 
 // CompactCatalogCopy lists the exact immutable objects to copy. The caller
@@ -40,6 +49,115 @@ func (c CompactCatalogCopyReceipt) valid() bool {
 }
 
 const compactCopyHoldPrefix = "compact-copy-"
+
+// SyncCompactCatalog resumes the owner's pending copy or verifies a new
+// root. One scheduled worker uses these two attempt names. The committed
+// receipt selects the other name, even after an uncertain commit or restart.
+func (r *IntakeReclaimer) SyncCompactCatalog(ctx context.Context) error {
+	m := r.compact
+	if m == nil || m.destination == nil {
+		return ErrS3CatalogCoverage
+	}
+	source := m.publisher.catalogReadback()
+	current, err := source.committedCatalogMode(ctx, m.prefix, m.publisher.prefix, true)
+	if err != nil {
+		return err
+	}
+	state, err := source.readCatalogState(ctx, m.prefix)
+	if err != nil {
+		return err
+	}
+	proof := state.state.Compact
+	if proof == nil || !proof.Ready || proof.ReadOnly || proof.Binding != r.binding {
+		return ErrS3CatalogCoverage
+	}
+	attempt := "owner-sync-a"
+	if proof.Mirror != nil && proof.Mirror.Attempt == attempt {
+		attempt = "owner-sync-b"
+	}
+	if proof.Mirror != nil && proof.Mirror.Root == current.pointer.Root &&
+		state.state.Holds[compactCopyHoldPrefix+attempt].Kind == "" {
+		mirror, receipt, err := m.readDestinationCatalog(ctx, m.publisher.prefix, r.owner)
+		if err != nil {
+			return err
+		}
+		if proof.Mirror.matches(mirror, receipt) {
+			return nil
+		}
+	}
+	plan, err := r.BeginCompactCatalogCopy(ctx, attempt)
+	if err != nil {
+		return err
+	}
+	group, work := errgroup.WithContext(ctx)
+	group.SetLimit(cap(m.publisher.slots))
+	for _, obj := range plan.Objects {
+		if work.Err() != nil {
+			break
+		}
+		group.Go(func() error {
+			_, err := m.publisher.copyCatalogObjectTo(work, m.destination, obj.Source, obj.Destination)
+			if err != nil && !compactPreconditionFailed(err) {
+				return fmt.Errorf("copy compact catalog object %q: %w", obj.Destination, err)
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return err
+	}
+	_, err = r.CommitCompactCatalogCopy(ctx, attempt)
+	return err
+}
+
+// Probe conditional creation across the configured buckets without changing
+// a catalog key. The source probe supplies the disposable object.
+func (m *compactProofReclaimer) probeConditionalCopy(ctx context.Context, source string) (err error) {
+	token := source[strings.LastIndexByte(source, '/')+1:]
+	key := catalogRoot + m.copyPrefix + "/conditional-probe/" + token
+	out, err := m.publisher.copyCatalogObjectTo(ctx, m.destination, source, key)
+	if err != nil {
+		return fmt.Errorf("probe compact mirror CopyObject: %w", err)
+	}
+	if out.CopyObjectResult == nil || aws.ToString(out.CopyObjectResult.ETag) == "" {
+		return errors.New("compact mirror CopyObject did not report an ETag")
+	}
+	etag := out.CopyObjectResult.ETag
+	defer func() {
+		d := m.destination
+		call, cancel := context.WithTimeout(ctx, d.timeout)
+		_, deleteErr := d.client.DeleteObject(call, &s3.DeleteObjectInput{Bucket: &d.bucket, Key: &key, IfMatch: etag})
+		cancel()
+		err = errors.Join(err, deleteErr)
+		if deleteErr == nil {
+			_, headErr := headRetentionObject(ctx, d.client, d.bucket, d.timeout, key)
+			if !errors.Is(headErr, fs.ErrNotExist) {
+				err = errors.Join(err, errors.New("compact mirror copy probe did not become absent"), headErr)
+			}
+		}
+	}()
+	body, err := m.destination.get(ctx, key, 0, 0, int64(len(token)))
+	if err != nil {
+		return err
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, int64(len(token)+1)))
+	if err := closeS3Body(body, err); err != nil {
+		return err
+	}
+	if string(raw) != token {
+		return errors.New("compact mirror copy probe identity changed")
+	}
+	_, err = m.publisher.copyCatalogObjectTo(ctx, m.destination, source, key)
+	if !compactPreconditionFailed(err) {
+		return errors.Join(errors.New("compact mirror CopyObject did not enforce If-None-Match"), err)
+	}
+	return nil
+}
+
+func compactPreconditionFailed(err error) bool {
+	var response *smithyhttp.ResponseError
+	return errors.As(err, &response) && response.HTTPStatusCode() == http.StatusPreconditionFailed
+}
 
 func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt string) (CompactCatalogCopy, error) {
 	var copyPlan CompactCatalogCopy

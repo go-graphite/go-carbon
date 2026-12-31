@@ -17,8 +17,18 @@ import (
 	"go.uber.org/zap"
 )
 
+func (cfg PrometheusConfig) managedCompactReclaim() bool {
+	return cfg.CompactCatalogPrefix != "" && cfg.RemoteRetention == prompart.S3RetentionReclaim
+}
+
 // ValidateCompactCatalog is shared by check-config and store open.
 func (cfg PrometheusConfig) ValidateCompactCatalog() error {
+	if cfg.CompactExpiryWindow < 0 {
+		return errors.New("Prometheus compact-expiry-window must be non-negative")
+	}
+	if !cfg.managedCompactReclaim() && (cfg.CompactMirror != nil || cfg.CompactStock != nil || cfg.CompactExpiryWindow != 0) {
+		return errors.New("Prometheus compact-mirror, compact-stock and compact-expiry-window require compact-catalog-prefix in reclaim mode")
+	}
 	if cfg.CompactCatalogPrefix == "" {
 		if cfg.RequireManagedCompact {
 			return errors.New("managed compact enrollment requires compact-catalog-prefix")
@@ -28,8 +38,23 @@ func (cfg PrometheusConfig) ValidateCompactCatalog() error {
 	if cfg.Archive == nil || cfg.IntakeCheckpointPrefix == "" || cfg.BlockS3 == nil || cfg.JournalS3 == nil {
 		return errors.New("Prometheus compact-catalog-prefix requires local archiving and S3 intake checkpoints")
 	}
-	if cfg.RemoteRetention == prompart.S3RetentionReclaim {
-		return errors.New("Prometheus compact-catalog-prefix is incompatible with managed reclamation")
+	if err := prompart.ValidateCompactCatalogPrefix(cfg.CompactCatalogPrefix, cfg.BlockS3.CatalogPrefix); err != nil {
+		return err
+	}
+	if cfg.managedCompactReclaim() {
+		if cfg.BlockS3.CatalogPrefix != "" || cfg.RemoteRetentionWindow != 0 || cfg.reclaim != nil {
+			return errors.New("Prometheus compact reclamation is incompatible with per-seal catalog-prefix and retention-window")
+		}
+		if !cfg.RequireManagedCompact || cfg.CompactMirror == nil || cfg.CompactStock == nil {
+			return errors.New("Prometheus compact-catalog-prefix in reclaim mode requires require-managed-compact, compact-mirror and compact-stock")
+		}
+		if err := prompart.ValidateCompactReclaimMirror(cfg.BlockS3.Read, *cfg.CompactMirror); err != nil {
+			return fmt.Errorf("Prometheus compact-mirror: %w", err)
+		}
+		if err := cfg.CompactStock.Validate(); err != nil {
+			return fmt.Errorf("Prometheus compact-stock: %w", err)
+		}
+		return nil
 	}
 	if (cfg.RequireManagedCompact || cfg.reclaim != nil) &&
 		(cfg.BlockS3.CatalogPrefix != "" || cfg.RemoteRetentionWindow != 0 ||
@@ -37,7 +62,7 @@ func (cfg PrometheusConfig) ValidateCompactCatalog() error {
 				cfg.reclaim.expiryWindow < 0 || cfg.reclaim.expiryWindow > 0 && cfg.reclaim.destination == nil)) {
 		return errors.New("Prometheus compact-catalog-prefix is incompatible with reclamation outside dedicated compact proof fixtures")
 	}
-	return prompart.ValidateCompactCatalogPrefix(cfg.CompactCatalogPrefix, cfg.BlockS3.CatalogPrefix)
+	return nil
 }
 
 // The committed archive directories retain pending catalog work across

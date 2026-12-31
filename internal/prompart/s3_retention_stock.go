@@ -19,9 +19,22 @@ import (
 var ErrIntakeStockCredit = errors.New("Prometheus S3 owner has insufficient stock credit")
 
 type IntakeStockBudget struct {
-	Bytes, Keys                       uint64
-	PublicationBytes, PublicationKeys uint64
-	ReclamationBytes, ReclamationKeys uint64
+	Bytes            uint64 `toml:"bytes"`
+	Keys             uint64 `toml:"keys"`
+	PublicationBytes uint64 `toml:"publication-bytes"`
+	PublicationKeys  uint64 `toml:"publication-keys"`
+	ReclamationBytes uint64 `toml:"reclamation-bytes"`
+	ReclamationKeys  uint64 `toml:"reclamation-keys"`
+}
+
+func (b IntakeStockBudget) Validate() error {
+	if b.ReclamationKeys < 3 || b.Keys <= b.ReclamationKeys ||
+		b.PublicationKeys == 0 || b.Keys-b.ReclamationKeys <= b.PublicationKeys ||
+		b.ReclamationBytes < retentionCursorLimit+retentionMarkLimit || b.Bytes <= b.ReclamationBytes ||
+		b.PublicationBytes == 0 || b.Bytes-b.ReclamationBytes <= b.PublicationBytes {
+		return errors.New("S3 stock limits must leave positive journal credit after publication and reclamation reserves")
+	}
+	return nil
 }
 
 type stockUse uint8

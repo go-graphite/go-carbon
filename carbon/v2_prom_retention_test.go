@@ -54,6 +54,23 @@ path-style = true
 	const section = "\n[v2.prometheus.remote-retention]\nmode = "
 	const archive = "archive-interval = '10m'\n"
 	const compact = "compact-catalog-prefix = 'archive'\n"
+	const enrollment = "require-managed-compact = true\n"
+	const mirror = `[v2.prometheus.remote-retention.compact-mirror]
+bucket = "replica"
+region = "us-east-1"
+endpoint = "http://127.0.0.1:1"
+path-style = true
+catalog-prefix = "mirror-archive"
+`
+	const stock = `[v2.prometheus.remote-retention.compact-stock]
+bytes = 17179869184
+keys = 1000
+publication-bytes = 1073741824
+publication-keys = 40
+reclamation-bytes = 1073741824
+reclamation-keys = 40
+`
+	managed := common + checkpoint + archive + stores + section + "'reclaim'\n" + compact
 	for _, tc := range []struct {
 		name, body, wantError string
 		mode                  prompart.S3RetentionMode
@@ -64,7 +81,21 @@ path-style = true
 		{"compact needs archive", common + checkpoint + stores + section + "'off'\n" + compact, "requires local archiving", ""},
 		{"compact needs checkpoint", common + archive + stores + section + "'off'\n" + compact, "requires local archiving and S3 intake checkpoints", ""},
 		{"compact needs its own prefix", common + checkpoint + archive + stores + section + "'observe'\ncatalog-prefix = 'archive'\n" + compact, "must differ from catalog-prefix", ""},
-		{"compact rejects reclaim", common + checkpoint + archive + stores + section + "'reclaim'\ncatalog-prefix = 'seals'\n" + compact, "incompatible with managed reclamation", ""},
+		{"compact rejects per-seal reclaim", managed + "catalog-prefix = 'seals'\n", "incompatible with per-seal", ""},
+		{"compact rejects per-seal window", managed + "retention-window = '720h'\n", "incompatible with per-seal", ""},
+		{"compact reclaim needs enrollment", managed + mirror + stock, "requires require-managed-compact", ""},
+		{"compact reclaim needs mirror", managed + enrollment + stock, "requires require-managed-compact, compact-mirror", ""},
+		{"compact reclaim needs stock", managed + enrollment + mirror, "requires require-managed-compact, compact-mirror and compact-stock", ""},
+		{"compact reclaim rejects primary as mirror", managed + enrollment + strings.Replace(mirror, "replica", "test", 1) + stock, "independent catalog-only bucket", ""},
+		{"compact reclaim rejects incompatible S3 service", managed + enrollment + strings.Replace(mirror, "127.0.0.1:1", "127.0.0.1:2", 1) + stock, "same S3 service", ""},
+		{"compact reclaim rejects missing mirror prefix", managed + enrollment + strings.Replace(mirror, "catalog-prefix = \"mirror-archive\"\n", "", 1) + stock, "discovery prefix", ""},
+		{"compact reclaim rejects unreserved stock", managed + enrollment + mirror + strings.Replace(stock, "reclamation-keys = 40", "reclamation-keys = 0", 1), "stock limits", ""},
+		{"managed compact reclaim", managed + enrollment + mirror + stock, "", prompart.S3RetentionReclaim},
+		{"managed compact expiry", managed + enrollment + "compact-expiry-window = '720h'\n" + mirror + stock, "", prompart.S3RetentionReclaim},
+		{"compact expiry rejects negative window", managed + enrollment + "compact-expiry-window = '-1h'\n" + mirror + stock, "compact-expiry-window must be non-negative", ""},
+		{"compact expiry needs mirror and stock", managed + enrollment + "compact-expiry-window = '720h'\n", "requires require-managed-compact, compact-mirror and compact-stock", ""},
+		{"compact expiry needs reclaim mode", common + checkpoint + archive + stores + section + "'observe'\n" + compact + enrollment + "compact-expiry-window = '720h'\n", "require compact-catalog-prefix in reclaim mode", ""},
+		{"compact stock needs reclaim mode", common + checkpoint + archive + stores + section + "'off'\n" + compact + stock, "require compact-catalog-prefix in reclaim mode", ""},
 		{"compact with writer cache", common + checkpoint + archive + "writer-seal-cache-bytes = 1\n" + stores + section + "'off'\n" + compact, "", prompart.S3RetentionOff},
 		{"writer cache and archive without compact", common + checkpoint + archive + "writer-seal-cache-bytes = 1\n" + stores, "requires compact-catalog-prefix", ""},
 		{"managed compact with writer cache", common + checkpoint + archive + "writer-seal-cache-bytes = 1\n" + stores + section + "'off'\n" + compact + "require-managed-compact = true\n", "", prompart.S3RetentionOff},
@@ -101,6 +132,25 @@ path-style = true
 			}
 			if mode := cfg.V2.Prometheus.RemoteRetention.mode(); mode != tc.mode {
 				t.Fatalf("retention mode = %q, want %q", mode, tc.mode)
+			}
+			publication := cfg.V2.promPublicationConfig()
+			switch tc.name {
+			case "managed compact reclaim", "managed compact expiry":
+				if publication.CompactMirror.Bucket != "replica" || publication.CompactMirror.CatalogPrefix != "mirror-archive" ||
+					publication.CompactStock.Keys != 1000 {
+					t.Fatalf("compact mirror or stock settings were not mapped: %+v", publication)
+				}
+				wantHours := float64(0)
+				if tc.name == "managed compact expiry" {
+					wantHours = 720
+				}
+				if publication.CompactExpiryWindow.Hours() != wantHours {
+					t.Fatalf("compact expiry window = %v, want %g hours", publication.CompactExpiryWindow, wantHours)
+				}
+			default:
+				if publication.CompactMirror != nil || publication.CompactStock != nil || publication.CompactExpiryWindow != 0 {
+					t.Fatalf("unexpected managed compact reclamation settings: %+v", publication)
+				}
 			}
 		})
 	}

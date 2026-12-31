@@ -21,7 +21,8 @@ func (cfg PrometheusConfig) ValidateWriterSealCache() error {
 	if cfg.WriterSealCacheBytes == 0 {
 		return nil
 	}
-	if cfg.IntakeCheckpointPrefix == "" || cfg.RemoteRetention.Enabled() || cfg.reclaim != nil && cfg.CompactCatalogPrefix == "" {
+	if cfg.IntakeCheckpointPrefix == "" || cfg.RemoteRetention.Enabled() && !cfg.managedCompactReclaim() ||
+		cfg.reclaim != nil && cfg.CompactCatalogPrefix == "" {
 		return errors.New("Prometheus writer-seal-cache-bytes requires S3 intake checkpoints and supports reclamation only through managed compact enrollment")
 	}
 	if cfg.Archive != nil && cfg.CompactCatalogPrefix == "" {

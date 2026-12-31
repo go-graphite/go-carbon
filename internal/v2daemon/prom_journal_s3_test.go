@@ -53,6 +53,8 @@ type journalObjectTestServer struct {
 	deleteKeys         []string
 	serverTime         time.Time
 	versioning         string
+	objectLock         bool
+	lifecycle          bool
 }
 
 // Snapshot only the object map. Fault cases clone any body they mutate.
@@ -98,10 +100,18 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Query().Has("object-lock") {
+		if s.objectLock {
+			fmt.Fprint(w, "<ObjectLockConfiguration><ObjectLockEnabled>Enabled</ObjectLockEnabled></ObjectLockConfiguration>")
+			return
+		}
 		journalObjectError(w, 404, "ObjectLockConfigurationNotFoundError")
 		return
 	}
 	if r.Method == http.MethodGet && r.URL.Query().Has("lifecycle") {
+		if s.lifecycle {
+			fmt.Fprint(w, "<LifecycleConfiguration><Rule><ID>retain</ID><Status>Enabled</Status><Expiration><Days>1</Days></Expiration></Rule></LifecycleConfiguration>")
+			return
+		}
 		journalObjectError(w, 404, "NoSuchLifecycleConfiguration")
 		return
 	}
