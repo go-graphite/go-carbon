@@ -8,20 +8,17 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prom/selectmem"
 	"github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/labels"
+	"github.com/prometheus/prometheus/prompb"
 )
 
 // Reserve scratch before validation or committing a streaming HTTP response.
-// The wire writers reuse their largest frame and scalar columns. XOR also
-// builds a separate representation of the entire result before validation.
-func reserveSelectEncoding(ctx context.Context, rows []prom.SelectSeries, chunks []prom.SelectChunkSeries, xor, wire bool, compressionBytes int64) error {
+// The wire writers reuse their largest frame and scalar columns.
+func reserveSelectEncoding(ctx context.Context, rows []prom.SelectSeries, chunks []prom.SelectChunkSeries, wire bool, compressionBytes int64) error {
 	lease := selectmem.From(ctx)
 	if lease == nil {
 		return nil
 	}
-	var frame, xorBytes int64
-	if xor {
-		xorBytes = int64(len(rows)) * int64(unsafe.Sizeof(prom.SelectSeries{}))
-	}
+	var frame int64
 	for _, row := range rows {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -29,12 +26,6 @@ func reserveSelectEncoding(ctx context.Context, rows []prom.SelectSeries, chunks
 		n, err := selectFrameBytes(ctx, row)
 		if err != nil {
 			return err
-		}
-		if xor {
-			// A temporary chunk plus the growing output and its old backing
-			// array coexist as the next chunk is appended.
-			xorBytes += 48 * int64(len(row.Samples))
-			n += 24 * int64(len(row.Samples))
 		}
 		frame = max(frame, n)
 	}
@@ -48,7 +39,31 @@ func reserveSelectEncoding(ctx context.Context, rows []prom.SelectSeries, chunks
 	if wire {
 		scratch += 64 << 10
 	}
-	return lease.Charge(ctx, scratch+xorBytes+compressionBytes)
+	return lease.Charge(ctx, scratch+compressionBytes)
+}
+
+// These charges cover storage exclusively owned by a completed history row.
+// Shared backing and already-retired read scratch stay charged until Close.
+func selectSampleRowBytes(row prom.SelectSeries) int64 {
+	return 2*int64(row.Labels.ByteSize()) + 64 + int64(cap(row.XORChunks)) +
+		int64(len(row.Samples))*int64(unsafe.Sizeof(prom.SelectSample{})) +
+		4*int64(cap(row.RangeOrder))
+}
+
+func selectChunkRowBytes(row prom.SelectChunkSeries) int64 {
+	n := 2*int64(row.Labels.ByteSize()) + 64 + int64(cap(row.Chunks))*int64(unsafe.Sizeof(prompb.Chunk{}))
+	for _, chunk := range row.Chunks {
+		n += int64(len(chunk.Data))
+	}
+	return n
+}
+
+func selectXORResponseBytes(rows []prom.SelectSeries) int64 {
+	n := int64(cap(rows)) * int64(unsafe.Sizeof(prom.SelectSeries{}))
+	for _, row := range rows {
+		n += selectSampleRowBytes(row)
+	}
+	return n
 }
 
 func selectChunkFrameBytes(row prom.SelectChunkSeries) int64 {

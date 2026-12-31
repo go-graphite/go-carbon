@@ -20,7 +20,7 @@ const SelectContentType = "application/x-carbon-prometheus-protobuf"
 const (
 	selectVersion          = 1
 	selectHistogramVersion = 3
-	selectXORVersion       = 5
+	SelectXORVersion       = 5
 )
 
 // MaxSelectFrame is the largest supported series payload.
@@ -333,7 +333,7 @@ func ValidateSelectEncoding(ctx context.Context, series []SelectSeries, histogra
 			size += protowire.SizeTag(8) + protowire.SizeBytes(rangeOrderSize(row.RangeOrder))
 		}
 		if len(row.XORChunks) != 0 {
-			version = selectXORVersion
+			version = SelectXORVersion
 			if len(row.XORChunks) > MaxSelectFrame || size+protowire.SizeTag(6)+protowire.SizeBytes(len(row.XORChunks)) > MaxSelectFrame {
 				return 0, ErrSelectFrameSize
 			}
@@ -404,18 +404,28 @@ func WriteSelectResponse(ctx context.Context, dst io.Writer, series []SelectSeri
 
 // WriteSelectEncoding streams the representation selected by ValidateSelectEncoding.
 func WriteSelectEncoding(ctx context.Context, dst io.Writer, series []SelectSeries, version byte) error {
+	return WriteSelectEncodingAndRelease(ctx, dst, series, version, nil)
+}
+
+// WriteSelectEncodingAndRelease releases each owned row as soon as the encoder
+// and writer have consumed it. The caller supplies the row's accounting.
+func WriteSelectEncodingAndRelease(ctx context.Context, dst io.Writer, series []SelectSeries, version byte, release func(SelectSeries)) error {
 	w := bufio.NewWriterSize(dst, 64<<10)
 	if _, err := w.Write([]byte{0x08, version}); err != nil {
 		return err
 	}
 	var encoder SelectFrameEncoder
-	for _, row := range series {
+	for i, row := range series {
 		if err := encoder.Write(ctx, w, row); err != nil {
 			return err
 		}
+		if release != nil {
+			series[i] = SelectSeries{}
+			release(row)
+		}
 	}
-	if version == selectXORVersion {
-		if _, err := w.Write([]byte{0x20, 1}); err != nil {
+	if version == SelectXORVersion {
+		if err := FinishSelectChunkEncoding(w); err != nil {
 			return err
 		}
 	}
@@ -509,14 +519,24 @@ func ValidateSelectChunkEncoding(ctx context.Context, rows []publicprom.SelectCh
 // WriteSelectChunkEncoding writes the v6 header, one ChunkedSeries protobuf
 // per frame, and the required end marker.
 func WriteSelectChunkEncoding(ctx context.Context, dst io.Writer, rows []publicprom.SelectChunkSeries) error {
+	return WriteSelectChunkEncodingAndRelease(ctx, dst, rows, nil)
+}
+
+// WriteSelectChunkEncodingAndRelease releases each owned chunk row after
+// the encoder and writer have consumed it.
+func WriteSelectChunkEncodingAndRelease(ctx context.Context, dst io.Writer, rows []publicprom.SelectChunkSeries, release func(publicprom.SelectChunkSeries)) error {
 	w := bufio.NewWriterSize(dst, 64<<10)
 	if _, err := w.Write([]byte{0x08, publicprom.SelectSourceChunksVersion}); err != nil {
 		return err
 	}
 	var encoder SelectChunkFrameEncoder
-	for _, series := range rows {
-		if err := encoder.Write(ctx, w, series); err != nil {
+	for i, row := range rows {
+		if err := encoder.Write(ctx, w, row); err != nil {
 			return err
+		}
+		if release != nil {
+			rows[i] = publicprom.SelectChunkSeries{}
+			release(row)
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -561,7 +581,7 @@ func (e *SelectChunkFrameEncoder) Write(ctx context.Context, w io.Writer, series
 	return err
 }
 
-// FinishSelectChunkEncoding writes the required v6 end marker.
+// FinishSelectChunkEncoding writes the required v5 or v6 end marker.
 func FinishSelectChunkEncoding(w io.Writer) error {
 	_, err := w.Write([]byte{0x20, 1})
 	return err

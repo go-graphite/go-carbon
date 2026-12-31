@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -75,10 +76,30 @@ func TestPromHistoryStreamWireParity(t *testing.T) {
 			want, got := httptest.NewRecorder(), httptest.NewRecorder()
 			legacy.ServeHTTP(want, windowSelectRequest(ctx, req, headers))
 			stream.ServeHTTP(got, windowSelectRequest(ctx, req, headers))
+			size := got.Header().Get(promSelectDecodedBytesHeader)
+			var wantSize string
+			if tc.code == http.StatusOK {
+				wantSize = strconv.Itoa(got.Body.Len())
+			}
+			if size != wantSize {
+				t.Fatalf("prepared size %q, want %q", size, wantSize)
+			}
+			got.Header().Del(promSelectDecodedBytesHeader)
 			if got.Code != tc.code || got.Code != want.Code ||
 				!bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) || !reflect.DeepEqual(got.Header(), want.Header()) {
 				t.Fatalf("Select differs: got %d %v %x, want %d %v %x",
 					got.Code, got.Header(), got.Body.Bytes(), want.Code, want.Header(), want.Body.Bytes())
+			}
+			if tc.histograms {
+				headers.Set(prom.SelectChunksHeader, prom.SelectXORSourceSeriesMode)
+				headers.Set(prom.SelectMetadataHeader, "chunks")
+				fallback := httptest.NewRecorder()
+				stream.ServeHTTP(fallback, windowSelectRequest(ctx, req, headers))
+				if fallback.Code != want.Code || !bytes.Equal(fallback.Body.Bytes(), want.Body.Bytes()) ||
+					fallback.Header().Get(prom.SelectChunksHeader) != "" ||
+					fallback.Header().Get(promSelectDecodedBytesHeader) != strconv.Itoa(fallback.Body.Len()) {
+					t.Fatalf("XOR histogram fallback differs: %d %v %x", fallback.Code, fallback.Header(), fallback.Body.Bytes())
+				}
 			}
 		})
 	}
@@ -105,9 +126,9 @@ func TestPromHistoryStreamBorrowedRows(t *testing.T) {
 		}
 		var want, got bytes.Buffer
 		selectMust(t, promwire.WriteSelectResponse(t.Context(), &want, packed))
-		spool, _, _, err := spoolHistorySelect(t.Context(), history, req, promwire.QueryLimits{}, 0, false, false, 0)
+		spool, _, _, err := spoolHistorySelect(t.Context(), history, req, promwire.QueryLimits{}, 0, false, "", 0)
 		selectMust(t, err)
-		selectMust(t, spool.writeResponse(t.Context(), &got))
+		selectMust(t, spool.writeResponse(t.Context(), &got, nil))
 		spool.close()
 		if !bytes.Equal(want.Bytes(), got.Bytes()) {
 			t.Fatalf("packed and streamed differ: %d vs %d bytes for %+v", want.Len(), got.Len(), req)
@@ -214,13 +235,15 @@ func TestPromHistoryStreamSpoolUnavailable(t *testing.T) {
 		return out
 	}
 	want := fetch()
-	if want.Code != http.StatusOK || want.Body.Len() <= selectBatchBytes {
+	if want.Code != http.StatusOK || want.Body.Len() <= selectBatchBytes ||
+		want.Header().Get(promSelectDecodedBytesHeader) != strconv.Itoa(want.Body.Len()) {
 		t.Fatalf("fixture did not exceed the batch: status %d, bytes %d", want.Code, want.Body.Len())
 	}
 
 	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
 	got := fetch()
-	if got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) {
+	if got.Code != want.Code || !bytes.Equal(got.Body.Bytes(), want.Body.Bytes()) ||
+		got.Header().Get(promSelectDecodedBytesHeader) != "" {
 		t.Fatalf("spool failure: status %d/%d, bytes %d/%d", got.Code, want.Code, got.Body.Len(), want.Body.Len())
 	}
 }
