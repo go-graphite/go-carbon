@@ -1,6 +1,7 @@
 package v2read
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -19,7 +20,7 @@ func TestRawArchiveStreamWrapped(t *testing.T) {
 	const first, last = points - width, width
 	const payloadNaN = 0x7ff8000000000042
 	const negZero = 1 << 63
-	for _, variant := range []string{"unique", "overlap"} {
+	for _, variant := range []string{"unique", "overlap", "cached low interval"} {
 		t.Run(variant, func(t *testing.T) {
 			policy := v2core.RollupPolicy{Name: "raw.metric", Group: "test", Config: sealrollup.Config{
 				Method: sealrollup.Sum, XFilesFactor: 1,
@@ -98,16 +99,32 @@ func TestRawArchiveStreamWrapped(t *testing.T) {
 			}
 
 			view = newView()
+			if variant == "cached low interval" {
+				err = view.ScanArchiveSamples(t.Context(), name, 0, 0, last, func(Sample) error { return nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			source := &sealedSource{metric: &metricState{sealed: view, name: name, policy: policy, meta: v2core.RollupMetadata{ID: 7}}}
-			s, err := testRender(t, source, []Archive{{1, points}, {2, points}}, first-1, points+last-1, points+last-1, 2*width*32)
+			s, workspace, err := render(t.Context(), testMetric([]Archive{{1, points}, {2, points}}), source, first-1, points+last-1, points+last-1, 2*width*32)
+			if workspace != nil {
+				defer releaseRenderWorkspace(workspace)
+			}
 			if err != nil || s == nil {
 				t.Fatalf("render: %v", err)
+			}
+			wantTouched := []uint32{width - 2, width - 1, width, width + 1, width + 3}
+			gotTouched := slices.Clone(workspace.touched)
+			slices.Sort(gotTouched)
+			if !slices.Equal(gotTouched, wantTouched) {
+				t.Fatalf("touched slots = %v, want %v", gotTouched, wantTouched)
 			}
 			wantZero := uint64(payloadNaN)
 			if variant == "overlap" {
 				wantZero = math.Float64bits(math.NaN())
 			}
-			if !s.Occupied[width] || math.Float64bits(s.Values[width]) != wantZero ||
+			if !s.Occupied[width-2] || !s.Occupied[width-1] ||
+				!s.Occupied[width] || math.Float64bits(s.Values[width]) != wantZero ||
 				!s.Occupied[width+1] || !math.IsNaN(s.Values[width+1]) ||
 				s.Occupied[width+2] || !math.IsNaN(s.Values[width+2]) ||
 				!s.Occupied[width+3] || math.Float64bits(s.Values[width+3]) != negZero {
@@ -119,6 +136,84 @@ func TestRawArchiveStreamWrapped(t *testing.T) {
 			})
 			if !ok || math.Float64frombits(bucket.Bits) != 12 {
 				t.Fatalf("bucket across parts = %+v, present %t, want 12", bucket, ok)
+			}
+		})
+	}
+}
+
+func TestRawArchiveStreamRowGroups(t *testing.T) {
+	const groupRows = 64
+	const rowsPerRun = 2*groupRows + 1
+	const points = v2core.RawArchiveStreamMinSlots
+	const frontier = 256
+	const cut = groupRows + 11
+	policy := v2core.RollupPolicy{Name: "raw.groups", Group: "test", Config: sealrollup.Config{
+		Method:   sealrollup.Last,
+		Archives: []sealrollup.Archive{{Step: 1, Count: points}},
+	}}
+	for _, tt := range []struct {
+		name        string
+		cancelAfter int
+		reset       uint64
+		badFrontier bool
+		wantWrites  int
+		wantError   string
+	}{
+		{name: "cross two boundaries", wantWrites: rowsPerRun},
+		{name: "cancel inside group", cancelAfter: 5, wantWrites: groupRows, wantError: context.Canceled.Error()},
+		{name: "cancel in final group", cancelAfter: rowsPerRun, wantWrites: rowsPerRun, wantError: context.Canceled.Error()},
+		{name: "reset cuts group", reset: cut, wantWrites: rowsPerRun - cut},
+		{name: "frontier cuts group", badFrontier: true, wantWrites: cut, wantError: "invalid rollup slot/frontier"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rows := make([]sealrollup.Record, rowsPerRun)
+			for i := range rows {
+				slot := int64(i + 1)
+				rows[i] = sealrollup.Record{Delta: sealrollup.Delta{
+					Slot: slot, Order: uint64(slot), Sample: Sample{Time: slot, Bits: uint64(slot)},
+				}}
+			}
+			if tt.badFrontier {
+				rows[cut].Order = frontier + 1
+			}
+			db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			putRawStreamPart(t, db, policy, 1, frontier, tt.reset, rows)
+			pin := db.NewSnapshot()
+			defer pin.Close()
+			view, err := v2core.NewRollupSnapshot(t.Context(), pin, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			writes := 0
+			err = view.ScanRawArchiveRender(ctx, string(policy.Name), 0, points, false, func(Sample) error {
+				t.Fatal("first-use range retained an array")
+				return nil
+			}, func(slot, stamp int64, bits uint64) bool {
+				writes++
+				wantSlot := int64(tt.reset) + int64(writes)
+				if slot != wantSlot || stamp != wantSlot || bits != uint64(wantSlot) {
+					t.Fatalf("write %d got (%d, %d, %#x), want slot, stamp and bits %d", writes, slot, stamp, bits, wantSlot)
+				}
+				if writes == tt.cancelAfter {
+					cancel()
+				}
+				return true
+			})
+			if tt.wantError == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || err.Error() != tt.wantError {
+				t.Fatalf("scan error = %v, want %q", err, tt.wantError)
+			}
+			if writes != tt.wantWrites {
+				t.Fatalf("got %d writes, want %d", writes, tt.wantWrites)
 			}
 		})
 	}

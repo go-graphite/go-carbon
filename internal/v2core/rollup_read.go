@@ -68,6 +68,7 @@ const rollupReadCacheEntries = 64
 
 // RawArchiveStreamMinSlots keeps small raw ranges on the ordinary cache path.
 const RawArchiveStreamMinSlots = 2 * v2part.MaxDenseSlots
+const rawArchiveRowGroup = 64
 
 var rawArchiveStreamSeed = maphash.MakeSeed()
 
@@ -564,13 +565,7 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 	var cached *archiveResult
 	partList := s.metricParts(name, m)
 	if stream {
-		visit := func(record sealrollup.Record, _ partOrigin) error {
-			if !write(record.Slot, record.Sample.Time, record.Sample.Bits) {
-				return ErrRawArchiveReplay
-			}
-			return nil
-		}
-		if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, nil, nil, wrap, nil, visit); err != nil {
+		if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, nil, nil, wrap, nil, nil, write); err != nil {
 			return err
 		}
 		return ctx.Err()
@@ -691,7 +686,7 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 	if cached != nil {
 		skip = func(part *readPartMetric) bool { _, ok := cached.parts[part.part.id]; return ok }
 	}
-	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, wrap, &collector, nil); err != nil {
+	if err := s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, false, skip, finishRun, wrap, &collector, nil, nil); err != nil {
 		return err
 	}
 	finishRun()
@@ -800,7 +795,7 @@ func (s *RollupSnapshot) scanArchiveRows(ctx context.Context, name string, archi
 // order: each slot's per-slot winner per part, or with versions every stored
 // version (kinds and Upto included).
 func (s *RollupSnapshot) eachPartRecord(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, visit func(sealrollup.Record, partOrigin) error) error {
-	return s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, versions, skip, nil, nil, nil, visit)
+	return s.eachPartRecordRuns(ctx, name, m, partList, archive, first, last, versions, skip, nil, nil, nil, visit, nil)
 }
 
 // copiedCoverageMisses projects the part's inclusive event-time coverage onto
@@ -822,7 +817,7 @@ func copiedCoverageMisses(c *v2part.Coverage, a sealrollup.Archive, first, last 
 	return hi < first && lo >= last
 }
 
-func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, collect *archiveCandidates, visit func(sealrollup.Record, partOrigin) error) error {
+func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m *snapshotMetric, partList []*readPartMetric, archive int, first, last int64, versions bool, skip func(*readPartMetric) bool, beginRun func(), wrap *archiveWrapRead, collect *archiveCandidates, visit func(sealrollup.Record, partOrigin) error, write func(slot, stamp int64, bits uint64) bool) error {
 	retention := m.latest.schema().Archives[archive]
 	archiveCount := retention.Count
 	move := s.moves[m]
@@ -945,6 +940,31 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 		}
 		source := archiveSource{origin, seq}
 		emit := func(rows []sealrollup.Record) error {
+			if write != nil {
+				frontier := part.meta.Frontier.Order
+				// Check cancellation between groups of decoded rows, including
+				// groups that emit nothing after the visibility checks.
+				for start := 0; start < len(rows); start += rawArchiveRowGroup {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+					group := rows[start:min(start+rawArchiveRowGroup, len(rows))]
+					for i := range group {
+						row := &group[i]
+						slot, order := row.Slot, row.Order
+						if slot >= archiveCount || order > frontier {
+							return errors.New("invalid rollup slot/frontier")
+						}
+						if slot < first || slot >= last || !meta.recordVisible(seq, order) {
+							continue
+						}
+						if !write(slot, row.Sample.Time, row.Sample.Bits) {
+							return ErrRawArchiveReplay
+						}
+					}
+				}
+				return nil
+			}
 			var dst []slotCandidate
 			var sourceIndex, written int
 			for i := range rows {

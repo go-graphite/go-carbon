@@ -352,7 +352,7 @@ func TestArchiveSampleScanContracts(t *testing.T) {
 				storage := slices.Repeat([]slotCandidate{stale}, tc.reserved+1)
 				older := archiveSource{sequence: 99}
 				candidates := archiveCandidates{rows: storage[:1], sources: []archiveSource{older}}
-				checkError(view.eachPartRecordRuns(ctx, name, m, parts, 0, first, last, false, nil, nil, nil, &candidates, nil))
+				checkError(view.eachPartRecordRuns(ctx, name, m, parts, 0, first, last, false, nil, nil, nil, &candidates, nil, nil))
 				if len(candidates.rows) != 1+len(visited) {
 					t.Fatalf("published %d new candidates, want %d", len(candidates.rows)-1, len(visited))
 				}
