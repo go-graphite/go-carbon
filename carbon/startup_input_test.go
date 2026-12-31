@@ -732,7 +732,8 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			}
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestStartupInputCrashProcess$")
 			cmd.Env = append(os.Environ(), "HANDOFF_CRASH_STAGE="+stage, "HANDOFF_CRASH_STAMP="+strconv.FormatInt(stamp, 10), "HANDOFF_CRASH_TAIL="+tail, "HANDOFF_CRASH_CONFIG="+path,
-				"HANDOFF_CRASH_INDEX="+filepath.Join(cfg.Dump.Path, manifest.Index.Name))
+				"HANDOFF_CRASH_INDEX="+filepath.Join(cfg.Dump.Path, manifest.Index.Name),
+				"GOMAXPROCS="+strconv.Itoa(cfg.Common.MaxCPU))
 			runCrash := func() error {
 				out, err := cmd.CombinedOutput()
 				var processExit *exec.ExitError
@@ -794,6 +795,8 @@ func testStartupInputCrashArchivesMatchUninterrupted(t *testing.T) {
 			if err := actual.ParseConfig(); err != nil {
 				t.Fatal(err)
 			}
+			// Recovery runs alongside other tests in this process.
+			actual.Config.Common.MaxCPU = testAppCPUs
 			if err := actual.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -832,6 +835,9 @@ func cloneStartupCrashSeed(t *testing.T, seed *Config, stage string) (string, *C
 		t.Fatal(err)
 	}
 	cfg := *seed
+	// Each crash subprocess has only a few points to write. Apply the
+	// same scheduler cap as the isolated storage test processes.
+	cfg.Common.MaxCPU = min(testAppCPUs, 2)
 	cfg.Whisper.StoreDir = filepath.Join(state, filepath.Base(cfg.Whisper.StoreDir))
 	cfg.Whisper.StoreMigrationControlFile = filepath.Join(root, filepath.Base(cfg.Whisper.StoreMigrationControlFile))
 	cfg.Carbonserver.FileListCache = filepath.Join(state, filepath.Base(cfg.Carbonserver.FileListCache))
