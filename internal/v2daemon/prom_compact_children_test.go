@@ -19,8 +19,7 @@ import (
 
 func TestPrometheusCompactChildRetirement(t *testing.T) {
 	ctx := t.Context()
-	source, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{laterOffsetMS: 21})
-	mirror, _ := compactLooseMirror(t, source, &cfg)
+	source, mirror, cfg := compactReclaimMirrorFixture(t, 21)
 	cfg.CompactCascade = true
 	p := openJournalTestStore(t, cfg)
 	defer func() { require(t, p.Close()) }()

@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,32 +23,12 @@ import (
 
 func compactDriverFixture(t *testing.T) (source, mirror *journalObjectTestServer, fixture, public PrometheusConfig) {
 	t.Helper()
-	var destination atomic.Pointer[journalObjectTestServer]
-	wrapMirror := func(primary http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/mirror" && !strings.HasPrefix(r.URL.Path, "/mirror/") {
-				primary.ServeHTTP(w, r)
-				return
-			}
-			replica := destination.Load()
-			r.URL.Path = "/archive" + strings.TrimPrefix(r.URL.Path, "/mirror")
-			replica.ServeHTTP(w, r)
-		})
-	}
-	source, fixture, _ = compactReclaimFixture(t, 2, false, compactReclaimTestOptions{
-		wrap: wrapMirror, laterOffsetMS: compactExpiryLiveMS,
-	})
-	mirror = cloneCompactLooseMirror(source)
-	destination.Store(mirror)
-	read := fixture.BlockS3.Read
-	read.Bucket, read.BlockUploadsPrefix, read.CatalogPrefix = "mirror", "", "mirror-compact"
-	read.RequireManagedCompact = true
-	fixture.reclaim.destination = &read
+	source, mirror, fixture = compactReclaimMirrorFixture(t, compactExpiryLiveMS)
 
 	public = fixture
 	public.RemoteRetention = prompart.S3RetentionReclaim
 	public.RequireManagedCompact = true
-	public.CompactMirror, public.CompactStock = &read, &fixture.reclaim.budget
+	public.CompactMirror, public.CompactStock = fixture.reclaim.destination, &fixture.reclaim.budget
 	public.reclaim = nil
 	return source, mirror, fixture, public
 }

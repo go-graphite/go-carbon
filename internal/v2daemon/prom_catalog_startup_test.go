@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -26,15 +27,25 @@ func installStartupCatalogFence(t *testing.T, objects *journalObjectTestServer, 
 
 func TestPrometheusCatalogFenceStartup(t *testing.T) {
 	t.Parallel()
+	source, seed, _ := compactReclaimFixture(t, 2, false)
+	baseline := seed
+	baseline.reclaim = nil
+	baseline.CompactCatalogPrefix = ""
+	p := openJournalTestStore(t, baseline)
+	want := retirementReplies(t, p.Reader())
+	require(t, p.Close())
+	snapshot, now := source.snapshot(), source.retentionTime()
+
 	for _, name := range []string{"primary", "mirror", "beyond-bound", "fenced-again", "stop"} {
 		t.Run(name, func(t *testing.T) {
-			source, cfg, _ := compactReclaimFixture(t, 2, false)
-			baseline := cfg
-			baseline.reclaim = nil
-			baseline.CompactCatalogPrefix = ""
-			p := openJournalTestStore(t, baseline)
-			want := retirementReplies(t, p.Reader())
-			require(t, p.Close())
+			// Restore the bucket and clock for each cold start. Keep the
+			// endpoint because the checkpoint scope includes its address.
+			source.mu.Lock()
+			source.objects, source.serverTime = maps.Clone(snapshot), now
+			source.mu.Unlock()
+			cfg := seed
+			journal, blocks, reclaim := *seed.JournalS3, *seed.BlockS3, *seed.reclaim
+			cfg.JournalS3, cfg.BlockS3, cfg.reclaim = &journal, &blocks, &reclaim
 
 			const requestTimeout = 5 * time.Second
 			const remaining = 8 * time.Second
