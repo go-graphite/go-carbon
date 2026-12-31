@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -127,6 +128,7 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 		if err != nil {
 			return fmt.Errorf("read full checkpoint through %d: %w", floor, err)
 		}
+		p.fullCheckpoint = &full
 		if !frontier.Base.Compact && frontier.Base.Catalog != (prompart.IntakeCatalogAnchor{}) {
 			outbox := p.blockPublication
 			if outbox.catalog == nil {
@@ -146,7 +148,6 @@ func (p *PrometheusStore) restoreIntakeCheckpoint(ctx context.Context, requireEx
 				return err
 			}
 		}
-		p.fullCheckpoint = &full
 	}
 	catalog := p.archive.compact
 	if frontier.Base.Compact && catalog == nil {
@@ -414,7 +415,7 @@ func (p *PrometheusStore) installIntakeCheckpoint(last uint64, raw []byte) error
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	if err := installVerifiedCheckpoint(filepath.Join(dir, promCheckpointName), raw); err != nil {
+	if err := installVerifiedCheckpoint(filepath.Join(dir, promCheckpointName), bytes.NewReader(raw)); err != nil {
 		return err
 	}
 	return syncPrometheusDir(p.checkpoints)
@@ -422,14 +423,21 @@ func (p *PrometheusStore) installIntakeCheckpoint(last uint64, raw []byte) error
 
 const promFullCheckpointName = "full-base"
 
-func installVerifiedCheckpoint(path string, chunks ...[]byte) error {
+func installVerifiedCheckpoint(path string, raw io.Reader) error {
+	return writeVerifiedCheckpoint(path, func(dst io.Writer) error {
+		_, err := io.Copy(dst, raw)
+		return err
+	})
+}
+
+func writeVerifiedCheckpoint(path string, write func(io.Writer) error) error {
 	temp := path + ".tmp"
 	f, err := os.OpenFile(temp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
 	if err != nil {
 		return err
 	}
 	defer os.Remove(temp)
-	if err = writePromCheckpointChunks(f, chunks); err == nil {
+	if err = write(f); err == nil {
 		err = filesync.File(f)
 	}
 	if err = errors.Join(err, f.Close()); err != nil {

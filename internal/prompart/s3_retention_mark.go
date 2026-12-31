@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"slices"
@@ -253,7 +254,7 @@ func (r *IntakeReclaimer) retiredBy(p intakeDeletePlan, ref intakeDeleteKey) boo
 // Stage records bounded, exact-key drafts before the owner can publish the
 // rebase. No draft grants deletion. A mark becomes active only once a verified
 // current root covers the replacement and S3 has timestamped the activation.
-func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase, seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte) error {
+func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase, seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous *io.SectionReader) error {
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()
 	if r.compact != nil {
@@ -336,20 +337,19 @@ func (r *IntakeReclaimer) Stage(ctx context.Context, before IntakeCheckpointFron
 		}
 	}
 	if before.Base.Valid() {
-		if sha256.Sum256(previous) != before.Base.Digest {
-			return errors.New("S3 retirement proof lacks the previous full checkpoint")
-		}
 		key := intakeBaseKey(r.checkpoint, before.Owner, before.Base)
 		if err := r.addRetiredKey(ctx, key, add); err != nil {
 			return err
 		}
-		if len(previous) > intakeBaseShardBytes {
-			for offset := 0; offset < len(previous); offset += intakeBaseShardBytes {
-				shard := previous[offset:min(len(previous), offset+intakeBaseShardBytes)]
-				if err := r.addRetiredKey(ctx, intakeBaseShardKey(key, offset/intakeBaseShardBytes, sha256.Sum256(shard)), add); err != nil {
-					return err
+		if err := walkIntakeBaseObjects(ctx, key, before.Base, previous,
+			func(name string, _ []byte, _ v2part.Digest) error {
+				if name == key {
+					return nil
 				}
-			}
+				return r.addRetiredKey(ctx, name, add)
+			},
+		); err != nil {
+			return err
 		}
 	}
 	return flush()
@@ -405,7 +405,7 @@ func (r *IntakeReclaimer) encodePlan(plan intakeDeletePlan) (string, []byte, err
 // StageCompact records the same recovery cohort as Stage, including exact
 // loose closures when a verified archive proof is available.
 func (r *IntakeReclaimer) StageCompact(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase,
-	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte, archivePath func(uint64) string,
+	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous *io.SectionReader, archivePath func(uint64) string,
 ) error {
 	r.sweepMu.Lock()
 	defer r.sweepMu.Unlock()

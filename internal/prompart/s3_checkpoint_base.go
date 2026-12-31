@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
@@ -14,6 +16,9 @@ const (
 	intakeBaseManifestMagic  = "GCPSFBM1"
 	intakeBaseManifestHeader = len(intakeBaseManifestMagic) + 8
 	intakeBaseShardBytes     = 16 << 20
+
+	// The root object holds either an inline image or a bounded shard manifest.
+	MaxIntakeCheckpointBaseBytes = int64((intakeBaseShardBytes-intakeBaseManifestHeader)/sha256.Size) * intakeBaseShardBytes
 )
 
 // IntakeCheckpointBase binds the complete snapshot and the logical link
@@ -46,27 +51,31 @@ func intakeBaseShardKey(key string, index int, digest v2part.Digest) string {
 	return fmt.Sprintf("%s/%08d-%x", key, index, digest)
 }
 
-func (p *S3BlockPublisher) PutIntakeCheckpointBase(ctx context.Context, prefix string, owner v2part.PartID, b IntakeCheckpointBase, manifest v2part.Digest, raw []byte) error {
-	if !b.Valid() || len(raw) == 0 || b.Digest != sha256.Sum256(raw) {
+func validIntakeBaseImage(b IntakeCheckpointBase, image *io.SectionReader) bool {
+	return b.Valid() && image != nil && image.Size() > 0 && image.Size() <= MaxIntakeCheckpointBaseBytes
+}
+
+func (p *S3BlockPublisher) PutIntakeCheckpointBase(ctx context.Context, prefix string, owner v2part.PartID, b IntakeCheckpointBase, manifest v2part.Digest, image *io.SectionReader) error {
+	if !validIntakeBaseImage(b, image) {
 		return ErrS3Corrupt
 	}
 	if err := p.verifyIntakeCheckpointSeal(ctx, owner, b.Through, manifest); err != nil {
 		return err
 	}
-	return p.putIntakeCheckpointBase(ctx, prefix, owner, b, raw)
+	return p.putIntakeCheckpointBase(ctx, prefix, owner, b, image)
 }
 
 // PutReboundCompactCheckpointBase publishes a same-P image whose admission
 // state and boundary were inherited from the authenticated compact base. A
 // compact-covered boundary need not have its original canonical slot.
 func (p *S3BlockPublisher) PutReboundCompactCheckpointBase(ctx context.Context, prefix, catalog string, owner v2part.PartID,
-	old, next IntakeCheckpointBase, raw []byte,
+	old, next IntakeCheckpointBase, image *io.SectionReader,
 ) error {
 	if !old.Compact || !next.Compact || old.Through != next.Through || old.Link != next.Link ||
 		!canAdvanceCheckpointBase(old, next, 0) && !sameCompactExpiryBoundary(old, next) {
 		return ErrS3CatalogCoverage
 	}
-	if _, err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, old, 256<<20); err != nil {
+	if err := p.ReadIntakeCheckpointBase(ctx, prefix, owner, old, io.Discard); err != nil {
 		return err
 	}
 	s := p.catalogReadback()
@@ -80,82 +89,135 @@ func (p *S3BlockPublisher) PutReboundCompactCheckpointBase(ctx context.Context, 
 	if err := s.verifyCatalogAnchor(ctx, catalog, current, owner, old.Catalog); err != nil {
 		return err
 	}
-	if !next.Valid() || len(raw) == 0 || next.Digest != sha256.Sum256(raw) {
-		return ErrS3Corrupt
-	}
-	return p.putIntakeCheckpointBase(ctx, prefix, owner, next, raw)
+	return p.putIntakeCheckpointBase(ctx, prefix, owner, next, image)
 }
 
-func (p *S3BlockPublisher) putIntakeCheckpointBase(ctx context.Context, prefix string, owner v2part.PartID, b IntakeCheckpointBase, raw []byte) error {
-	key := intakeBaseKey(prefix, owner, b)
-	if len(raw) <= intakeBaseShardBytes {
-		return p.put(ctx, key, bytes.NewReader(raw), int64(len(raw)), b.Digest)
-	}
+func (p *S3BlockPublisher) putIntakeCheckpointBase(ctx context.Context, prefix string, owner v2part.PartID, b IntakeCheckpointBase, image *io.SectionReader) error {
+	return walkIntakeBaseObjects(ctx, intakeBaseKey(prefix, owner, b), b, image,
+		func(key string, raw []byte, digest v2part.Digest) error {
+			return p.put(ctx, key, bytes.NewReader(raw), int64(len(raw)), digest)
+		})
+}
 
-	// Larger images use fixed-size shards. Publish the immutable manifest
-	// only after every shard has a receipt. The owner pins the digest of
-	// the reassembled bytes, independent of the object layout.
-	index := binary.LittleEndian.AppendUint64([]byte(intakeBaseManifestMagic), uint64(len(raw)))
-	for offset := 0; offset < len(raw); offset += intakeBaseShardBytes {
-		shard := raw[offset:min(len(raw), offset+intakeBaseShardBytes)]
+// Visit the exact immutable object layout, with the root last. Keep one shard
+// in memory and validate the logical image before visiting its root.
+func walkIntakeBaseObjects(ctx context.Context, key string, b IntakeCheckpointBase, image *io.SectionReader,
+	visit func(key string, raw []byte, digest v2part.Digest) error,
+) error {
+	if !validIntakeBaseImage(b, image) {
+		return ErrS3Corrupt
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	size := image.Size()
+	shard := make([]byte, min(size, intakeBaseShardBytes))
+	if size <= intakeBaseShardBytes {
+		if _, err := image.ReadAt(shard, 0); err != nil {
+			return err
+		}
+		if sha256.Sum256(shard) != b.Digest {
+			return ErrS3Corrupt
+		}
+		return visit(key, shard, b.Digest)
+	}
+	shards := (size-1)/intakeBaseShardBytes + 1
+	index := append(make([]byte, 0, intakeBaseManifestHeader+int(shards)*sha256.Size), intakeBaseManifestMagic...)
+	index = binary.LittleEndian.AppendUint64(index, uint64(size))
+	hash := sha256.New()
+	for offset := int64(0); offset < size; offset += intakeBaseShardBytes {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		shard = shard[:min(size-offset, intakeBaseShardBytes)]
+		if _, err := image.ReadAt(shard, offset); err != nil {
+			return err
+		}
+		hash.Write(shard)
 		digest := sha256.Sum256(shard)
-		if err := p.put(ctx, intakeBaseShardKey(key, offset/intakeBaseShardBytes, digest), bytes.NewReader(shard), int64(len(shard)), digest); err != nil {
+		if err := visit(intakeBaseShardKey(key, int(offset/intakeBaseShardBytes), digest), shard, digest); err != nil {
 			return err
 		}
 		index = append(index, digest[:]...)
 	}
-	return p.put(ctx, key, bytes.NewReader(index), int64(len(index)), sha256.Sum256(index))
+	if v2part.Digest(hash.Sum(nil)) != b.Digest {
+		return fmt.Errorf("%w: full checkpoint digest differs", ErrS3Corrupt)
+	}
+	return visit(key, index, sha256.Sum256(index))
 }
 
-func (p *S3BlockPublisher) ReadIntakeCheckpointBase(ctx context.Context, prefix string, owner v2part.PartID, b IntakeCheckpointBase, limit int64) ([]byte, error) {
-	if !b.Valid() || limit <= 0 {
-		return nil, ErrS3Corrupt
+// ReadIntakeCheckpointBase streams the image to dst, authenticating each shard
+// and the whole image. Callers must discard dst on error.
+func (p *S3BlockPublisher) ReadIntakeCheckpointBase(ctx context.Context, prefix string, owner v2part.PartID, b IntakeCheckpointBase, dst io.Writer) error {
+	if !b.Valid() {
+		return ErrS3Corrupt
 	}
 	key := intakeBaseKey(prefix, owner, b)
-	// The larger representation allowed at this key is the inline image.
-	raw, err := p.readIntakeCheckpoint(ctx, key, min(limit, intakeBaseShardBytes))
+	raw, err := p.readIntakeCheckpoint(ctx, key, intakeBaseShardBytes)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if bytes.HasPrefix(raw, []byte(intakeBaseManifestMagic)) {
-		raw, err = p.readIntakeBaseShards(ctx, key, raw, limit)
-		if err != nil {
-			return nil, err
+	if !bytes.HasPrefix(raw, []byte(intakeBaseManifestMagic)) {
+		if len(raw) == 0 || sha256.Sum256(raw) != b.Digest {
+			return fmt.Errorf("%w: full checkpoint digest differs", ErrS3Corrupt)
 		}
+		_, err := bytes.NewReader(raw).WriteTo(dst)
+		return err
 	}
-	if len(raw) == 0 || sha256.Sum256(raw) != b.Digest {
-		return nil, fmt.Errorf("%w: full checkpoint digest differs", ErrS3Corrupt)
-	}
-	return raw, nil
+	return p.readIntakeBaseShards(ctx, key, raw, b.Digest, dst)
 }
 
-func (p *S3BlockPublisher) readIntakeBaseShards(ctx context.Context, key string, index []byte, limit int64) ([]byte, error) {
+func (p *S3BlockPublisher) readIntakeBaseShards(ctx context.Context, key string, index []byte, digest v2part.Digest, dst io.Writer) error {
 	if len(index) < intakeBaseManifestHeader {
-		return nil, ErrS3Corrupt
+		return ErrS3Corrupt
 	}
 	size := binary.LittleEndian.Uint64(index[len(intakeBaseManifestMagic):])
-	// Check the authenticated result's allocation limit before any shard
-	// reads. Never take object paths directly from a manifest.
 	pins := index[intakeBaseManifestHeader:]
-	if size <= intakeBaseShardBytes || size > uint64(limit) || size > uint64(int(^uint(0)>>1)) {
-		return nil, ErrS3Corrupt
+	if size <= intakeBaseShardBytes || size > uint64(MaxIntakeCheckpointBaseBytes) {
+		return ErrS3Corrupt
 	}
 	shards := (size-1)/intakeBaseShardBytes + 1
 	if len(pins)%sha256.Size != 0 || shards != uint64(len(pins)/sha256.Size) {
-		return nil, ErrS3Corrupt
+		return ErrS3Corrupt
 	}
-	raw := make([]byte, 0, int(size))
+	hash := sha256.New()
+	shard := make([]byte, intakeBaseShardBytes)
 	for i := range len(pins) / sha256.Size {
-		digest := v2part.Digest(pins[i*sha256.Size:])
-		want := min(intakeBaseShardBytes, cap(raw)-len(raw))
-		shard, err := p.readIntakeCheckpoint(ctx, intakeBaseShardKey(key, i, digest), int64(want))
-		if err != nil {
-			return nil, err
+		pin := v2part.Digest(pins[i*sha256.Size:])
+		shard = shard[:min(intakeBaseShardBytes, size-uint64(i)*intakeBaseShardBytes)]
+		if err := p.readIntakeBaseShard(ctx, intakeBaseShardKey(key, i, pin), shard); err != nil {
+			return err
 		}
-		if len(shard) != want || sha256.Sum256(shard) != digest {
-			return nil, fmt.Errorf("%w: full checkpoint shard %d differs", ErrS3Corrupt, i)
+		if sha256.Sum256(shard) != pin {
+			return fmt.Errorf("%w: full checkpoint shard %d differs", ErrS3Corrupt, i)
 		}
-		raw = append(raw, shard...)
+		hash.Write(shard)
+		if _, err := bytes.NewReader(shard).WriteTo(dst); err != nil {
+			return err
+		}
 	}
-	return raw, nil
+	if v2part.Digest(hash.Sum(nil)) != digest {
+		return fmt.Errorf("%w: full checkpoint digest differs", ErrS3Corrupt)
+	}
+	return nil
+}
+
+func (p *S3BlockPublisher) readIntakeBaseShard(ctx context.Context, key string, shard []byte) error {
+	body, err := p.source.get(ctx, key, 0, 0, int64(len(shard)))
+	if err != nil {
+		return err
+	}
+	_, err = io.ReadFull(body, shard)
+	if err == nil {
+		var extra [1]byte
+		if _, err = io.ReadFull(body, extra[:]); err == nil {
+			err = fmt.Errorf("%w: oversized full checkpoint shard %q", ErrS3Corrupt, key)
+		} else if err == io.EOF {
+			err = nil
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		err = fmt.Errorf("%w: truncated full checkpoint shard %q", ErrS3Corrupt, key)
+	}
+	return closeS3Body(body, err)
 }

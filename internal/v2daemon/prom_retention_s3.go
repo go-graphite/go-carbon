@@ -216,6 +216,7 @@ func (p *PrometheusStore) retireCatalogSeals(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	full.image.close()
 	return outbox.publisher.RetireCatalogSeals(ctx, outbox.catalog.prefix, p.journalLease, f, full.manifest)
 }
 
@@ -228,6 +229,7 @@ func (p *PrometheusStore) verifyRemoteRecoveryBase(ctx context.Context, base pro
 	if err != nil {
 		return v2part.Digest{}, err
 	}
+	full.image.close()
 	outbox := p.blockPublication
 	if base.Compact {
 		frontier := p.journalLease.CheckpointFrontier()

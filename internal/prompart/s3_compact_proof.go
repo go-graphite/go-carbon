@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -181,7 +180,7 @@ type compactPlanDraft struct {
 }
 
 func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase,
-	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte, archivePath func(uint64) string,
+	seal v2part.Digest, groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous *io.SectionReader, archivePath func(uint64) string,
 ) error {
 	if !r.validCompactTransition(before, after) {
 		return ErrIntakeJournalConflict
@@ -298,7 +297,7 @@ func (r *IntakeReclaimer) stageCompactProofs(ctx context.Context, before IntakeC
 }
 
 func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before IntakeCheckpointFrontier, after IntakeCheckpointBase,
-	groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous []byte, add func(compactProofPhase, []intakeDeleteKey) error,
+	groups []IntakeRetiredGroup, links []IntakeRetiredLink, previous *io.SectionReader, add func(compactProofPhase, []intakeDeleteKey) error,
 ) error {
 	if len(groups)+len(links) > compactProofLimit*retentionPlanKeys {
 		return ErrIntakeStockCredit
@@ -360,30 +359,23 @@ func (r *IntakeReclaimer) captureCompactProofs(ctx context.Context, before Intak
 	if !before.Base.Valid() {
 		return nil
 	}
-	if sha256.Sum256(previous) != before.Base.Digest {
-		return errors.New("compact proof lacks the previous full checkpoint")
-	}
 	key := intakeBaseKey(r.checkpoint, r.owner, before.Base)
-	header := previous
-	var refs []intakeDeleteKey
-	if len(previous) > intakeBaseShardBytes {
-		header = binary.LittleEndian.AppendUint64([]byte(intakeBaseManifestMagic), uint64(len(previous)))
-		for i, offset := 0, 0; offset < len(previous); i, offset = i+1, offset+intakeBaseShardBytes {
-			shard := previous[offset:min(len(previous), offset+intakeBaseShardBytes)]
-			digest := sha256.Sum256(shard)
-			ref, err := r.captureCompactObject(ctx, intakeBaseShardKey(key, i, digest), digest, int64(len(shard)))
-			if err != nil {
-				return err
-			}
-			refs = append(refs, ref)
-			header = append(header, digest[:]...)
+	refs := make([]intakeDeleteKey, 1)
+	if err := walkIntakeBaseObjects(ctx, key, before.Base, previous, func(name string, raw []byte, digest v2part.Digest) error {
+		ref, err := r.captureCompactObject(ctx, name, digest, int64(len(raw)))
+		if err != nil {
+			return err
 		}
-	}
-	ref, err := r.captureCompactObject(ctx, key, sha256.Sum256(header), int64(len(header)))
-	if err != nil {
+		if name == key {
+			refs[0] = ref
+		} else {
+			refs = append(refs, ref)
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
-	return add(compactBaseProofs, append([]intakeDeleteKey{ref}, refs...))
+	return add(compactBaseProofs, refs)
 }
 
 func (r *IntakeReclaimer) captureCompactObject(ctx context.Context, key string, digest v2part.Digest, want int64) (intakeDeleteKey, error) {
