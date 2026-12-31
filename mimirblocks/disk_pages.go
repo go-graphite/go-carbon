@@ -1,6 +1,8 @@
 package mimirblocks
 
 import (
+	"bytes"
+	"cmp"
 	"container/list"
 	"crypto/sha256"
 	"encoding/binary"
@@ -11,11 +13,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 )
@@ -71,7 +73,6 @@ func openDiskPages(dir string, budget int64, blocks int) (_ *diskPages, err erro
 		dir:     dir,
 		lock:    lock,
 		limit:   budget,
-		entries: make(map[[sha256.Size]byte]*list.Element),
 		writing: make(map[[sha256.Size]byte]bool),
 	}
 	c.written = sync.NewCond(&c.mu)
@@ -82,50 +83,105 @@ func openDiskPages(dir string, budget int64, blocks int) (_ *diskPages, err erro
 	return c, nil
 }
 
+type savedDiskPage struct {
+	diskPage
+	modSec  int64
+	modNsec int32
+}
+
 func (c *diskPages) restore() error {
-	files, err := os.ReadDir(c.dir)
+	dir, err := os.Open(c.dir)
 	if err != nil {
 		return err
 	}
-	type savedPage struct {
-		page diskPage
-		at   time.Time
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
 	}
-	var saved []savedPage
-	for _, file := range files {
-		name := file.Name()
-		var id [sha256.Size]byte
-		if strings.HasPrefix(name, ".header-tmp-") {
-			if err := os.Remove(filepath.Join(c.dir, name)); err != nil {
-				return err
-			}
-			continue
-		}
-		if len(name) != hex.EncodedLen(len(id)) {
-			continue
-		}
-		if _, err := hex.Decode(id[:], []byte(name)); err != nil || name != hex.EncodeToString(id[:]) {
-			continue
-		}
-		info, err := file.Info()
-		if err != nil {
+
+	saved := make([]savedDiskPage, len(names))
+	// Each worker owns a contiguous range. Small caches stay serial.
+	workers := min(16, runtime.GOMAXPROCS(0), max(1, len(names)/4096))
+	if workers == 1 {
+		if err := c.scanPages(dir, names, saved); err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() || info.Size() <= diskPageChecksum ||
-			info.Size() > pageBytes+diskPageChecksum || diskPageCost(info.Size()) > c.limit {
-			if err := os.Remove(filepath.Join(c.dir, name)); err != nil {
+	} else {
+		var wg sync.WaitGroup
+		errs := make([]error, workers)
+		for i := range workers {
+			start, end := i*len(names)/workers, (i+1)*len(names)/workers
+			wg.Go(func() {
+				errs[i] = c.scanPages(dir, names[start:end], saved[start:end])
+			})
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
 				return err
 			}
-			continue
 		}
-		saved = append(saved, savedPage{diskPage{id, info.Size()}, info.ModTime()})
 	}
+
+	kept := saved[:0]
+	for i, entry := range saved {
+		if entry.size < 0 {
+			if err := os.Remove(filepath.Join(c.dir, names[i])); err != nil {
+				return err
+			}
+		} else if entry.size > 0 {
+			kept = append(kept, entry)
+		}
+	}
+
 	// Within a process use access order. Across restarts restore write order.
-	slices.SortStableFunc(saved, func(a, b savedPage) int { return a.at.Compare(b.at) })
-	for _, entry := range saved {
-		c.add(entry.page)
+	// Lowercase hex filename order breaks ties between equal mtimes.
+	slices.SortFunc(kept, func(a, b savedDiskPage) int {
+		if order := cmp.Compare(a.modSec, b.modSec); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(a.modNsec, b.modNsec); order != 0 {
+			return order
+		}
+		return bytes.Compare(a.id[:], b.id[:])
+	})
+	c.entries = make(map[[sha256.Size]byte]*list.Element, len(kept))
+	for _, entry := range kept {
+		c.add(entry.diskPage)
 	}
 	return c.makeRoom(0)
+}
+
+func (c *diskPages) scanPages(dir *os.File, names []string, saved []savedDiskPage) error {
+	for i, name := range names {
+		if strings.HasPrefix(name, ".header-tmp-") {
+			saved[i].size = -1
+			continue
+		}
+		var entry savedDiskPage
+		var encoded [sha256.Size * 2]byte
+		if len(name) != len(encoded) {
+			continue
+		}
+		if _, err := hex.Decode(entry.id[:], []byte(name)); err != nil {
+			continue
+		}
+		hex.Encode(encoded[:], entry.id[:])
+		if name != string(encoded[:]) {
+			continue
+		}
+		if err := statDiskPage(dir, name, &entry); err != nil {
+			return err
+		}
+		if entry.size <= diskPageChecksum || entry.size > pageBytes+diskPageChecksum ||
+			diskPageCost(entry.size) > c.limit {
+			saved[i].size = -1
+			continue
+		}
+		saved[i] = entry
+	}
+	return nil
 }
 
 func (c *diskPages) release() error {

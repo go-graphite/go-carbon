@@ -3,12 +3,15 @@ package mimirblocks
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +31,91 @@ func pageTestObject(t *testing.T, data []byte) (*s3fixture.Endpoint, string) {
 		t.Fatal(err)
 	}
 	return s3fixture.Open(t, root), path
+}
+
+func TestDiskPageRestoreOrderAndAccounting(t *testing.T) {
+	root := t.TempDir()
+	cost := diskPageCost(1 + diskPageChecksum)
+	largeCost := diskPageCost(4096 + diskPageChecksum)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(budget int64) *diskPages {
+		t.Helper()
+		cache, err := openDiskPages(root, budget, 1)
+		check(err)
+		return cache
+	}
+	checkState := func(cache *diskPages, wantBytes int64, want ...[sha256.Size]byte) {
+		t.Helper()
+		var got [][sha256.Size]byte
+		for e := cache.lru.Back(); e != nil; e = e.Prev() {
+			got = append(got, e.Value.(diskPage).id)
+		}
+		if !slices.Equal(got, want) || len(cache.entries) != len(want) || cache.bytes != wantBytes {
+			t.Fatalf("restore got order %x, %d entries, %d bytes; want %x, %d entries, %d bytes",
+				got, len(cache.entries), cache.bytes, want, len(want), wantBytes)
+		}
+	}
+
+	old, firstTie, secondTie := [sha256.Size]byte{0x10}, [sha256.Size]byte{0x20}, [sha256.Size]byte{0x30}
+	missing, partial, extra := [sha256.Size]byte{0x40}, [sha256.Size]byte{0x50}, [sha256.Size]byte{0x60}
+	invalidSize, symlink, uppercase := [sha256.Size]byte{0x70}, [sha256.Size]byte{0x80}, [sha256.Size]byte{0xAB}
+	cache := open(8 * cost)
+	cache.write(secondTie, make([]byte, 4096))
+	cache.write(firstTie, []byte{2})
+	cache.write(missing, []byte{4})
+	cache.write(old, []byte{1})
+	check(cache.release())
+
+	check(os.Remove(cache.name(missing)))
+	check(writeDiskPage(cache.name(extra), extra, []byte{6}))
+	// A crash can leave a named file with a checksum and only part of its body.
+	check(os.WriteFile(cache.name(partial), []byte{0, 0, 0, 0, 5}, 0600))
+	check(os.WriteFile(cache.name(invalidSize), make([]byte, diskPageChecksum), 0600))
+	check(os.Symlink(cache.name(extra), cache.name(symlink)))
+	upperPath := filepath.Join(cache.dir, strings.ToUpper(filepath.Base(cache.name(uppercase))))
+	check(os.WriteFile(upperPath, []byte("ignored"), 0600))
+	tmpPath := filepath.Join(cache.dir, ".header-tmp-crash")
+	check(os.WriteFile(tmpPath, nil, 0600))
+	// Unrelated files, including a torn or stale sidecar from another build,
+	// never provide restore metadata.
+	check(os.WriteFile(filepath.Join(cache.dir, ".page-index.tmp"), []byte("torn"), 0600))
+	check(os.WriteFile(filepath.Join(cache.dir, ".page-index"), []byte("outdated"), 0600))
+
+	start := time.Unix(1_600_000_000, 0)
+	for id, offset := range map[[sha256.Size]byte]time.Duration{
+		old: 0, firstTie: time.Second, secondTie: time.Second, partial: 2 * time.Second, extra: 3 * time.Second,
+	} {
+		at := start.Add(offset)
+		check(os.Chtimes(cache.name(id), at, at))
+	}
+
+	cache = open(8 * cost)
+	checkState(cache, 4*cost+largeCost, old, firstTie, secondTie, partial, extra)
+	for _, path := range []string{cache.name(invalidSize), cache.name(symlink), tmpPath} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("invalid cache entry remains at %s: %v", path, err)
+		}
+	}
+	if data := cache.read(partial, 1); data != nil {
+		t.Fatalf("crashed write returned %x", data)
+	}
+	checkState(cache, 3*cost+largeCost, old, firstTie, secondTie, extra)
+	check(cache.release())
+
+	cache = open(largeCost + cost)
+	checkState(cache, largeCost+cost, secondTie, extra)
+	if data := cache.read(extra, 1); !bytes.Equal(data, []byte{6}) {
+		t.Fatalf("restored payload %x, want 06", data)
+	}
+	check(cache.release())
+	cache = open(8 * cost)
+	checkState(cache, largeCost+cost, secondTie, extra)
+	check(cache.release())
 }
 
 func TestDiskPageCache(t *testing.T) {
