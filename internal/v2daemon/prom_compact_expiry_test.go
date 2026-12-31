@@ -55,27 +55,27 @@ func makeCompactExpiryFixture(t *testing.T, looseTail bool, class types.StorageC
 	if looseTail {
 		times = append(times, compactExpiryLiveMS+30)
 	}
-	// The archives below require one seal per sample. Close each writer to
-	// flush its pending seal before the next write can join that generation.
 	for _, ts := range times {
-		if !awsLists || ts != 40 {
-			writeCompactTestSeal(t, cfg, archiveBitSample{ts, 0x4014000000000000})
-			continue
-		}
-		// Five archive blocks in one seal keep the logical frontier and
-		// cutoff fixed while the expired generation needs a LIST page.
+		// Close at each intended boundary. Sealing by row count can
+		// coalesce adjacent writes while the previous seal is finishing.
 		writer := openJournalTestStore(t, cfg)
-		name := string(prom.AppendValidatedName(nil, "one", "metric", nil))
-		var samples []points.Point
-		for i := int64(0); i < 5; i++ {
-			samples = append(samples, points.Point{Timestamp: ts + i*(4*time.Hour).Milliseconds(), Value: 5})
+		if !awsLists || ts != 40 {
+			archiveTestWrite(t, writer, ts, 0x4014000000000000)
+		} else {
+			// Five archive blocks in one seal keep the logical frontier and
+			// cutoff fixed while the expired generation needs a LIST page.
+			name := string(prom.AppendValidatedName(nil, "one", "metric", nil))
+			var samples []points.Point
+			for i := int64(0); i < 5; i++ {
+				samples = append(samples, points.Point{Timestamp: ts + i*(4*time.Hour).Milliseconds(), Value: 5})
+			}
+			rejected, err := writer.AppendPrometheus(t.Context(), "one", []prom.WriteSeries{{Name: name, Data: samples}})
+			require(t, err)
+			require(t, rejected)
 		}
-		rejected, err := writer.AppendPrometheus(t.Context(), "one", []prom.WriteSeries{{Name: name, Data: samples}})
-		require(t, err)
-		require(t, rejected)
 		require(t, writer.Close())
+		source.advanceRetentionTime(2 * time.Second)
 	}
-	source.advanceRetentionTime(2 * time.Second)
 	if class != "" {
 		cfg.CompactCatalogPrefix = compactTestPrefix
 		cfg.CompactDataStorageClass = class
