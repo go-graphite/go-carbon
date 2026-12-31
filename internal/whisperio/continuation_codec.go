@@ -59,6 +59,8 @@ type ContinuationCodec struct {
 	// keepTailReads retains the previous read-per-propagation path as an
 	// oracle for tests and benchmarks.
 	keepTailReads bool
+	// keepClassicGroupGets uses the previous fresh lookups for classic updates.
+	keepClassicGroupGets bool
 	// keepClassicSnapshotReads retains the Whisper byte reader as a test oracle.
 	keepClassicSnapshotReads bool
 }
@@ -694,6 +696,7 @@ func (c *ContinuationCodec) updateAttempt(ctx context.Context, kv store.Continua
 	}
 	defer w.Close()
 	if !w.IsCompressed() {
+		fs.reuseClassicGroupReads = !c.keepClassicGroupGets
 		*attempt = newContinuationOverlay(base)
 		if buffer != nil {
 			buffer.editDirty = true

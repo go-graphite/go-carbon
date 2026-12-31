@@ -39,36 +39,41 @@ func (f *continuationFile) pointBlock(key []byte) (*store.PointBlock, error) {
 // Read-only callers may borrow a cached block until the next mutation in this
 // update. Mutable callers retain the owned-block contract of pointBlock.
 func (f *continuationFile) pointBlockAccess(key []byte, mutable bool) (*store.PointBlock, error) {
-	if buffer, ok := f.fs.kv.(*continuationPointBuffer); ok {
+	buffer, _ := f.fs.kv.(*continuationPointBuffer)
+	if buffer != nil {
 		if block := buffer.point(key, mutable); block != nil {
 			return block, nil
 		}
 	}
 	var block store.PointBlock
 	read := f.fs.kv.Get
-	// Immutable history reads benefit from reusing open tables even for the
-	// main file. Writers keep fresh main-file lookups, which stop at the
-	// newest version instead of walking older versions in lower levels.
-	if f.sidecar || f.fs.readOnly {
+	reuse := f.fs.reuseClassicGroupReads && !f.data.layout.Compressed
+	// Reuse open tables for classic anchor and rollup reads. Groups about to
+	// be overwritten tend to have several versions in the LSM, so use a
+	// fresh lookup that stops at the newest.
+	if f.sidecar || f.fs.readOnly || reuse && !mutable {
 		read = f.fs.probe
 	}
 	start := f.fs.timer.Nested(stagetime.TailRead)
 	value, err := read(key)
 	f.fs.timer.Unnest(stagetime.TailRead, start)
-	if errors.Is(err, store.ErrNotFound) {
-		if buffer, ok := f.fs.kv.(*continuationPointBuffer); ok {
-			buffer.remember(key, &block)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, err
+	}
+	if err == nil {
+		if err := store.DecodePointBlock(value, &block); err != nil {
+			return nil, err
 		}
-		return &block, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	if err := store.DecodePointBlock(value, &block); err != nil {
-		return nil, err
-	}
-	if buffer, ok := f.fs.kv.(*continuationPointBuffer); ok {
-		buffer.remember(key, &block)
+	if buffer != nil {
+		switch {
+		case !reuse:
+			buffer.remember(key, &block)
+		case !mutable:
+			buffer.rememberRead(key, &block)
+		}
+		// Classic writes hand this group straight back to the buffer via
+		// setPointBlock. There is no need to copy it into the clean cache.
 	}
 	return &block, nil
 }

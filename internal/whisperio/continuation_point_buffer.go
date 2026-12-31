@@ -134,6 +134,16 @@ func (b *continuationPointBuffer) remember(key []byte, block *store.PointBlock) 
 	if !b.cacheReads {
 		return
 	}
+	owned := *block
+	b.rememberRead(key, &owned)
+}
+
+// rememberRead takes ownership of a decoded group returned to a read-only
+// caller. point copies it if a subsequent write needs to modify it.
+func (b *continuationPointBuffer) rememberRead(key []byte, block *store.PointBlock) {
+	if !b.cacheReads {
+		return
+	}
 	// At most 64 decoded groups (~132KiB) per active update, independent of
 	// metric cardinality or the length of a rewrite. Clearing only reads
 	// cannot flush or discard pending writes.
@@ -143,8 +153,7 @@ func (b *continuationPointBuffer) remember(key []byte, block *store.PointBlock) 
 	if b.reads == nil {
 		b.reads = make(map[string]*store.PointBlock)
 	}
-	owned := *block
-	b.reads[string(key)] = &owned
+	b.reads[string(key)] = block
 }
 
 func (b *continuationPointBuffer) flush(prefix []byte) error {

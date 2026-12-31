@@ -486,7 +486,11 @@ func (io *continuationIO) readStore(key []byte, probe bool) ([]byte, error) {
 		found = iter.SeekPrefixGE(full)
 	}
 	if found && bytes.Equal(iter.Key(), full) {
-		return append([]byte(nil), iter.Value()...), nil
+		value, err := iter.ValueAndErr()
+		if err != nil {
+			return nil, err
+		}
+		return append([]byte(nil), value...), nil
 	}
 	if err := iter.Error(); err != nil {
 		return nil, err
@@ -496,7 +500,7 @@ func (io *continuationIO) readStore(key []byte, probe bool) ([]byte, error) {
 
 // lookup reads key with a fresh LSM lookup.
 func (io *continuationIO) lookup(key []byte) ([]byte, error) {
-	countStoreRead()
+	countContinuationGet()
 	value, closer, err := io.reader.Get(io.key(key))
 	if errors.Is(err, pebble.ErrNotFound) {
 		return nil, ErrNotFound

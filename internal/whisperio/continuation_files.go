@@ -40,13 +40,14 @@ type continuationFiles struct {
 	guardClassicWrites bool
 	// Only explicit archive imports/repairs prefer a retained epoch over a
 	// future one. Automatic writes preserve classic UpdateMany's slot order.
-	protectFutureSlots    bool
-	classicConflict       *classicSlotConflict
-	keepDuplicatePlanning bool
-	sidecarDirty          bool
-	kv                    store.ContinuationIO
-	readOnly              bool
-	rangeReads            bool
+	protectFutureSlots     bool
+	reuseClassicGroupReads bool
+	classicConflict        *classicSlotConflict
+	keepDuplicatePlanning  bool
+	sidecarDirty           bool
+	kv                     store.ContinuationIO
+	readOnly               bool
+	rangeReads             bool
 	// buckets writes new compressed blocks to the store's time-partitioned
 	// key space, bucketed by the day clock reports when each is written.
 	buckets bool
