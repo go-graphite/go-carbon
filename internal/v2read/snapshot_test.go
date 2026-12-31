@@ -2,14 +2,17 @@ package v2read
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
 func testMetric(archives []Archive) Metric { return Metric{ID: 7, Archives: archives} }
@@ -71,6 +74,89 @@ func TestPhysicalSlotWinnerBeforeTimestampFilter(t *testing.T) {
 		t.Fatal("resurrected overwritten timestamp", s, err)
 	}
 }
+
+func TestColdSealedRenderMasksOlderSlotEpoch(t *testing.T) {
+	const name = "mask.metric"
+	config := sealrollup.Config{Method: sealrollup.Last, Archives: []sealrollup.Archive{{Step: 1, Count: 10}}}
+	policy := v2core.RollupPolicy{Name: name, Group: "test", Config: config}
+	encoded, err := v2core.EncodeRollupPolicy(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := sealrollup.PolicyDigest(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := pebble.Open(t.TempDir(), &pebble.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for i, stamp := range []int64{10, 20} {
+		order := uint64(i + 1)
+		key := v2part.Key{Group: policy.Group, VShard: v2part.Route(policy.Name), Metric: policy.Name, Part: v2part.PartID{byte(order)}}
+		put := func(archive uint32, value []byte) {
+			t.Helper()
+			key.Archive = archive
+			k, err := v2part.Encode(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := db.Set(k, value, pebble.NoSync); err != nil {
+				t.Fatal(err)
+			}
+		}
+		meta := v2core.RollupMetadata{Version: 1, ID: 7, Policy: encoded, Frontier: sealrollup.Frontier{Order: order, Policy: digest}}
+		value, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(v2part.MetadataArchive, value)
+		rows := []sealrollup.Record{{Delta: sealrollup.Delta{
+			Order: order, Sample: sealrollup.Sample{Time: stamp, Bits: math.Float64bits(float64(order))},
+		}}}
+		if i == 1 {
+			rows = append(rows,
+				sealrollup.Record{Delta: sealrollup.Delta{Slot: 1, Order: order, Sample: sealrollup.Sample{Time: 11, Bits: 1 << 63}}},
+				sealrollup.Record{Delta: sealrollup.Delta{Slot: 9, Order: order, Sample: sealrollup.Sample{Time: 9, Bits: math.Float64bits(9)}}},
+			)
+		}
+		value, err = v2part.EncodeSlots(rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		put(0, value)
+	}
+	pin := db.NewSnapshot()
+	defer pin.Close()
+	view, err := v2core.NewRollupSnapshot(t.Context(), pin, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := &sealedSource{metric: &metricState{sealed: view, name: name, policy: policy, meta: v2core.RollupMetadata{ID: 7}}}
+	for _, pass := range []string{"cold", "warm"} {
+		// Slot zero's winner is from a different epoch. It still occupies the
+		// slot and masks the older physical row at the requested timestamp.
+		s, err := testRender(t, source, []Archive{{1, 10}}, 9, 10, 10, 1<<20)
+		if err != nil || s == nil || len(s.Values) != 1 || !s.Occupied[0] || !math.IsNaN(s.Values[0]) {
+			t.Fatalf("%s render: %+v, %v", pass, s, err)
+		}
+		// The same stale winner also masks slot zero on a wrapping read,
+		// where both physical scans visit the newer part's dense block.
+		s, err = testRender(t, source, []Archive{{1, 10}}, 8, 11, 11, 1<<20)
+		if err != nil || s == nil || len(s.Values) != 3 || s.Values[0] != 9 ||
+			!s.Occupied[1] || !math.IsNaN(s.Values[1]) || math.Float64bits(s.Values[2]) != 1<<63 {
+			t.Fatalf("%s wrapped render: %+v, %v", pass, s, err)
+		}
+		// The same physical cache entries can serve a later epoch. The now
+		// expired winner still masks the older retained row in slot zero.
+		s, err = testRender(t, source, []Archive{{1, 10}}, 28, 31, 31, 1<<20)
+		if err != nil || s == nil || len(s.Values) != 3 || !s.Occupied[1] || !math.IsNaN(s.Values[1]) {
+			t.Fatalf("%s expired wrapped winner: %+v, %v", pass, s, err)
+		}
+	}
+}
+
 func TestHeadPartBlockMergeExactBits(t *testing.T) {
 	nan := uint64(0x7ff8000000000042)
 	negzero := uint64(1) << 63

@@ -2,13 +2,18 @@ package carbonserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math"
 	"math/rand/v2"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
 
+	"github.com/go-graphite/go-carbon/internal/sealrollup"
+	"github.com/go-graphite/go-carbon/internal/v2core"
+	"github.com/go-graphite/go-carbon/internal/v2read"
 	protov2 "github.com/go-graphite/protocol/carbonapi_v2_pb"
 )
 
@@ -150,6 +155,107 @@ func TestMarshalRenderProtoV2AbsentBlocks(t *testing.T) {
 	}
 	if got := marshalRenderProtoV2(series, size); !bytes.Equal(got, want) {
 		t.Fatal("wire bytes differ for complete gaps, mixed blocks and a partial tail")
+	}
+}
+
+func TestMarshalRenderProtoV2ReaderOccupancy(t *testing.T) {
+	const n = renderProtoV2BlockPoints
+	ctx := context.Background()
+
+	classic, _, _, names, _ := newRangeScreenFixture(t, 10, 0)
+	unknown, err := classic.fetchSingleMetric(ctx, names[0], "", rangeScreenNow-8000, rangeScreenNow-7100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown.occupied != nil || len(unknown.Values) <= n || math.IsNaN(unknown.Values[len(unknown.Values)-1]) {
+		t.Fatal("expected a classic response with unknown occupancy and a present point")
+	}
+	for _, v := range unknown.Values[:n] {
+		if !math.IsNaN(v) {
+			t.Fatal("expected a full block of classic NaN gaps")
+		}
+	}
+
+	reader, err := v2read.New(1, 16<<20, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const now, from = rangeScreenNow, rangeScreenNow - 4*n
+	reader.Now = func() time.Time { return time.Unix(now, 0) }
+	engine, err := v2core.Open(t.TempDir(), v2core.Config{
+		Rollups: true, AppendParts: true, JournalIdentity: "render-occupancy",
+		Shards: 1, Owners: 1, Producers: 1, MaxRows: 256, PartitionSeconds: 86400, RawCodec: "run1",
+	}, v2core.Hooks{PublishPending: reader.PublishPending})
+	if err != nil {
+		reader.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		reader.Close()
+		if err := engine.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	const name = "render.occupancy"
+	policy, err := v2core.EncodeRollupPolicy(v2core.RollupPolicy{
+		Name: name, Group: "local", Config: sealrollup.Config{
+			Method: sealrollup.Last, Archives: []sealrollup.Archive{{Step: 1, Count: 512}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []v2core.Row{
+		{ID: 1, Time: from + 1, Bits: 1 << 63, Seq: 1},
+		{ID: 1, Time: from + n, Bits: 0x7ff8000000000042, Seq: 2},
+	}
+	for i := 2 * n; i <= 3*n; i++ {
+		bits := math.Float64bits(float64(i))
+		if i == 2*n+1 {
+			bits = 0xfff8000000000042
+		}
+		rows = append(rows, v2core.Row{ID: 1, Time: from + 1 + int64(i),
+			Bits: bits, Seq: uint64(len(rows) + 1)})
+	}
+	if err := engine.AppendBatches(0, []v2core.Batch{{ID: 1, Order: 1, Clock: now, Policy: policy, Points: rows}}, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	native := NewCarbonserverListener(nil)
+	native.SetV2Reader(reader)
+	known, err := native.fetchSingleMetric(ctx, name, "", from, from+3*n+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(known.occupied) != 3*n+1 {
+		t.Fatalf("v2 occupancy has %d slots, want %d", len(known.occupied), 3*n+1)
+	}
+	for i, occupied := range known.occupied {
+		if want := i == 0 || i == n-1 || i >= 2*n; occupied != want {
+			t.Fatalf("v2 slot %d occupied=%v, want %v", i, occupied, want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		series []response
+	}{
+		{"classic singleton", []response{unknown}},
+		{"native singleton", []response{known}},
+		{"mixed readers", []response{unknown, known}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expected := protov2.MultiFetchResponse{}
+			for i := range tc.series {
+				expected.Metrics = append(expected.Metrics, tc.series[i].proto2())
+			}
+			want, err := expected.MarshalVT()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := marshalRenderProtoV2(tc.series, len(want)); !bytes.Equal(got, want) {
+				t.Fatal("wire bytes differ from MarshalVT")
+			}
+		})
 	}
 }
 

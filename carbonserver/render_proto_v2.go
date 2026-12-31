@@ -59,7 +59,7 @@ func marshalRenderProtoV2(metrics []response, wireSize int) []byte {
 			start = len(out)
 			out = out[:start+n]
 			if multi {
-				writeRenderProtoV2ValueBlocks(r.Values, packed, out[start:])
+				writeRenderProtoV2Blocks(r.Values, r.occupied, packed, out[start:])
 			} else {
 				writeRenderProtoV2Values(r.Values, packed, out[start:])
 			}
@@ -94,6 +94,26 @@ func writeRenderProtoV2ValueBlocks(values []float64, packed, absent []byte) {
 			writeRenderProtoV2Values(values[:n], packed[:n*8], absent[:n])
 		}
 		values, packed, absent = values[n:], packed[n*8:], absent[n:]
+	}
+	writeRenderProtoV2Values(values, packed, absent)
+}
+
+// Keep occupancy dispatch out of the singleton encoder's inlined value loop.
+// Occupied slots may hold NaNs, so touched blocks still use the NaN check.
+func writeRenderProtoV2Blocks(values []float64, occupied []bool, packed, absent []byte) {
+	if occupied == nil {
+		writeRenderProtoV2ValueBlocks(values, packed, absent)
+		return
+	}
+
+	const n = renderProtoV2BlockPoints
+	for len(values) >= n {
+		if *(*[n]bool)(occupied) == ([n]bool{}) {
+			copy(absent[:n], renderProtoV2AbsentBlock.absent[:])
+		} else {
+			writeRenderProtoV2Values(values[:n], packed[:n*8], absent[:n])
+		}
+		values, occupied, packed, absent = values[n:], occupied[n:], packed[n*8:], absent[n:]
 	}
 	writeRenderProtoV2Values(values, packed, absent)
 }

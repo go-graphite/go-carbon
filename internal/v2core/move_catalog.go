@@ -370,7 +370,7 @@ func snapshotHasCopiedParts(snapshot *pebble.Snapshot) (bool, error) {
 // Receiver writes, including pre-attach writes, win equal-time conflicts.
 const moveLiveOrder = uint64(1) << 58
 
-func moveVersionRecord(r sealrollup.Record, binding *partImport) (sealrollup.Record, error) {
+func moveVersionRecord(r *sealrollup.Record, binding *partImport) error {
 	mapOrder := func(order uint64) (uint64, error) {
 		if order == 0 {
 			return 0, nil
@@ -391,19 +391,20 @@ func moveVersionRecord(r sealrollup.Record, binding *partImport) (sealrollup.Rec
 		}
 		return base + order - minOrder, nil
 	}
-	var err error
-	if r.Order, err = mapOrder(r.Order); err != nil {
-		return r, err
+	order, err := mapOrder(r.Order)
+	if err != nil {
+		return err
 	}
-	r.Sample.Sequence = r.Order
 	if r.Upto != 0 {
-		order, e := mapOrder(r.Upto >> 4)
-		if e != nil {
-			return r, e
+		upto, err := mapOrder(r.Upto >> 4)
+		if err != nil {
+			return err
 		}
-		r.Upto = sealrollup.Tick(order, int(r.Upto&15))
+		r.Upto = sealrollup.Tick(upto, int(r.Upto&15))
 	}
-	return r, nil
+	r.Order = order
+	r.Sample.Sequence = order
+	return nil
 }
 
 // Allocate one receiving range per donor stream, retaining holes so bounds on

@@ -72,9 +72,9 @@ func TestMoveOrderRanges(t *testing.T) {
 				o := origin(p.Descriptor.Source.Stream)
 				r := sealrollup.Record{Delta: sealrollup.Delta{Order: p.Descriptor.Source.MinOrder}, Upto: sealrollup.Tick(1, 0)}
 				b := partImport{Descriptor: p.Descriptor, BaseOrder: got[o] + p.Descriptor.Source.MinOrder}
-				mapped, err := moveVersionRecord(r, &b)
-				if err != nil || mapped.Upto != sealrollup.Tick(got[o]+1, 0) {
-					t.Fatalf("Upto translation: %+v %v", mapped, err)
+				err := moveVersionRecord(&r, &b)
+				if err != nil || r.Upto != sealrollup.Tick(got[o]+1, 0) {
+					t.Fatalf("Upto translation: %+v %v", r, err)
 				}
 			}
 		})
