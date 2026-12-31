@@ -957,8 +957,13 @@ func (app *App) startPersister() error {
 	return nil
 }
 
-// Start starts
-func (app *App) Start() (err error) {
+// Start starts the application.
+func (app *App) Start() error {
+	return app.StartContext(context.Background())
+}
+
+// StartContext starts the application with a cancellable Prometheus owner open.
+func (app *App) StartContext(ctx context.Context) (err error) {
 	app.migrationLifecycle.Lock()
 	defer app.migrationLifecycle.Unlock()
 	app.Lock()
@@ -1003,7 +1008,7 @@ func (app *App) Start() (err error) {
 	app.applyRuntimeProfiling()
 	app.applyMallocTrim()
 	if conf.PrometheusWritable() {
-		return app.startV2PromWritable()
+		return app.startV2PromWritable(ctx)
 	}
 	if conf.PrometheusReadOnly() {
 		return app.startV2PromReadOnly()

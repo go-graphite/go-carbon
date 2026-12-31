@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"expvar"
 	"flag"
 	"fmt"
@@ -322,7 +323,21 @@ func main() {
 			mainLogger.Fatal("shared storage preparation failed", zap.Error(err))
 		}
 	}
-	if err = app.Start(); err != nil {
+	startupCtx := context.Background()
+	stopStartup := func() {}
+	if cfg.PrometheusWritable() {
+		// Keep stopSignals subscribed so a stop racing with readiness
+		// still reaches the regular shutdown handler.
+		startupCtx, stopStartup = signal.NotifyContext(startupCtx, syscall.SIGTERM, syscall.SIGUSR2)
+	}
+	err = app.StartContext(startupCtx)
+	stopping := startupCtx.Err() != nil && errors.Is(err, context.Canceled)
+	stopStartup()
+	if stopping {
+		httpStop()
+		return
+	}
+	if err != nil {
 		mainLogger.Fatal(err.Error())
 	} else {
 		var inputAddr, readAddr net.Addr

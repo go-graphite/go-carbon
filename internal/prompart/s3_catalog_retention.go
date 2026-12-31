@@ -180,12 +180,48 @@ func (s *s3ReadSource) verifyUnretiredScope(ctx context.Context, prefix, seals s
 	return errors.Join(ErrS3CatalogCoverage, err)
 }
 
+type catalogFenceError struct {
+	wait time.Duration
+}
+
+func (e *catalogFenceError) Error() string {
+	return ErrS3CatalogCoverage.Error() + ": catalog root changes are fenced by a retention batch"
+}
+
+func (e *catalogFenceError) Unwrap() error { return ErrS3CatalogCoverage }
+
+// CatalogFenceWait returns a retry delay only when a bounded catalog fence is
+// the sole failure. In particular, a failed lease or lock release rules it out.
+func CatalogFenceWait(err error) time.Duration {
+	for {
+		switch e := err.(type) {
+		case *catalogFenceError:
+			return e.wait
+		case interface{ Unwrap() []error }:
+			causes := e.Unwrap()
+			if len(causes) != 1 {
+				return 0
+			}
+			err = causes[0]
+		default:
+			err = errors.Unwrap(err)
+			if err == nil {
+				return 0
+			}
+		}
+	}
+}
+
+func (s *s3ReadSource) catalogFenceTTL() time.Duration {
+	return intakeLeaseTTL + 2*s.timeout + time.Second
+}
+
 func (r catalogStateReceipt) mutable(seals string) error {
 	if r.now.IsZero() || r.etag != "" && r.state.Seals != seals {
 		return fmt.Errorf("%w: unverified managed catalog scope or clock", ErrS3CatalogCoverage)
 	}
 	if r.state.Fence != "" && !r.now.After(r.state.FenceUntil) {
-		return fmt.Errorf("%w: catalog root changes are fenced by a retention batch", ErrS3CatalogCoverage)
+		return &catalogFenceError{}
 	}
 	return nil
 }
@@ -598,6 +634,15 @@ func (s *s3ReadSource) withCatalogFence(ctx context.Context, prefix, seals strin
 		return err
 	}
 	if err := receipt.mutable(seals); err != nil {
+		if held, ok := err.(*catalogFenceError); ok && receipt.clock != 0 {
+			remaining := receipt.state.FenceUntil.Sub(receipt.now)
+			limit := s.catalogFenceTTL()
+			if remaining <= limit {
+				// Equality still fences mutations. Allow for the next S3 Date
+				// tick within the same wait bound.
+				held.wait = remaining + min(time.Second, limit-remaining)
+			}
+		}
 		return err
 	}
 	if receipt.clock == 0 {
@@ -606,7 +651,7 @@ func (s *s3ReadSource) withCatalogFence(ctx context.Context, prefix, seals strin
 	state := receipt.state
 	state.Seals = seals
 	state.Fence = rand.Text()
-	state.FenceUntil = receipt.now.Add(intakeLeaseTTL + 2*s.timeout + time.Second)
+	state.FenceUntil = receipt.now.Add(s.catalogFenceTTL())
 	etag, err := s.putCatalogState(ctx, prefix, receipt.etag, state)
 	if err != nil {
 		return err
