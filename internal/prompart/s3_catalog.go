@@ -258,15 +258,15 @@ func catalogShard(prefix, owner string, g catalogGeneration) string {
 }
 
 func (s *s3ReadSource) openCatalogGeneration(ctx context.Context, prefix, owner string, g catalogGeneration) ([]sealedBlock, error) {
-	return s.openCatalogGenerationVerified(ctx, prefix, owner, g, false)
+	return s.openCatalogGenerationVerified(ctx, prefix, owner, g, floatVerifyBodies)
 }
 
 func (s *s3ReadSource) openCatalogGenerationVerified(ctx context.Context, prefix, owner string, g catalogGeneration,
-	checksumReceipts bool,
+	verification floatPublicationVerification,
 ) ([]sealedBlock, error) {
 	pin, _ := catalogDigest(g.Manifest)
 	shard := catalogShard(prefix, owner, g)
-	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, owner, g.First, g.Last, g.stream(), false, checksumReceipts, nil)
+	blocks, err := s.openFloatPublicationWithVerification(ctx, shard, pin, owner, g.First, g.Last, g.stream(), false, verification, nil)
 	if err != nil {
 		return nil, err
 	}

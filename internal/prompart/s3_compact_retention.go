@@ -545,7 +545,7 @@ func (m *compactProofReclaimer) guard(l *IntakeJournalLease) IntakeRetentionGuar
 		var copied committedCatalog
 		var remote catalogStateReceipt
 		if m.destination != nil {
-			copied, remote, err = m.verifyDestination(ctx, seals, f.Owner)
+			copied, remote, err = m.verifyDestination(ctx, seals, f.Owner, floatVerifyBodies)
 			if err != nil {
 				return err
 			}
@@ -595,12 +595,12 @@ func (m *compactProofReclaimer) guard(l *IntakeJournalLease) IntakeRetentionGuar
 	}
 }
 
-func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, error) {
+func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals string, owner v2part.PartID, verification floatPublicationVerification) (committedCatalog, catalogStateReceipt, error) {
 	c, receipt, err := m.readDestinationCatalog(ctx, seals, owner)
 	if err != nil {
 		return c, receipt, err
 	}
-	return c, receipt, m.destination.verifyCatalogClosure(ctx, m.copyPrefix, c, owner, nil)
+	return c, receipt, m.destination.verifyCatalogClosureAfter(ctx, m.copyPrefix, c, owner, nil, 0, verification)
 }
 
 func (m *compactProofReclaimer) readDestinationCatalog(ctx context.Context, seals string, owner v2part.PartID) (committedCatalog, catalogStateReceipt, error) {

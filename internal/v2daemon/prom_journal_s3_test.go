@@ -175,6 +175,7 @@ func (s *journalObjectTestServer) ServeHTTP(w http.ResponseWriter, r *http.Reque
 		if s.checksumHeadPrefix != "" && strings.HasPrefix(key, s.checksumHeadPrefix) &&
 			r.Header.Get("X-Amz-Checksum-Mode") == "ENABLED" {
 			w.Header().Set("X-Amz-Checksum-Sha256", current.checksum)
+			w.Header().Set("X-Amz-Checksum-Type", "FULL_OBJECT")
 		}
 		w.Header().Set("ETag", current.etag)
 		w.Header().Set("Last-Modified", current.modified.UTC().Format(http.TimeFormat))

@@ -2,6 +2,7 @@ package prompart
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/go-graphite/go-carbon/internal/v2part"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -198,7 +200,7 @@ func (r *IntakeReclaimer) BeginCompactCatalogCopy(ctx context.Context, attempt s
 		root = current
 	}
 	keys := make(map[string]struct{})
-	if err := s.verifyCatalogClosure(ctx, prefix, root, r.owner, keys); err != nil {
+	if err := s.verifyCatalogClosureAfter(ctx, prefix, root, r.owner, keys, 0, floatVerifySampleReceipt); err != nil {
 		return copyPlan, err
 	}
 	ordered := slices.Sorted(maps.Keys(keys))
@@ -299,7 +301,7 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 	if err := s.verifyManagedCompactRoot(ctx, m.prefix, primary.state, current.root, true); err != nil {
 		return result, err
 	}
-	previous, remote, err := m.verifyDestination(ctx, seals, r.owner)
+	previous, remote, err := m.verifyDestination(ctx, seals, r.owner, floatVerifySampleReceipt)
 	if err != nil {
 		return result, err
 	}
@@ -322,7 +324,7 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 		return result, ErrS3CatalogCoverage
 	}
 	copied := committedCatalog{root: root, pointer: catalogPointer{Root: held.pointer.Root, Floors: root.floors()}}
-	if err := d.verifyCatalogClosure(ctx, m.copyPrefix, copied, r.owner, nil); err != nil {
+	if err := d.verifyCatalogClosureAfter(ctx, m.copyPrefix, copied, r.owner, nil, 0, floatVerifySampleReceipt); err != nil {
 		return result, err
 	}
 	err = d.withCatalogFence(ctx, m.copyPrefix, seals, remote, func(call context.Context, destination *catalogFence) error {
@@ -367,6 +369,38 @@ func (r *IntakeReclaimer) CommitCompactCatalogCopy(ctx context.Context, attempt 
 		return CompactCatalogCopyReceipt{}, err
 	}
 	return result, nil
+}
+
+// Publication already checked the sample frames at this digest. Copy
+// verification needs to prove the same bytes are present, without building
+// frame locations and digests for a reader that will never serve queries.
+func (s *s3ReadSource) verifyCompactCopyData(ctx context.Context, shard string, pin v2part.Digest, part *sealedPart) error {
+	ref := part.desc.Files[0]
+	key := s3ObjectKey(shard, "data", ref.SHA256)
+	head, err := s.headCompactObject(ctx, key, true)
+	if err != nil {
+		return s3ReadError("HEAD", key, err)
+	}
+	if head.ContentLength != nil && *head.ContentLength != int64(ref.Bytes) {
+		return fmt.Errorf("%w: sample object length differs for %q", ErrS3Corrupt, key)
+	}
+	// Some stores omit the checksum type, or return a multipart checksum
+	// which cannot be compared to the descriptor's full-object SHA-256.
+	if head.ChecksumType == "" || head.ChecksumType == types.ChecksumTypeFullObject {
+		checksum := aws.ToString(head.ChecksumSHA256)
+		if len(checksum) == base64.StdEncoding.EncodedLen(len(ref.SHA256)) {
+			decoded, err := base64.StdEncoding.Strict().DecodeString(checksum)
+			if err == nil && len(decoded) == len(ref.SHA256) {
+				if v2part.Digest(decoded) != ref.SHA256 {
+					return fmt.Errorf("%w: sample object checksum differs for %q", ErrS3Corrupt, key)
+				}
+				if head.ContentLength != nil {
+					return nil
+				}
+			}
+		}
+	}
+	return s.openData(ctx, nil, shard, pin, part)
 }
 
 func (c CompactCatalogCopyReceipt) matches(root committedCatalog, receipt catalogStateReceipt) bool {

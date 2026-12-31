@@ -90,7 +90,7 @@ func (r *IntakeReclaimer) PlanCompactCatalogExpiry(ctx context.Context, window t
 	if err := s.verifyManagedCompactRoot(ctx, m.prefix, receipt.state, current.root, true); err != nil {
 		return CatalogExpiryPlan{}, err
 	}
-	destination, mirror, err := m.verifyDestination(ctx, m.publisher.prefix, r.owner)
+	destination, mirror, err := m.verifyDestination(ctx, m.publisher.prefix, r.owner, floatVerifyBodies)
 	if err != nil {
 		return CatalogExpiryPlan{}, err
 	}

@@ -107,10 +107,10 @@ func (s *s3ReadSource) verifyCatalogAnchor(ctx context.Context, prefix string, c
 // Verify the query closure through the committed boundary using a source
 // with no local cache or reused reader mounts.
 func (s *s3ReadSource) verifyCatalogClosure(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID, held map[string]struct{}) error {
-	return s.verifyCatalogClosureAfter(ctx, prefix, c, owner, held, 0, false)
+	return s.verifyCatalogClosureAfter(ctx, prefix, c, owner, held, 0, floatVerifyBodies)
 }
 
-func (s *s3ReadSource) verifyCatalogClosureAfter(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID, held map[string]struct{}, after uint64, checksumReceipts bool) error {
+func (s *s3ReadSource) verifyCatalogClosureAfter(ctx context.Context, prefix string, c committedCatalog, owner v2part.PartID, held map[string]struct{}, after uint64, verification floatPublicationVerification) error {
 	name := hex.EncodeToString(owner[:])
 	i, found := c.root.owner(name)
 	if !found {
@@ -123,7 +123,7 @@ func (s *s3ReadSource) verifyCatalogClosureAfter(ctx context.Context, prefix str
 		if g.Last <= after {
 			continue
 		}
-		blocks, err := s.openCatalogGenerationVerified(ctx, prefix, name, g, checksumReceipts)
+		blocks, err := s.openCatalogGenerationVerified(ctx, prefix, name, g, verification)
 		if err != nil {
 			return err
 		}
@@ -178,7 +178,11 @@ func (p *S3BlockPublisher) CommitCatalogCheckpointBase(ctx context.Context, pref
 	if sameCatalog && base.Compact {
 		verifiedThrough = frontier.Base.Catalog.Through
 	}
-	if err := s.verifyCatalogClosureAfter(ctx, prefix, c, frontier.Owner, nil, verifiedThrough, base.Compact && p.writerChecksums); err != nil {
+	verification := floatVerifyBodies
+	if base.Compact && p.writerChecksums {
+		verification = floatVerifyArchiveReceipts
+	}
+	if err := s.verifyCatalogClosureAfter(ctx, prefix, c, frontier.Owner, nil, verifiedThrough, verification); err != nil {
 		return err
 	}
 	receipt, err := s.readCatalogState(ctx, prefix)

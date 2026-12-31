@@ -222,16 +222,24 @@ func (s *s3ReadSource) openFloatPublication(ctx context.Context, key string, pin
 	return s.openFloatPublicationMode(ctx, key, pin, owner, first, last, stream, false)
 }
 
+type floatPublicationVerification uint8
+
+const (
+	floatVerifyBodies floatPublicationVerification = iota
+	floatVerifyArchiveReceipts
+	floatVerifySampleReceipt
+)
+
 func (s *s3ReadSource) openFloatPublicationMode(ctx context.Context, key string, pin v2part.Digest,
 	owner string, first, last uint64, stream string, recovery bool,
 ) ([]sealedBlock, error) {
-	return s.openFloatPublicationWithVerification(ctx, key, pin, owner, first, last, stream, recovery, false, nil)
+	return s.openFloatPublicationWithVerification(ctx, key, pin, owner, first, last, stream, recovery, floatVerifyBodies, nil)
 }
 
-// checksumReceipts is for verifying an already published archive closure.
-// It does not construct an index or data reader when both receipts match.
+// Archive receipt verification skips index and sample readers when both
+// checksums match. Mirror copies still open the index to validate coverage.
 func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context, key string, pin v2part.Digest,
-	owner string, first, last uint64, stream string, recovery, checksumReceipts bool, archiveObjects *[]compactRecoveryObject,
+	owner string, first, last uint64, stream string, recovery bool, verification floatPublicationVerification, archiveObjects *[]compactRecoveryObject,
 ) (_ []sealedBlock, err error) {
 	var incarnation v2part.PartID
 	_, _ = hex.Decode(incarnation[:], []byte(owner))
@@ -256,7 +264,7 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 	// while reading its bodies; each worker writes its own part's entries.
 	const objectsPerArchivePart = 3
 	var objects []compactRecoveryObject
-	if archiveObjects != nil && recovery && archive && !checksumReceipts {
+	if archiveObjects != nil && recovery && archive && verification != floatVerifyArchiveReceipts {
 		objects = make([]compactRecoveryObject, 1+len(m.Parts)*objectsPerArchivePart)
 		objects[0] = compactRecoveryObject{s3ObjectKey(key, "manifest", pin), int64(len(raw)), pin}
 	}
@@ -285,7 +293,7 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 			}
 		}
 		var confirmed bool
-		if checksumReceipts && archive {
+		if verification == floatVerifyArchiveReceipts && archive {
 			confirmed, err = s.confirmArchivePart(ctx, key, d)
 			if err != nil {
 				return err
@@ -297,7 +305,12 @@ func (s *s3ReadSource) openFloatPublicationWithVerification(ctx context.Context,
 			if err != nil {
 				return err
 			}
-			if err := s.openData(ctx, s.sealCache, key, pin, &out); err != nil {
+			if verification == floatVerifySampleReceipt {
+				err = s.verifyCompactCopyData(ctx, key, pin, &out)
+			} else {
+				err = s.openData(ctx, s.sealCache, key, pin, &out)
+			}
+			if err != nil {
 				return err
 			}
 		}

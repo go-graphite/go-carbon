@@ -495,13 +495,7 @@ func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int
 	})
 	if err != nil {
 		<-s.slots
-		var api smithy.APIError
-		var response *smithyhttp.ResponseError
-		if (errors.As(err, &response) && response.HTTPStatusCode() == http.StatusNotFound) ||
-			(errors.As(err, &api) && (api.ErrorCode() == "NoSuchBucket" || api.ErrorCode() == "NoSuchKey")) {
-			err = errors.Join(ErrS3Incomplete, err)
-		}
-		return nil, fmt.Errorf("GET %q: %w", key, err)
+		return nil, s3ReadError("GET", key, err)
 	}
 	body := &s3ObjectBody{ReadCloser: out.Body, slots: s.slots, cancel: cancel, length: out.ContentLength}
 	if aws.ToString(out.ContentRange) != wantRange || wantLength > 0 && body.length != nil && *body.length != wantLength {
@@ -509,6 +503,16 @@ func (s *s3ReadSource) get(ctx context.Context, key string, off, size, total int
 	}
 	body.metrics = metrics
 	return body, nil
+}
+
+func s3ReadError(method, key string, err error) error {
+	var api smithy.APIError
+	var response *smithyhttp.ResponseError
+	if (errors.As(err, &response) && response.HTTPStatusCode() == http.StatusNotFound) ||
+		(errors.As(err, &api) && (api.ErrorCode() == "NoSuchBucket" || api.ErrorCode() == "NoSuchKey")) {
+		err = errors.Join(ErrS3Incomplete, err)
+	}
+	return fmt.Errorf("%s %q: %w", method, key, err)
 }
 
 type s3ObjectBody struct {
