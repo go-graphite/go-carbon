@@ -64,6 +64,9 @@ type rollupOutput struct {
 	definitions map[[32]byte][]partsformat.ArchivePolicy
 	coverage    map[string]*rollupCoverage
 	partitions  []int64
+	sealNames   int
+	arenaSize   int
+	fileSize    int
 	// Cached current month and file name: stages arrive sorted by group, and
 	// live samples share one month, so lookups rarely allocate.
 	monthLo, monthHi int64
@@ -75,6 +78,23 @@ type rollupOutput struct {
 	curFileID   string
 	curFile     *[]plannedKV
 	curCoverage *rollupCoverage
+}
+
+// Size the metadata and the common one-file lane from its previous seal.
+// Files with a changing group or partition mix grow independently.
+func (r *rollupOutput) reserve(names int) {
+	if r.sealNames == 0 {
+		if r.byID {
+			r.arena = reserveSealScratch(r.arena, names*64)
+		}
+	} else if names > r.sealNames {
+		r.arena = reserveSealScratch(r.arena, r.arenaSize*names/r.sealNames)
+		if r.fileSize != 0 {
+			file := r.files[r.lastFileID]
+			*file = reserveSealScratch(*file, r.fileSize*names/r.sealNames)
+		}
+	}
+	r.sealNames = names
 }
 
 func (r *rollupOutput) file(fileID string) (*[]plannedKV, *rollupCoverage) {
@@ -189,27 +209,32 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 		physicalPart := part
 		binary.BigEndian.PutUint64(physicalPart[:8], binary.BigEndian.Uint64(part[:8])^uint64(partition))
 		if len(coverage.seen) == 0 {
+			policies := coverage.spec.Policies[:0]
 			coverage.spec = partsformat.Spec{Scope: partsformat.Scope{Group: m.policy.Group, VShard: partsformat.GroupVShard, Partition: partition, Part: physicalPart}, Encoding: partsformat.DenseEncoding, MinClock: minClock, MinTime: math.MaxInt64, MaxTime: math.MinInt64}
 			coverage.spec.Source.MinOrder = math.MaxUint64
+			coverage.spec.Policies = policies
 		}
 		coverage.spec.MinClock = min(coverage.spec.MinClock, minClock)
-		digest := m.policy.prepared.Digest()
-		if !coverage.seen[digest] {
-			policies := r.definitions[digest]
-			if policies == nil {
-				definition, err := json.Marshal(schema)
-				if err != nil {
-					return err
+		if coverage.lastPolicy != m.policy.policyDefinition {
+			digest := m.policy.prepared.Digest()
+			if !coverage.seen[digest] {
+				policies := r.definitions[digest]
+				if policies == nil {
+					definition, err := json.Marshal(schema)
+					if err != nil {
+						return err
+					}
+					hash := sha256.Sum256(definition)
+					for archive := range schema.Archives {
+						policies = append(policies, partsformat.ArchivePolicy{Archive: uint32(archive), Digest: hash, Definition: definition})
+					}
+					partsformat.RegisterPolicies(policies)
+					r.definitions[digest] = policies
 				}
-				hash := sha256.Sum256(definition)
-				for archive := range schema.Archives {
-					policies = append(policies, partsformat.ArchivePolicy{Archive: uint32(archive), Digest: hash, Definition: definition})
-				}
-				partsformat.RegisterPolicies(policies)
-				r.definitions[digest] = policies
+				coverage.spec.Policies = append(coverage.spec.Policies, policies...)
+				coverage.seen[digest] = true
 			}
-			coverage.spec.Policies = append(coverage.spec.Policies, policies...)
-			coverage.seen[digest] = true
+			coverage.lastPolicy = m.policy.policyDefinition
 		}
 		expiry := expiryBounds{coverage.spec.MinExpiry, coverage.spec.MaxExpiry}
 		expiry.envelope(envelopeExpiry)
@@ -254,13 +279,18 @@ func (r *rollupOutput) appendStage(s *rollupStage, m *PolicyIdentity, batches []
 }
 
 func (r *rollupOutput) release() {
+	r.arenaSize, r.fileSize = len(r.arena), 0
+	if len(r.files) == 1 && r.curFile != nil {
+		r.fileSize = len(*r.curFile)
+	}
 	for _, file := range r.files {
 		*file = (*file)[:0]
 	}
 	r.curFileID, r.curFile, r.curCoverage = "", nil, nil
 	for _, c := range r.coverage {
 		clear(c.seen)
-		c.spec.Policies = nil
+		c.spec.Policies = c.spec.Policies[:0]
+		c.lastPolicy = nil
 	}
 	r.arena = r.arena[:0]
 	clear(r.names)
@@ -284,6 +314,9 @@ func (r *coreRollups) planStages(part partsformat.PartID) (coreSealPlan, error) 
 		r.lanes[i].ranked = r.lanes[i].ranked[:0]
 		r.lanes[i].output.byID = r.generation != 0
 	}
+	if workers == 1 {
+		r.lanes[0].ranked = reserveSealScratch(r.lanes[0].ranked, len(stages))
+	}
 	// plan assigned rank keys while each metric was hot; lanes follow the
 	// vshard, and the canonical order within a lane is the key order.
 	for i := range stages {
@@ -295,7 +328,14 @@ func (r *coreRollups) planStages(part partsformat.PartID) (coreSealPlan, error) 
 	for i := 0; i < workers; i++ {
 		work := func() {
 			lane := &r.lanes[i]
-			lane.records, lane.err = lane.records[:0], nil
+			lane.err = nil
+			records := len(lane.ranked)
+			if workers == 1 {
+				// Each input sample can contribute at most one routed record.
+				records = len(r.samples)
+			}
+			lane.records = reserveSealScratch(lane.records, records)
+			lane.output.reserve(len(lane.ranked))
 			lane.ranked, lane.spare = sortRollupRanks(lane.ranked, lane.spare, &lane.counts, metrics)
 			for _, ref := range lane.ranked {
 				s, m := &stages[ref.stage], metrics[ref.stage]
@@ -367,8 +407,9 @@ func (r *coreRollups) planStages(part partsformat.PartID) (coreSealPlan, error) 
 				r.coverage[group] = dst
 			}
 			if len(dst.seen) == 0 {
+				policies := dst.spec.Policies[:0]
 				dst.spec = src.spec
-				dst.spec.Policies = nil
+				dst.spec.Policies = policies
 			}
 			for digest := range src.seen {
 				if !dst.seen[digest] {

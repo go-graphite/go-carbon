@@ -18,19 +18,24 @@ import (
 // which sorts identically.
 //
 // With the store dictionary (ID-keyed parts) the key is (vshard, ID), the
-// GCI2 key order, so no rank is consulted: dictKeys sets it once the seal's
-// new names are appended.
-func (r *coreRollups) stageKey(s *rollupStage, m *PolicyIdentity, dict *v2dict.Dict) {
+// GCI2 key order. An unbound or reviving entry needs the dictionary pass.
+func (r *coreRollups) stageKey(s *rollupStage, m *PolicyIdentity, dict *v2dict.Dict) bool {
 	s.vshard = m.vshard
 	if dict != nil {
-		return
+		id := m.dictID.Load()
+		if id == 0 || s.revive {
+			return true
+		}
+		s.sortKey = uint64(s.vshard)<<32 | uint64(id-1)
+		return false
 	}
 	if rk := r.metricRank(m); rk != 0 {
 		s.sortKey = uint64(rk) << 1
-		return
+		return false
 	}
 	l, _ := slices.BinarySearchFunc(r.dense, m, compareRollupMetrics)
 	s.sortKey = uint64(l)<<1 | 1
+	return false
 }
 
 // dictKeys keys every stage by (vshard, ID). The names the dictionary does
@@ -282,7 +287,7 @@ func sortRollupRanks(refs, scratch []rollupRankRef, counts *[]int, metrics []*Po
 	for i := range refs {
 		maxKey = max(maxKey, refs[i].key)
 	}
-	tmp := slices.Grow(scratch[:0], len(refs))[:len(refs)]
+	tmp := reserveSealScratch(scratch, len(refs))[:len(refs)]
 	count := slices.Grow((*counts)[:0], 1<<bits)[:1<<bits]
 	*counts = count
 	src := refs
@@ -313,7 +318,6 @@ func sortRollupRanks(refs, scratch []rollupRankRef, counts *[]int, metrics []*Po
 		}
 		i = j
 	}
-	clear(tmp)
 	return src, tmp[:0]
 }
 
