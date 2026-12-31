@@ -27,6 +27,7 @@ type RollupSnapshot struct {
 	moves            map[*snapshotMetric]*snapshotMove
 	sourceIdentities map[partOrigin]*PolicyCatalog
 	partOverrides    map[*snapshotMetric][]*readPartMetric
+	copiedLSMOnly    bool // the pinned manifest has no external parts
 
 	snapshot       *pebble.Snapshot
 	directory      string
@@ -711,8 +712,17 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 	if s.directory != "" {
 		ctx = WithRollupDirectory(ctx, s.directory)
 	}
-	var shared *archiveIter
-	if s.opened == nil {
+	var shared archiveCursor
+	if s.copiedLSMOnly && ctx.Value(openedPartsContext{}) == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		it, err := s.snapshot.NewIter(nil)
+		if err != nil {
+			return err
+		}
+		shared = newHeaderCursor(it, nil)
+	} else if s.opened == nil {
 		// Copied and bare-fixture stores keep one merged iterator over the
 		// legacy namespace and every selected file.
 		selected := make(map[archivePartIdentity]bool, len(partList))
@@ -736,10 +746,13 @@ func (s *RollupSnapshot) eachPartRecordRuns(ctx context.Context, name string, m 
 		if !complete {
 			exact = nil
 		}
-		var err error
-		if shared, err = newArchiveIterSelected(ctx, s.snapshot, nil, selected, exact...); err != nil {
+		it, err := newArchiveIterSelected(ctx, s.snapshot, nil, selected, exact...)
+		if err != nil {
 			return err
 		}
+		shared = it
+	}
+	if shared != nil {
 		defer shared.Close()
 	}
 	// ID-keyed parts resolve the name to its dictionary ID once per routed
@@ -1094,9 +1107,11 @@ func newCopiedRollupSnapshot(ctx context.Context, snapshot *pebble.Snapshot, pri
 		out.cache = &RollupReadCache{entries: map[archiveRange][]*archiveResult{}, limit: limit}
 	}
 	selected := map[string]v2part.Descriptor{}
-	if _, _, err := rollupInventory(ctx, snapshot, nil, nil, selected); err != nil {
+	inventory, _, err := rollupInventory(ctx, snapshot, nil, nil, selected)
+	if err != nil {
 		return nil, err
 	}
+	out.copiedLSMOnly = len(inventory) == 0
 	// Copy authority is per physical part. Several virtual-shard scopes
 	// in this snapshot can share the same descriptor and donor dictionary.
 	imports := map[v2part.Scope]*partImport{}
