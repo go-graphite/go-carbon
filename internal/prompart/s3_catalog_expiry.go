@@ -29,6 +29,7 @@ type catalogExpiryIdentity struct {
 	Recovery    string
 	MaxMS       int64
 	OrphanRoot  string `json:",omitempty"`
+	Replacement string `json:",omitempty"`
 	Mirror      bool   `json:",omitempty"`
 }
 
@@ -377,6 +378,11 @@ func (r *IntakeReclaimer) validExpiryPlan(p intakeDeletePlan) bool {
 	if r.expiryCatalog == "" || g == nil || p.Version != 2 || p.Scope != r.binding || p.Owner != r.owner ||
 		p.Grace < intakeRetentionMinimumGrace || len(p.Keys) == 0 || len(p.Keys) > catalogExpiryPlanKeys ||
 		p.Supersedes != "" && !validRetentionDigest(p.Supersedes) {
+		return false
+	}
+	if g.Replacement != "" && (r.managedExpiry == nil || g.Mirror || g.Recovery != "" ||
+		g.OrphanRoot != "" || g.MaxMS != 0 || p.Supersedes != "" ||
+		g.Replacement == g.Manifest || !validRetentionDigest(g.Replacement)) {
 		return false
 	}
 	prefix := r.expiryCatalog

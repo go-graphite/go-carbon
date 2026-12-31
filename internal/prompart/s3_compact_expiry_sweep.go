@@ -30,7 +30,7 @@ func (r *IntakeReclaimer) SweepCompactOrphanRoots(ctx context.Context,
 
 func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 	verify func(context.Context, IntakeCheckpointBase) (v2part.Digest, error), rootsOnly bool,
-) error {
+) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	m := r.managedExpiry
@@ -47,7 +47,8 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 	if rootsOnly && batch != nil {
 		return nil
 	}
-	if f.Base != proof.Base || proof.Pending != "" || len(proof.Committed) != 0 || !f.Base.Compact ||
+	children := m.finalMirror && batch == nil
+	if f.Base != proof.Base || proof.Pending != "" || len(proof.Committed) != 0 && !children || !f.Base.Compact ||
 		batch != nil && (f.Base.Catalog.Root == mustCatalogPin(batch.Before) || f.RetainedBeforeMS < batch.CutoffMS) {
 		return nil
 	}
@@ -57,7 +58,7 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 	if batch == nil && r.compactExpiryInventoryEmpty(ctx, f, state) {
 		return nil
 	}
-	if !rootsOnly && batch == nil && f.RetainedBeforeMS == 0 {
+	if !rootsOnly && batch == nil && f.RetainedBeforeMS == 0 && !children {
 		return r.discardCompactExpiryDrafts(ctx, f)
 	}
 	// Check recovery and the retained closure before entering the guarded
@@ -66,12 +67,18 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 		return errors.Join(ErrS3CatalogCoverage, err)
 	}
 	if batch == nil {
-		return r.sweepCompactExpiryOrphans(ctx, f)
+		return r.sweepCompactExpiryMetadata(ctx, f, rootsOnly || f.RetainedBeforeMS != 0)
 	}
 	s := m.publisher.catalogReadback()
 	current, err := s.committedCatalogMode(ctx, m.prefix, m.publisher.prefix, true)
 	if err != nil {
 		return err
+	}
+	// An unrelated expiry batch can wait through its own reader grace.
+	// Keep visiting children whose exact replacement is still current.
+	for range r.compactChildCandidates(current, current) {
+		defer func() { result = errors.Join(result, r.sweepCompactExpiryMetadata(ctx, f, false)) }()
+		break
 	}
 	successor, err := s.readCatalogRoot(ctx, m.prefix, batch.After)
 	if err != nil {
@@ -133,7 +140,7 @@ func (r *IntakeReclaimer) sweepManagedCompactExpiry(ctx context.Context,
 		return err
 	}
 	identity := *plan.Expiry
-	if identity.OrphanRoot != "" || identity.Last > proof.LooseComplete ||
+	if identity.OrphanRoot != "" || identity.Replacement != "" || identity.Last > proof.LooseComplete ||
 		!successor.Owners[0].omits(identity.First, identity.Last, identity.MaxMS) {
 		return ErrS3CatalogCoverage
 	}
@@ -189,6 +196,10 @@ func (r *IntakeReclaimer) compactExpiryHeld(ctx context.Context, roots IntakeRet
 		for _, hold := range endpoint.state.state.Holds {
 			if !hold.Until.IsZero() && !endpoint.state.now.Before(hold.Until) {
 				continue
+			}
+			if id.Replacement != "" && hold.Replacement != nil &&
+				slices.ContainsFunc(hold.Replacement.Children, func(g catalogGeneration) bool { return g.Manifest == id.Manifest }) {
+				return true, nil
 			}
 			for _, key := range hold.Keys {
 				if id.OrphanRoot != "" {
@@ -257,7 +268,13 @@ func (r *IntakeReclaimer) sweepCompactExpiryPlan(ctx context.Context, f IntakeCh
 	observe := retentionKeyObserver{source.client, source.bucket, source.timeout,
 		[]string{s3PublicationRoot + hex.EncodeToString([]byte(shard))}}
 	grace := max(plan.Grace, intakeRetentionMinimumGrace+r.timeout)
-	remark := mark.At.IsZero() || *mark.Compact != guard
+	if plan.Expiry.Replacement != "" {
+		grace = max(grace, p.fence.state.Compact.Grace, p.mirror.state.Compact.Grace)
+	}
+	// Child plans bind the grace to the exact merged identity. Appends
+	// can change both receipts while that merge and the child's absence
+	// remain true. The caller rechecks references on every guarded visit.
+	remark := mark.At.IsZero() || plan.Expiry.Replacement == "" && *mark.Compact != guard
 	if !remark && (p.receipt.now.Before(mark.At.Add(grace)) || p.mirror.now.Before(mark.At.Add(grace))) {
 		return false, nil
 	}
@@ -292,7 +309,7 @@ func (r *IntakeReclaimer) sweepCompactExpiryPlan(ctx context.Context, f IntakeCh
 		attempted := cursor.PageEnd != 0
 		end := cursor.PageEnd
 		if !attempted {
-			end = min(cursor.Next+retentionDeleteBatch, len(plan.Keys))
+			end = min(cursor.Next+plan.expiryDeleteBatch(), len(plan.Keys))
 			// Remove discovery before deleting any children. The plan
 			// retains those exact identities across a lost response.
 			if cursor.Next == 0 && plan.Expiry.OrphanRoot == "" {

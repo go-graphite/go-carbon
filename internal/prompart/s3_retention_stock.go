@@ -192,7 +192,7 @@ func (r *IntakeReclaimer) loadStockPrefix(ctx context.Context, prefix string) er
 		}
 		r.stock.add(key, uint64(size))
 		// A draft reserves its future receipt and cursor before activation.
-		if strings.HasPrefix(key, r.planPrefix) && validRetentionDigest(strings.TrimPrefix(key, r.planPrefix)) {
+		if strings.HasPrefix(key, r.planPrefix) && validRetentionDigest(r.deletePlanName(key)) {
 			r.stock.add(key+"/cursor", retentionCursorLimit)
 			r.stock.add(key+"/mark", uint64(r.markLimit()))
 		}
