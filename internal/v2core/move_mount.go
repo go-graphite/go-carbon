@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/cockroachdb/pebble"
@@ -25,6 +27,8 @@ type mountedPart struct {
 	key  []byte
 	path string
 }
+
+const mountIngestBatch = 512
 
 // MountVerifiedMove attaches name-keyed files to empty coverage without a
 // receiving ID catalog. The caller must fence intake across every producer and
@@ -324,8 +328,70 @@ func checkMountBindings(pin *pebble.Snapshot, id string, expected map[string]v2p
 }
 
 func (o *coreOwner) mount(ctx context.Context, parts []mountedPart, stats *MoveMountStats) error {
+	stage := filepath.Join(o.dir, ".move-mount-stage")
+	if err := os.RemoveAll(stage); err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	// Nearby catalog keys keep the binding SST ranges local. Within each
+	// window, stage disjoint data ranges together. All staged bindings remain
+	// hidden until the entire owner is ready to become visible.
+	slices.SortFunc(parts, func(a, b mountedPart) int { return bytes.Compare(a.key, b.key) })
 	batch := o.db.NewBatch()
 	defer batch.Close()
+	for window := range slices.Chunk(parts, mountIngestBatch) {
+		if err := o.stageMount(ctx, window, stage, batch, stats); err != nil {
+			return err
+		}
+	}
+	if batch.Empty() {
+		stats.PartsPublished += uint64(len(parts))
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	n := len(batch.Repr())
+	o.gc.mu.Lock()
+	err := batch.Commit(pebble.Sync)
+	if err == nil {
+		o.gc.moveEpoch++
+	}
+	o.gc.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	stats.BytesWritten += int64(n)
+	stats.PartsPublished += uint64(len(parts))
+	for _, p := range parts {
+		o.rollups.mounts = append(o.rollups.mounts, p.Descriptor)
+	}
+	return nil
+}
+
+func (o *coreOwner) stageMount(ctx context.Context, parts []mountedPart, stage string, activation *pebble.Batch, stats *MoveMountStats) error {
+	slices.SortFunc(parts, func(a, b mountedPart) int {
+		return bytes.Compare(a.Descriptor.FirstKey, b.Descriptor.FirstKey)
+	})
+	pending := make([]copiedPartIngest, 0, len(parts))
+	var lastKey []byte
+	ingest := func() error {
+		n, err := ingestCopiedParts(ctx, o.db, stage, pending, func() {
+			if o.stage != nil {
+				o.stage("move-mount-mid-batch")
+			}
+		})
+		if err != nil {
+			return err
+		}
+		stats.BytesWritten += n
+		pending = pending[:0]
+		if o.stage != nil {
+			o.stage("move-staged-part")
+			o.stage("move-mount-batch")
+		}
+		return nil
+	}
 	for _, p := range parts {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -351,42 +417,22 @@ func (o *coreOwner) mount(ctx context.Context, parts []mountedPart, stats *MoveM
 				return errors.New("coverage mount binding changed")
 			}
 		} else if errors.Is(err, pebble.ErrNotFound) {
-			n, err := ingestCopiedPart(ctx, o.db, o.dir, p.path, p.key, hidden)
-			if err != nil {
-				return err
+			if len(pending) > 0 && bytes.Compare(lastKey, p.Descriptor.FirstKey) >= 0 {
+				if err := ingest(); err != nil {
+					return err
+				}
 			}
-			stats.BytesWritten += n
-			if o.stage != nil {
-				o.stage("move-staged-part")
-			}
+			pending = append(pending, copiedPartIngest{path: p.path, coreKV: coreKV{Key: p.key, Value: hidden}})
+			lastKey = p.Descriptor.LastKey
 		} else {
 			return err
 		}
-		if err := batch.Set(p.key, visible, nil); err != nil {
+		if err := activation.Set(p.key, visible, nil); err != nil {
 			return err
 		}
 	}
-	if batch.Empty() {
-		stats.PartsPublished += uint64(len(parts))
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	n := len(batch.Repr())
-	o.gc.mu.Lock()
-	err := batch.Commit(pebble.Sync)
-	if err == nil {
-		o.gc.moveEpoch++
-	}
-	o.gc.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	stats.BytesWritten += int64(n)
-	stats.PartsPublished += uint64(len(parts))
-	for _, p := range parts {
-		o.rollups.mounts = append(o.rollups.mounts, p.Descriptor)
+	if len(pending) != 0 {
+		return ingest()
 	}
 	return nil
 }
