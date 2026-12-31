@@ -40,7 +40,7 @@ type compactExpiryFixture struct {
 	stale          string
 }
 
-func makeCompactExpiryFixture(t *testing.T, looseTail bool, class types.StorageClass, awsLists bool) compactExpiryFixture {
+func makeCompactExpiryFixture(t *testing.T, looseTail bool, class types.StorageClass, awsLists, coverage bool) compactExpiryFixture {
 	t.Helper()
 	source, cfg := compactCheckpointTestConfig(t)
 	if awsLists {
@@ -119,6 +119,14 @@ func makeCompactExpiryFixture(t *testing.T, looseTail bool, class types.StorageC
 	p = openJournalTestStore(t, cfg)
 	t.Cleanup(func() { _ = p.Close() })
 	x := compactExpiryFixture{p: p, cfg: cfg, source: source, mirror: mirror, mirrorRead: mirrorRead, stale: stale}
+	if coverage {
+		for i, endpoint := range []*journalObjectTestServer{source, mirror} {
+			prefix := [2]string{compactTestPrefix, mirrorRead.CatalogPrefix}[i]
+			endpoint.mu.Lock()
+			endpoint.checksumHeadPrefix = fmt.Sprintf("prom-pub-v1/%x", "prom-query-catalog-v1/"+prefix+"/generation/")
+			endpoint.mu.Unlock()
+		}
+	}
 	if class != "" {
 		// Enrollment needs an initial mirror. Recreate its immutable data
 		// over HTTP to exercise the copy plan on an empty destination key.
@@ -283,9 +291,44 @@ func compactExpiryReplies(t *testing.T, r *prompart.Reader, tail bool) []sealRet
 	return out
 }
 
+func TestPrometheusManagedCompactExpiryUsesCoverage(t *testing.T) {
+	x := makeCompactExpiryFixture(t, true, "", true, true)
+	before := compactExpiryReplies(t, x.p.Reader(), true)
+	endpoints := [2]*journalObjectTestServer{x.source, x.mirror}
+	for _, endpoint := range endpoints {
+		endpoint.mu.Lock()
+		endpoint.gets = nil
+		endpoint.mu.Unlock()
+	}
+	plan, err := x.p.catalogExpiry.PlanCompactCatalogExpiry(t.Context(), x.p.remoteRetentionWindow)
+	require(t, err)
+	if len(plan.Generations) != 1 {
+		t.Fatalf("expected one expiry generation, got %d", len(plan.Generations))
+	}
+	var bodyBytes [2]int
+	for i, endpoint := range endpoints {
+		endpoint.mu.Lock()
+		for _, key := range endpoint.gets {
+			if strings.HasPrefix(key, endpoint.checksumHeadPrefix) {
+				bodyBytes[i] += len(endpoint.objects[key].data)
+			}
+		}
+		endpoint.mu.Unlock()
+	}
+	if bodyBytes != [2]int{} {
+		t.Fatalf("expiry discovery reread archive bytes on primary/mirror: %v", bodyBytes)
+	}
+	t.Logf("expiry discovery archive bodies primary/mirror: %v B", bodyBytes)
+	require(t, x.p.catalogExpiry.CommitCompactCatalogExpiry(t.Context(), plan, x.p.Reader()))
+	after := compactExpiryReplies(t, x.p.Reader(), true)
+	if !slices.Equal(before[:4], after[:4]) || before[4] == after[4] {
+		t.Fatal("expiry changed the HTTP bytes or statuses for retained data")
+	}
+}
+
 func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 	t.Parallel()
-	x := makeCompactExpiryFixture(t, true, types.StorageClassGlacierIr, true)
+	x := makeCompactExpiryFixture(t, true, types.StorageClassGlacierIr, true, false)
 	p := x.p
 	base := p.journalLease.CheckpointFrontier()
 	hybrid := x.cfg.BlockS3.Read
@@ -511,7 +554,7 @@ func TestPrometheusManagedCompactExpiryRecoveryAndHolds(t *testing.T) {
 
 func TestPrometheusManagedCompactExpiryQuarantinesChangedGeneration(t *testing.T) {
 	t.Parallel()
-	x := makeCompactExpiryFixture(t, false, "", true)
+	x := makeCompactExpiryFixture(t, false, "", true, false)
 	p := x.p
 	before := p.journalLease.CheckpointFrontier().Base
 	if before.Through != 4 || before.Catalog.Through != 4 {
@@ -583,7 +626,7 @@ func TestPrometheusManagedCompactExpiryQuarantinesChangedGeneration(t *testing.T
 
 func TestPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T) {
 	t.Parallel()
-	x := makeCompactExpiryFixture(t, true, "", false)
+	x := makeCompactExpiryFixture(t, true, "", false, false)
 	appendIncrementTestBatch(t, x.p, compactExpiryLiveMS+40, 0x4014000000000000)
 	require(t, x.p.Close())
 	x.advance(2 * time.Second)

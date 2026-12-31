@@ -38,8 +38,9 @@ type compactClosureReceipt struct {
 }
 
 type verifiedCompactArchive struct {
-	Bodies  bool // The index and sample stream were opened and validated.
-	Objects []compactArchiveObject
+	Bodies   bool // The index and sample stream were opened and validated.
+	Objects  []compactArchiveObject
+	Coverage *compactArchiveCoverage `json:",omitempty"`
 }
 
 type compactArchiveObject struct {
@@ -104,7 +105,8 @@ func readCompactClosureReceipt(path string, binding v2part.Digest, mirror bool) 
 	}
 	for i, a := range r.Archive {
 		if len(a.Objects) == 0 || (len(a.Objects)-1)%len(compactArchivePartKinds) != 0 ||
-			a.Objects[0].Pin != mustCatalogPin(generations[i].Manifest) {
+			a.Objects[0].Pin != mustCatalogPin(generations[i].Manifest) ||
+			a.Coverage != nil && !a.validCoverage() {
 			return nil
 		}
 		for _, o := range a.Objects {
@@ -136,7 +138,10 @@ func (cache *compactClosureCache) store(r *compactClosureReceipt) {
 				} else {
 					a.inheritContentETags(prior)
 				}
-				upgraded = upgraded || a.Bodies != prior.Bodies || !slices.Equal(a.Objects, prior.Objects)
+				if a.Coverage == nil {
+					a.Coverage = prior.Coverage
+				}
+				upgraded = upgraded || a.Bodies != prior.Bodies || a.Coverage != prior.Coverage || !slices.Equal(a.Objects, prior.Objects)
 				merged.Archive[i] = a
 			}
 			if !upgraded {
@@ -200,16 +205,6 @@ func compactGenerationIndex(generations []catalogGeneration, g catalogGeneration
 	return i, sameCatalogGeneration(generations[i], g)
 }
 
-type compactClosureAuditKey struct{}
-
-type compactClosureAudit struct {
-	after, through uint64
-}
-
-func auditCompactClosure(ctx context.Context, after, through uint64) context.Context {
-	return context.WithValue(ctx, compactClosureAuditKey{}, compactClosureAudit{after, through})
-}
-
 type compactClosureInputs struct {
 	previous   *compactClosureReceipt // Structural evidence at this endpoint.
 	checked    *compactClosureReceipt // Already checked in this same operation.
@@ -244,8 +239,9 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 		retained = floor.Owners[0].Generations
 	}
 	audit, _ := ctx.Value(compactClosureAuditKey{}).(compactClosureAudit)
+	fullAudit := audit.hasGap(c.root.Owners[0])
 	audited := func(g catalogGeneration) bool {
-		return audit.through > audit.after && g.Last > audit.after && g.First <= audit.through
+		return fullAudit || audit.intersects(g.First, g.Last)
 	}
 	expected := make(map[string]compactArchiveObject)
 	if input.previous != nil && s.supportsCompactContentETags() {
@@ -278,12 +274,12 @@ func (s *s3ReadSource) verifyCompactClosure(ctx context.Context, prefix string, 
 		var a verifiedCompactArchive
 		var err error
 		if audited(g) {
-			// A byte check also catches damage hidden by stale endpoint
-			// metadata. Reclaim reads the archives covering its proof.
-			a, err = s.readCompactArchive(ctx, prefix, name, g, floatVerifyBodies)
-			if prior, ok := compactClosureArchive(input.previous, g); ok {
-				a.inheritContentETags(prior)
+			prior, _ := compactClosureArchive(input.previous, g)
+			authority := audit.authority
+			if fullAudit {
+				authority = compactCoverageAuthority{}
 			}
+			a, err = s.proveCompactArchive(ctx, prefix, name, g, authority, prior)
 		} else {
 			_, committed := compactGenerationIndex(retained, g)
 			a, err = s.verifyCompactArchive(ctx, prefix, name, g, input, committed, verification, listed)
@@ -319,6 +315,7 @@ func (s *s3ReadSource) verifyCompactArchive(ctx context.Context, prefix, name st
 		// The root pins the same structure in both buckets. The
 		// destination still checks every object in its own namespace.
 		a, retained = compactClosureArchive(input.copiedFrom, g)
+		a.Coverage = nil
 		a.updateContentETags(func(int, compactArchiveObject) string { return "" })
 	}
 	if retained && (a.Bodies || !requireBodies) {
@@ -453,6 +450,15 @@ func (s *s3ReadSource) readCompactArchive(ctx context.Context, prefix, name stri
 	}
 	if !slices.Equal(catalogTenants(blocks), g.Tenants) {
 		err = fmt.Errorf("%w: catalog tenant bounds differ from %q", ErrS3Corrupt, shard)
+	}
+	if reads, ok := ctx.Value(compactCoverageReadsKey{}).(*sync.Map); ok && len(blocks) != 0 {
+		coverage := &compactArchiveCoverage{MaxMS: compactExpiryMaxMS(blocks), ETags: make([]string, len(a.Objects))}
+		for i := range a.Objects {
+			if tag, found := reads.Load(a.key(shard, i)); found {
+				coverage.ETags[i] = tag.(string)
+			}
+		}
+		a.Coverage = coverage
 	}
 	return a, errors.Join(err, closeCatalogBlocks(blocks))
 }

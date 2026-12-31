@@ -112,14 +112,14 @@ func (r *IntakeReclaimer) PlanCompactCatalogExpiry(ctx context.Context, window t
 		if len(g.Tenants) == 0 || !g.expiresBefore(plan.RetainedBeforeMS) {
 			continue
 		}
-		local, err := s.captureExpiryGeneration(ctx, m.prefix, o.Owner, g, r)
+		local, err := r.captureProvedExpiryGeneration(ctx, m.primaryClosure.latest.Load(), current, receipt, g, false)
 		if err != nil {
 			return CatalogExpiryPlan{}, err
 		}
 		if local.MaxMS >= plan.RetainedBeforeMS {
 			continue
 		}
-		remote, err := m.destination.captureExpiryGeneration(ctx, m.copyPrefix, o.Owner, g, r)
+		remote, err := r.captureProvedExpiryGeneration(ctx, m.mirrorClosure.latest.Load(), destination, mirror, g, true)
 		if err != nil || local.catalogExpiryIdentity != remote.catalogExpiryIdentity {
 			return CatalogExpiryPlan{}, errors.Join(ErrS3CatalogCoverage, err)
 		}
@@ -410,8 +410,8 @@ func (r *IntakeReclaimer) refreshWritableCompactExpiry(ctx context.Context, read
 	return nil
 }
 
-// Verify the surviving graph. Discovery still reads the bodies of the
-// generations selected for expiry, and delete pages check their exact identities.
+// Verify the surviving graph. Expiry discovery verifies the selected
+// generations, and delete pages check their exact identities.
 func (m *compactProofReclaimer) verifyExpiryClosure(ctx context.Context, c committedCatalog, owner v2part.PartID) error {
 	s := m.publisher.catalogReadback()
 	receipt, err := s.readCatalogState(ctx, m.prefix)

@@ -216,6 +216,10 @@ func (p *S3BlockPublisher) VerifyCompactRecoveryBase(ctx context.Context, prefix
 	if err := s.verifyCatalogAnchor(ctx, prefix, c, owner, base.Catalog); err != nil {
 		return err
 	}
+	ctx, err = bindCompactCoverage(ctx, c, state, false)
+	if err != nil {
+		return err
+	}
 	name := hex.EncodeToString(owner[:])
 	if err := p.verifyCompactRecoveryClosure(ctx, s, prefix, c, owner, floor); err != nil {
 		return err

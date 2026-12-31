@@ -143,13 +143,19 @@ func (r *IntakeReclaimer) sweepCompactProofStep(ctx context.Context, verify func
 	if err != nil {
 		return false, err
 	}
-	// Read the archive bytes that replaced this cohort's loose coverage.
-	// Older generations still undergo live identity checks at both endpoints.
-	var previouslyCovered uint64
-	if cohort.Before.Base.Compact {
-		previouslyCovered = cohort.Before.Base.Catalog.Through
+	// Journal/checkpoint retirement and newly covered loose seals can
+	// advance independently. A generation may intersect either interval.
+	before, after := cohort.Before.Base, cohort.After
+	var coveredBefore uint64
+	if before.Compact {
+		coveredBefore = before.Catalog.Through
 	}
-	ctx = auditCompactClosure(ctx, previouslyCovered, cohort.After.Catalog.Through)
+	authority := compactCoverageScope(current, receipt)
+	audit := compactClosureAudit{primary: authority, intervals: [2]compactOrdinalInterval{
+		{before.Through, after.Through},
+		{coveredBefore, after.Catalog.Through},
+	}}
+	ctx = context.WithValue(ctx, compactClosureAuditKey{}, audit)
 	seal, err := verify(ctx, f.Base)
 	if err != nil {
 		return false, err
@@ -221,7 +227,7 @@ func (r *IntakeReclaimer) sweepCompactProofStep(ctx context.Context, verify func
 	verifiedRoots := func(roots IntakeRetentionRoots) bool {
 		proof := roots.compact.fence.state.Compact
 		return findCompactProgress(proof, progress) != nil && proof.Base == f.Base &&
-			roots.compact.catalog.etag == current.etag && roots.compact.catalog.pointer.Root == current.pointer.Root &&
+			compactCoverageScope(roots.compact.catalog, roots.compact.receipt) == authority &&
 			r.compactClockAgrees(now, roots.compact.receipt.now) && roots.Catalog.Through >= f.Base.Catalog.Through
 	}
 	var waiting, advanced bool

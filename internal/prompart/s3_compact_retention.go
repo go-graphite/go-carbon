@@ -627,6 +627,10 @@ func (m *compactProofReclaimer) verifyDestination(ctx context.Context, seals str
 	if err != nil {
 		return c, receipt, err
 	}
+	ctx, err = bindCompactCoverage(ctx, c, receipt, true)
+	if err != nil {
+		return c, receipt, err
+	}
 	_, err = m.verifyClosure(ctx, c, owner, true, nil, verification, floor)
 	return c, receipt, err
 }

@@ -159,10 +159,7 @@ func (s *s3ReadSource) captureExpiryGeneration(ctx context.Context, prefix, owne
 	if err != nil {
 		return CatalogExpiryGeneration{}, err
 	}
-	maxMS := int64(math.MinInt64)
-	for _, block := range blocks {
-		maxMS = max(maxMS, block.manifest.SourceBounds.MaxTime-1, block.parts[0].desc.MaxMS)
-	}
+	maxMS := compactExpiryMaxMS(blocks)
 	if err := errors.Join(holdCatalogPublication(keys, shard, pin, blocks), closeCatalogBlocks(blocks)); err != nil {
 		return CatalogExpiryGeneration{}, err
 	}
@@ -207,6 +204,14 @@ func (s *s3ReadSource) captureExpiryGeneration(ctx context.Context, prefix, owne
 		item.keys = append(item.keys, ref)
 	}
 	return item, nil
+}
+
+func compactExpiryMaxMS(blocks []sealedBlock) int64 {
+	maxMS := int64(math.MinInt64)
+	for _, block := range blocks {
+		maxMS = max(maxMS, block.manifest.SourceBounds.MaxTime-1, block.parts[0].desc.MaxMS)
+	}
+	return maxMS
 }
 
 func (s *s3ReadSource) captureCompactExpiryKey(ctx context.Context, key string) (intakeDeleteKey, error) {
