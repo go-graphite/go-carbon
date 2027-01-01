@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           # Required: the golangci-lint version to run. Pinned to an exact
           # version so CI results are reproducible; bump it deliberately.
