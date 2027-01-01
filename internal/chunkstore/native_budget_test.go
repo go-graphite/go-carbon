@@ -10,7 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// Concurrent native imports share the store memory budget and receive 1 GiB of scratch per worker in the 8 GiB fixture.
+// Scratch allowances for all workers across concurrent native imports fit within one configured store memory budget.
 func TestPerfNativeImportConcurrencyBudgetAndCancellation(t *testing.T) {
 	for _, tc := range []struct {
 		imports, workers int
@@ -23,13 +23,14 @@ func TestPerfNativeImportConcurrencyBudgetAndCancellation(t *testing.T) {
 			t.Fatalf("%+v: %v", tc, err)
 		}
 	}
-	s, err := Open("/store", Options{fs: vfs.NewMem(), NativeImportConcurrency: 2, NativeCombineWorkers: 4, NativeCombineMemory: 8 << 30, CacheSize: 1 << 20, MemTableSize: 1 << 20})
+	options := Options{fs: vfs.NewMem(), NativeImportConcurrency: 2, NativeCombineWorkers: 4, NativeCombineMemory: 12 << 30, CacheSize: 1 << 20, MemTableSize: 1 << 20}
+	s, err := Open("/store", options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if s.nativeWorkerMemory() != 1<<30 {
-		t.Fatal("budget multiplied")
+	if scratch := s.nativeWorkerMemory(); scratch <= 0 || scratch*int64(s.NativeImportConcurrency()*s.nativeCombineWorkers) > options.NativeCombineMemory {
+		t.Fatalf("per-worker scratch %d multiplied across imports exceeds store budget %d", scratch, options.NativeCombineMemory)
 	}
 	a, err := s.admitNative(context.Background())
 	if err != nil {

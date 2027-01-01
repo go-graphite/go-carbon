@@ -248,32 +248,26 @@ func TestPromHistoryStreamSpoolUnavailable(t *testing.T) {
 	}
 }
 
-// Prometheus history Select spills staged rows at 128 rows or 64 KiB.
+// Prometheus history Select stages at most 128 rows and 64 KiB in memory before spilling, without changing the response bytes.
 func TestPerfSelectSpoolRowAndByteBatches(t *testing.T) {
-	const batchRows, batchBytes = 128, 64 << 10
-	if selectBatchRows != batchRows || selectBatchBytes != batchBytes {
-		t.Fatalf("Select spool allows %d rows and %d bytes, want %d rows and %d bytes", selectBatchRows, selectBatchBytes, batchRows, batchBytes)
-	}
-	for _, size := range []int{1, batchBytes + 1} {
+	const maxRows, maxBytes = 128, 64 << 10
+	for _, workload := range []struct{ rows, bytes int }{{maxRows + 1, 1}, {maxRows + 1, 1024}, {1, maxBytes + 1}} {
 		var expected bytes.Buffer
 		spool := &selectSpool{batch: make([]byte, 0, selectBatchBytes)}
 		t.Cleanup(spool.close)
-		count := 1
-		if size == 1 {
-			count = batchRows
-		}
-		for i := range count {
-			frame := bytes.Repeat([]byte{byte(i)}, size)
-			if size == 1 && spool.file != nil {
-				t.Fatalf("spilled before the row bound at row %d", i)
-			}
+		for index := range workload.rows {
+			frame := bytes.Repeat([]byte{byte(index)}, workload.bytes)
 			_, err := spool.Write(frame)
 			selectMust(t, finishSelectSpoolRow(err, spool))
 			_, _ = expected.Write(frame)
+			if spool.rows > maxRows || cap(spool.batch) > maxBytes {
+				t.Fatalf("Select spool staged %d rows in a %d-byte buffer", spool.rows, cap(spool.batch))
+			}
 		}
-		if spool.file == nil || len(spool.batch) != 0 {
-			t.Fatal("expected a disk spill at the batch boundary")
+		if spool.file == nil {
+			t.Fatalf("Select did not spill %d rows of %d bytes", workload.rows, workload.bytes)
 		}
+		selectMust(t, spool.flush())
 		_, err := spool.file.Seek(0, io.SeekStart)
 		selectMust(t, err)
 		got, err := io.ReadAll(spool.file)

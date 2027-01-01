@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
@@ -20,24 +21,79 @@ import (
 	"github.com/golang/snappy"
 )
 
-// Buckyd defaults to a 160 MiB transfer body limit.
+// By default, Buckyd accepts a declared transfer size of 128 MiB but rejects sizes above 160 MiB before reading the body.
 func TestPerfBuckydTransferBodyLimit(t *testing.T) {
 	_, db := testService(t)
 	service, err := New(Config{TmpDir: t.TempDir()}, db)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := service.config.MaxBodyBytes; got != 160<<20 {
-		t.Fatalf("transfer body limit = %d bytes, want 160 MiB", got)
+	for _, fixture := range []struct {
+		size   int64
+		status int
+	}{{128 << 20, http.StatusOK}, {160<<20 + 1, http.StatusRequestEntityTooLarge}} {
+		metadata, err := json.Marshal(MetricData{Size: fixture.size})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: nil}
+		response.Header.Set("X-Metric-Stat", string(metadata))
+		_, status, err := service.validateOffloadResponse(response)
+		if status != fixture.status {
+			t.Errorf("declared transfer body %d bytes: got HTTP %d, want %d (%v)", fixture.size, status, fixture.status, err)
+		}
 	}
 }
 
-// Buckyd limits HTTP header reads to 10 seconds.
+// An incomplete Buckyd HTTP request header occupies its connection for at most 10 seconds.
 func TestPerfBuckydReadHeaderTimeout(t *testing.T) {
-	if got := newHTTPServer("", http.NewServeMux()).ReadHeaderTimeout; got != 10*time.Second {
-		t.Fatalf("header read timeout = %s, want 10s", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		client, peer := net.Pipe()
+		defer client.Close()
+		listener := &headerTestListener{conns: make(chan net.Conn, 1), addr: peer.LocalAddr()}
+		listener.conns <- peer
+		server := newHTTPServer("", http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			t.Error("handler received an incomplete header")
+		}))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = server.Serve(listener)
+		}()
+		defer func() {
+			_ = server.Close()
+			<-done
+		}()
+		if err := client.SetDeadline(time.Now().Add(10*time.Second + time.Nanosecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: slow"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("incomplete header did not release its connection within 10s: %v", err)
+		}
+	})
 }
+
+type headerTestListener struct {
+	conns chan net.Conn
+	addr  net.Addr
+}
+
+func (listener *headerTestListener) Accept() (net.Conn, error) {
+	if conn, ok := <-listener.conns; ok {
+		return conn, nil
+	}
+	return nil, net.ErrClosed
+}
+
+func (listener *headerTestListener) Close() error {
+	close(listener.conns)
+	return nil
+}
+
+func (listener *headerTestListener) Addr() net.Addr { return listener.addr }
 
 func testService(t *testing.T) (*Service, *chunkstore.Store) {
 	t.Helper()

@@ -24,24 +24,22 @@ import (
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
-// Mimir history downloads index sections in ranges of up to 128 MiB.
+// Mimir history covers a 270 MiB index section in at most 3 contiguous range GETs of at most 128 MiB each.
 func TestPerfIndexSectionRuns(t *testing.T) {
 	const mib = 1 << 20
-	for _, tt := range []struct {
-		start, end int64
-		want       [][2]int64
-	}{
-		{17, 17, nil},
-		{17, 29, [][2]int64{{17, 12}}},
-		{101, 101 + 128*mib, [][2]int64{{101, 128 * mib}}},
-		{101, 101 + 270*mib, [][2]int64{{101, 128 * mib}, {101 + 128*mib, 128 * mib}, {101 + 256*mib, 14 * mib}}},
-	} {
-		var got [][2]int64
-		for offset, length := range sectionRuns(tt.start, tt.end, sectionRunBytes) {
-			got = append(got, [2]int64{offset, length})
+	for _, size := range []int64{0, 12, 128 * mib, 270 * mib} {
+		const start = 101
+		next, end := int64(start), start+size
+		calls := 0
+		for offset, length := range sectionRuns(start, end, sectionRunBytes) {
+			if offset != next || length <= 0 || length > 128*mib || offset+length > end {
+				t.Fatalf("section of %d bytes: invalid range at %d with length %d, next offset %d", size, offset, length, next)
+			}
+			next += length
+			calls++
 		}
-		if !slices.Equal(got, tt.want) {
-			t.Errorf("section [%d,%d) split into %v, want %v", tt.start, tt.end, got, tt.want)
+		if next != end || calls > 3 {
+			t.Errorf("section of %d bytes: %d ranges cover %d bytes (want full coverage in at most 3)", size, calls, next-start)
 		}
 	}
 }

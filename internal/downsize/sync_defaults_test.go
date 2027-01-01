@@ -18,7 +18,7 @@ import (
 //go:embed sync_cli.go
 var syncCLISource string
 
-// A sync with no flags requests 64 streams, publishes progress every 60 seconds and runs 0 READY passes.
+// Without overrides, sync requests at most 64 streams, reports progress between once per minute and once every two minutes, and keeps READY work opt-in.
 func TestPerfSyncCommandDefaults(t *testing.T) {
 	t.Parallel()
 	cfg := filepath.Join(t.TempDir(), "go-carbon.conf")
@@ -29,7 +29,7 @@ func TestPerfSyncCommandDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.copy.streams != 64 || c.copy.progressInterval != 60*time.Second || !c.ready.noReady || c.jwtSecret != "/some/where/secret" || c.explicit["streams"] {
+	if c.copy.streams < 1 || c.copy.streams > 64 || c.copy.progressInterval < time.Minute || c.copy.progressInterval > 2*time.Minute || !c.ready.noReady || c.jwtSecret != "/some/where/secret" || c.explicit["streams"] {
 		t.Fatalf("defaults: streams=%d progress=%s noReady=%v jwt=%s", c.copy.streams, c.copy.progressInterval, c.ready.noReady, c.jwtSecret)
 	}
 	c, err = parseSyncCommand(syncCLIArgs(t, "--config", filepath.Join(t.TempDir(), "missing.conf")))

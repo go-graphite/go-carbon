@@ -171,30 +171,28 @@ func TestQueueConcurrentRestoreLiveWriteout(t *testing.T) {
 	}
 }
 
-// By default, scanning a writeout shard with 400 ready metrics yields between regions instead of scanning the shard in 1 pass.
+// A default writeout scan of a shard with 400 ready metrics examines at most 256 table slots per lock visit.
 func TestPerfQueueScanYieldEscape(t *testing.T) {
 	c := New()
-	if !c.settings.Load().(*cacheSettings).writeoutScanYield {
-		t.Fatal("scan yielding must default on")
-	}
+	t.Cleanup(c.Stop)
 	shard := c.data[0]
 	for i := range 400 {
 		name := fmt.Sprintf("escape.%d", i)
 		shard.items.set(name, newItem(name, 0))
 	}
-	for _, on := range []bool{true, false, true} {
-		c.SetWriteoutScanYield(on)
-		var scan queueScan
-		q, _, more := scan.appendRegion(shard, time.Now(), c.settings.Load().(*cacheSettings), false, Noop, nil)
-		if more != on {
-			t.Fatalf("yield=%t more=%t", on, more)
+	var scan queueScan
+	queued := make(queue, 0, len(shard.items.slots))
+	settings := c.settings.Load().(*cacheSettings)
+	now := time.Now()
+	for more := true; more; {
+		start := scan.start
+		queued, _, more = scan.appendRegion(shard, now, settings, false, Noop, queued)
+		if visited := scan.start - start; visited <= 0 || visited > 256 {
+			t.Fatalf("one lock visit examined %d slots, want 1–256", visited)
 		}
-		for more {
-			q, _, more = scan.appendRegion(shard, time.Now(), c.settings.Load().(*cacheSettings), false, Noop, q)
-		}
-		if len(q) != 400 {
-			t.Fatalf("yield=%t queued %d metrics", on, len(q))
-		}
+	}
+	if len(queued) != 400 {
+		t.Fatalf("queued %d metrics, want 400", len(queued))
 	}
 }
 

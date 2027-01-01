@@ -118,14 +118,15 @@ func TestBulkRequiresExplicitRootWildcard(t *testing.T) {
 	}
 }
 
-// Transfer admission defaults to a 0-byte compaction-debt threshold, which disables debt-only pauses.
+// Default transfer admission continues during compaction debt alone but pauses on foreground storage pressure.
 func TestPerfTransferDebtLimit(t *testing.T) {
 	s, _ := testService(t)
-	if s.TransferMaxCompactionDebt() != 0 {
-		t.Fatalf("default debt limit %d, want 0 (no debt check)", s.TransferMaxCompactionDebt())
-	}
+	startupLimit := s.config.TransferMaxCompactionDebt
 	if s.storagePressure(chunkstore.Stats{CompactionDebt: 1 << 40}) {
 		t.Fatal("default config paused transfers on compaction debt alone")
+	}
+	if !s.storagePressure(chunkstore.Stats{CompactionDebt: 1 << 40, WriteStallActive: true}) {
+		t.Fatal("default config admitted transfers during a foreground write stall")
 	}
 	for _, c := range []struct {
 		limit, debt int64
@@ -143,7 +144,7 @@ func TestPerfTransferDebtLimit(t *testing.T) {
 			t.Errorf("limit %d debt %d: paused %v, want %v", c.limit, c.debt, got, c.paused)
 		}
 	}
-	if s.config.TransferMaxCompactionDebt != 0 {
+	if s.config.TransferMaxCompactionDebt != startupLimit {
 		t.Fatal("live updates changed immutable startup config")
 	}
 	s.SetTransferMaxCompactionDebt(-1)

@@ -15,6 +15,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/go-graphite/go-whisper"
 	"go.uber.org/zap"
 )
 
@@ -161,29 +162,54 @@ func TestPerfFetchWorkersBoundConcurrency(t *testing.T) {
 	}
 }
 
-// A render without a worker override allows 2 fetch workers per execution thread.
+// For a wide render, default fetch concurrency can fill the available execution threads but never exceeds twice that count.
 func TestPerfFetchWorkersDefault(t *testing.T) {
-	previous := runtime.GOMAXPROCS(1)
+	previous := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(previous)
-	listener, files, leaves := fetchWorkersFixtureOnFS(t, 6, "/store", vfs.NewMem())
-	synctest.Test(t, func(t *testing.T) {
-		entered, release, done := make(chan struct{}, 6), make(chan struct{}), make(chan int, 1)
-		listener.cacheGet = func(string) []points.Point {
-			entered <- struct{}{}
-			<-release
-			return nil
-		}
-		go func() {
-			responses, _ := listener.fetchData(t.Context(), "fetch.*", "", files, leaves, nil, 1789999872, 1790000000)
-			done <- len(responses)
-		}()
-		synctest.Wait()
-		calls := len(entered)
-		close(release)
-		if responses := <-done; responses != len(files) || calls != 2 {
-			t.Fatalf("got %d responses and %d concurrent calls, want %d and 2", responses, calls, len(files))
-		}
-	})
+	for _, threads := range []int{1, 2, 4} {
+		runtime.GOMAXPROCS(threads)
+		synctest.Test(t, func(t *testing.T) {
+			listener := newCacheOnlyListener(t, "/store", nil, whisper.Average, 0)
+			listener.legacyWhisperDisabled.Store(true)
+			files, leaves := make([]string, 12), make([]bool, 12)
+			for index := range files {
+				files[index], leaves[index] = fmt.Sprintf("fetch.metric%d", index), true
+			}
+			now := int32(listener.storageNow().Unix())
+			entered, release, done := make(chan string, len(files)+1), make(chan struct{}), make(chan int, 1)
+			listener.cacheGet = func(metric string) []points.Point {
+				select {
+				case entered <- metric:
+				default:
+					t.Error("fetch called more than once per metric")
+				}
+				<-release
+				return []points.Point{{Timestamp: int64(now) - 60, Value: 1}}
+			}
+			go func() {
+				responses, _ := listener.fetchData(t.Context(), "fetch.*", "", files, leaves, nil, now-120, now)
+				done <- len(responses)
+			}()
+			synctest.Wait()
+			peak := len(entered)
+			close(release)
+			responses := <-done
+			if peak < threads || peak > 2*threads {
+				t.Errorf("%d execution threads allowed %d concurrent fetches, want %d–%d", threads, peak, threads, 2*threads)
+			}
+			close(entered)
+			seen := make(map[string]bool)
+			for metric := range entered {
+				if seen[metric] {
+					t.Errorf("fetched metric %q more than once", metric)
+				}
+				seen[metric] = true
+			}
+			if responses != len(files) || len(seen) != len(files) {
+				t.Fatalf("got %d responses for %d fetched metrics, want %d", responses, len(seen), len(files))
+			}
+		})
+	}
 }
 
 func BenchmarkFetchWorkers(b *testing.B) {

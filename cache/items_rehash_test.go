@@ -50,18 +50,25 @@ func namesOnShard(prefix string, count int, shard uint64) []string {
 	return names
 }
 
-// A write-cache table with 1,024 slots does not grow until the 641st live item is admitted.
+// An insert-only write-cache table avoids growth through 60% live occupancy and starts growing before live occupancy exceeds 75%.
 func TestPerfItemMapLoadFactor(t *testing.T) {
-	table := newItemTable(1024)
-	for index := range 640 {
-		metric := fmt.Sprintf("load.%d", index)
+	const slots = 1024
+	table := newItemTable(slots)
+	for index := range slots * 3 / 4 {
 		if size := table.rehashSize(); size != 0 {
-			t.Fatalf("item %d requests %d slots, want no rebuild", index+1, size)
+			if index < slots*3/5 {
+				t.Fatalf("table starts growing with %d of %d slots occupied, want at least 60%%", index, slots)
+			}
+			if size <= slots {
+				t.Fatalf("insert-only table requests %d slots without growing past %d", size, slots)
+			}
+			return
 		}
+		metric := fmt.Sprintf("load.%d", index)
 		table.set(metric, newItem(metric, 0))
 	}
-	if size := table.rehashSize(); size != 2048 {
-		t.Fatalf("item 641 requests %d slots, want 2048", size)
+	if size := table.rehashSize(); size <= slots {
+		t.Fatalf("next insert at 75%% occupancy requests %d slots, want growth", size)
 	}
 }
 
@@ -140,24 +147,29 @@ func TestIncrementalRehashWriteoutOracle(t *testing.T) {
 	}
 }
 
-// A write-cache insert that starts incremental rehashing scans 64 slots.
+// A write-cache insert that starts incremental rehashing scans at most 64 old slots before releasing the shard for other work.
 func TestPerfItemRehashBoundsAndMutations(t *testing.T) {
-	m := newItemTable(4096)
-	for i := range 2560 {
-		name := fmt.Sprintf("bounded.%d", i)
+	const slots = 4096
+	m := newItemTable(slots)
+	count := 0
+	for ; count < slots && m.rehashSize() == 0; count++ {
+		name := fmt.Sprintf("bounded.%d", count)
 		m.set(name, newItem(name, 0))
+	}
+	if count == slots {
+		t.Fatal("table reached capacity without starting growth")
 	}
 	original := &m.slots[0]
 	m.set("trigger", newItem("trigger", 0))
-	if m.rebuilding == nil || m.rehashCursor != 64 || &m.slots[0] != original {
-		t.Fatal("rehash was not bounded to one step")
+	if m.rebuilding == nil || m.rehashCursor <= 0 || m.rehashCursor > 64 || &m.slots[0] != original {
+		t.Fatalf("first rehash step scanned %d slots, want 1–64 without replacing the active table", m.rehashCursor)
 	}
 	// Mutations to copied and uncopied slots must both reach the replacement.
 	want := map[string]*item{}
 	for name, it := range m.all {
 		want[name] = it
 	}
-	for i := range 2560 {
+	for i := range count {
 		name := fmt.Sprintf("bounded.%d", i)
 		if i%3 == 0 {
 			m.remove(name)

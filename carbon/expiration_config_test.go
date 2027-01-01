@@ -45,24 +45,22 @@ store-expiration-max-compaction-debt = 10000000
 	}
 }
 
-// By default, shared-store expiration checks every hour, scans up to 100,000 names per second and deletes up to 100 names per second with 8 workers.
+// Opt-in shared-store expiration schedules at most one sweep per hour, scans at most 100,000 names per second, and budgets at most 100 deletes per second across its workers.
 func TestPerfStoreExpirationConfigDefaults(t *testing.T) {
-	cfg := NewConfig()
-	if got := cfg.Whisper.StoreExpiration.Value(); got != 0 {
-		t.Fatalf("expiration = %v, want 0", got)
-	}
-	if got := cfg.Whisper.StoreExpirationFilename; got != "" {
-		t.Fatalf("expiration file = %q, want empty", got)
-	}
-	if got := cfg.Whisper.StoreExpirationCheckInterval.Value(); got != time.Hour {
-		t.Fatalf("check interval = %v, want 1h", got)
-	}
-	if got := cfg.Whisper.StoreExpirationScanRate; got != 100_000 {
-		t.Fatalf("scan rate = %d, want 100000", got)
-	}
-	if cfg.Whisper.StoreExpirationDryRun || cfg.Whisper.StoreExpirationDeleteWorkers != 8 || cfg.Whisper.StoreExpirationDeleteRate != 100 || cfg.Whisper.StoreExpirationMaxDeletes != 10_000 || cfg.Whisper.StoreExpirationMaxL0 != 6 || cfg.Whisper.StoreExpirationMaxDebt != 1<<30 {
-		t.Fatal("unexpected expiration safety defaults")
-	}
+	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
+		settings := cfg.Whisper
+		if settings.StoreExpiration.Value() != 0 || settings.StoreExpirationFilename != "" {
+			t.Fatal("expiration enabled without an explicit policy")
+		}
+		interval, scan := settings.StoreExpirationCheckInterval.Value(), settings.StoreExpirationScanRate
+		deletes, workers := settings.StoreExpirationDeleteRate, settings.StoreExpirationDeleteWorkers
+		if interval < time.Hour || scan <= 0 || scan > 100_000 || deletes <= 0 || deletes > 100 || workers <= 0 || workers > deletes {
+			t.Fatalf("expiration budget: sweep interval=%v scans/s=%d deletes/s=%d workers=%d", interval, scan, deletes, workers)
+		}
+		if settings.StoreExpirationMaxDeletes <= 0 || settings.StoreExpirationMaxL0 <= 0 || settings.StoreExpirationMaxDebt <= 0 {
+			t.Fatal("expiration must retain its per-sweep and storage-pressure guards")
+		}
+	})
 }
 
 func TestStoreExpirationSafetySettingsDoNotEnableExpiration(t *testing.T) {

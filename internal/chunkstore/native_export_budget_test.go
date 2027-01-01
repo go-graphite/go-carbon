@@ -13,18 +13,20 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// Automatic native export admission adds 1 stream per 8 execution threads, with a floor of 1 and a ceiling of 16.
+// Automatic native export admission keeps at least one stream available, with a total scratch planning charge of at most 272 GiB and at most one stream per eight execution threads on larger hosts.
 func TestPerfAutomaticNativeExportConcurrency(t *testing.T) {
+	const scratchBudget = 272 << 30
 	previous := runtime.GOMAXPROCS(0)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
-	for _, fixture := range []struct{ threads, streams int }{{1, 1}, {8, 1}, {15, 1}, {16, 2}, {64, 8}, {128, 16}, {256, 16}} {
-		runtime.GOMAXPROCS(fixture.threads)
-		if got := AutoNativeExportConcurrency(); got != fixture.streams {
-			t.Errorf("%d execution threads admitted %d exports, want %d", fixture.threads, got, fixture.streams)
+	for _, threads := range []int{1, 8, 15, 16, 64, 128, 256, 512} {
+		runtime.GOMAXPROCS(threads)
+		got := AutoNativeExportConcurrency()
+		if cpuBudget := max(1, threads/8); got < 1 || got > cpuBudget {
+			t.Errorf("%d execution threads: %d exports outside CPU allowance [1, %d]", threads, got, cpuBudget)
 		}
-	}
-	if err := ValidateNativeExportConcurrency(16); err != nil || ValidateNativeExportConcurrency(17) == nil {
-		t.Fatal("the explicit export ceiling is not 16")
+		if charge := int64(got) * NativeExportMemoryPerStream; charge > scratchBudget {
+			t.Errorf("%d exports charge %d bytes of scratch, budget %d", got, charge, scratchBudget)
+		}
 	}
 }
 

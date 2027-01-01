@@ -6,25 +6,34 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// The exact chunk store queues at most 4 memtables before stalling writes when each memtable is 2 GiB.
+// By default, the exact chunk store caps unflushed memtable capacity at 8 GiB to bound the amount of WAL data replayed on restart.
 // Every queued memtable is replayed from the WAL before a restarted store
 // serves, so large memtables get a shallower queue.
 func TestPerfMemTableQueueIsBoundedByBytes(t *testing.T) {
 	t.Parallel()
-	for _, c := range []struct {
-		size uint64
-		want int
-	}{{256 << 20, 16}, {1 << 30, 8}, {2 << 30, 4}, {3 << 30, 4}} {
-		s, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: c.size})
+	const budget = 8 << 30
+	exceptions := map[uint64]struct {
+		bytes  uint64
+		reason string
+	}{
+		3 << 30: {12 << 30, "The exact store keeps a four-memtable floor to absorb flush stalls during bulk writes."},
+	}
+	for _, size := range []uint64{256 << 20, 1 << 30, 2 << 30, 3 << 30} {
+		s, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: size})
 		if err != nil {
 			t.Fatal(err)
 		}
 		got := s.pebbleOptions.MemTableStopWritesThreshold
+		capacity := uint64(got) * s.pebbleOptions.MemTableSize
 		if err := s.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if got != c.want {
-			t.Fatalf("memtable size %d: queue %d, want %d", c.size, got, c.want)
+		exception, listed := exceptions[size]
+		if capacity > budget && (!listed || capacity != exception.bytes) {
+			t.Errorf("memtable size %d: unflushed capacity %d exceeds %d bytes", size, capacity, budget)
+		}
+		if capacity <= budget && listed {
+			t.Errorf("memtable size %d: remove stale exception (%s); capacity is now %d bytes", size, exception.reason, capacity)
 		}
 	}
 }

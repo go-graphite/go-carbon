@@ -2,35 +2,40 @@ package cache
 
 import (
 	"io"
+	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Capture replay reserves 0 extra name bytes for an active metric and 1,024 bytes plus the name length for a missing metric.
+// Capture replay charges no extra name bytes for an active metric and covers the headers and name of a missing metric with at most 1 KiB of overhead beyond its name length.
 func TestPerfCaptureReplayNamePrice(t *testing.T) {
 	core := New()
 	defer core.Stop()
-	const name = "perf.capture.price"
-	check := func(want int64) {
+	check := func(name string, minimum, maximum int64) {
 		t.Helper()
 		for _, price := range []int64{
 			core.RecoveryMetricBytes([]byte(name)),
 			core.ResolveRecoveryMetric([]byte(name)).OverheadBytes(),
 			core.ResolveRecoveryMetricString(name).OverheadBytes(),
 		} {
-			if price != want {
-				t.Errorf("metric name price is %d bytes, want %d", price, want)
+			if price < minimum || price > maximum {
+				t.Errorf("metric name price is %d bytes for a %d-byte name, want %d–%d", price, len(name), minimum, maximum)
 			}
 		}
 	}
-	check(1024 + int64(len(name)))
-	core.AddRecovered(points.OnePoint(name, 1, 1))
-	check(0)
-	if _, ok := core.PopNotConfirmed(name); !ok {
-		t.Fatal("active metric missing from writeout")
+	for _, name := range []string{"capture.short", "capture." + strings.Repeat("name.", 512) + "long"} {
+		minimum := int64(unsafe.Sizeof(item{})+unsafe.Sizeof(points.Points{})) + int64(len(name))
+		maximum := 1<<10 + int64(len(name))
+		check(name, minimum, maximum)
+		core.AddRecovered(points.OnePoint(name, 1, 1))
+		check(name, 0, 0)
+		if _, ok := core.PopNotConfirmed(name); !ok {
+			t.Fatal("active metric missing from writeout")
+		}
+		check(name, minimum, maximum)
 	}
-	check(1024 + int64(len(name)))
 }
 
 type perfDumpWriter func([]byte) (int, error)

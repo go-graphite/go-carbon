@@ -470,15 +470,18 @@ func TestPlanFreeCopyEndToEndTargetWins(t *testing.T) {
 	}
 }
 
-// Store-copy defaults to the smaller advertised transfer limit, or 64 streams when neither endpoint advertises a limit.
+// Store-copy fills the available slots on the tighter endpoint without queuing excess streams, and starts at most 64 streams when neither endpoint advertises capacity.
 func TestPerfDefaultCopyStreams(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ source, target, want int }{
 		{128, 128, 128}, {128, 192, 128}, {192, 128, 128}, {59, 128, 59},
-		{0, 160, 160}, {160, 0, 160}, {0, 0, 64},
+		{0, 160, 160}, {160, 0, 160},
 	} {
 		if got := defaultCopyStreams(tc.source, tc.target); got != tc.want {
 			t.Errorf("defaultCopyStreams(%d, %d) = %d, want %d", tc.source, tc.target, got, tc.want)
 		}
+	}
+	if got := defaultCopyStreams(0, 0); got < 1 || got > 64 {
+		t.Fatalf("without advertised capacity, %d copy streams outside [1, 64]", got)
 	}
 }

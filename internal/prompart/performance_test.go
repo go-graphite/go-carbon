@@ -1,16 +1,43 @@
 package prompart
 
 import (
+	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/s3store"
 )
 
-// Prometheus compact proof retirement allows up to 1,000 keys in one delete page.
+// Prometheus compact proof retirement covers 2,000 loose-seal data keys in at most 3 delete pages of at most 1,000 keys, after separate slot and manifest deletes.
 func TestPerfCompactDeletePageLimit(t *testing.T) {
-	if compactDeletePageLimit != 1000 {
-		t.Fatalf("compact delete page has %d keys, want 1000", compactDeletePageLimit)
+	const dataKeys = 2000
+	plan := intakeDeletePlan{
+		Compact:      &compactProofPlan{Phase: compactLooseSeals, Loose: &compactLooseSeal{}},
+		SealSlot:     "seal",
+		SealManifest: "seal/manifest",
+		Keys:         make([]intakeDeleteKey, 0, 2+dataKeys),
+	}
+	plan.Keys = append(plan.Keys, intakeDeleteKey{Key: plan.SealSlot}, intakeDeleteKey{Key: plan.SealManifest})
+	for index := range dataKeys {
+		plan.Keys = append(plan.Keys, intakeDeleteKey{Key: fmt.Sprintf("seal/data/%04d", index)})
+	}
+	reclaimer := &IntakeReclaimer{}
+	for next := range 2 {
+		if end := reclaimer.compactDeletePageEnd(plan, next); end != next+1 {
+			t.Fatalf("control key at offset %d shared a delete page ending at %d", next, end)
+		}
+	}
+	pages := 0
+	for next := 2; next < len(plan.Keys); pages++ {
+		end := reclaimer.compactDeletePageEnd(plan, next)
+		if keys := end - next; keys <= 0 || keys > 1000 || end > len(plan.Keys) {
+			t.Fatalf("compact delete page has %d keys at offset %d", keys, next)
+		}
+		next = end
+	}
+	if pages > 3 {
+		t.Fatalf("retiring %d loose-seal data keys needs %d delete pages, want at most 3", dataKeys, pages)
 	}
 }
 
@@ -35,17 +62,19 @@ func TestPerfFinalCompactPrefix(t *testing.T) {
 	}
 }
 
-// Prometheus S3 journal batching defaults to 32 MiB and allows a window of at most 5 seconds and a budget of at most 256 MiB.
+// Prometheus S3 journal batching bounds its collection window at 5 seconds and its configured and default group budgets at 256 MiB.
 func TestPerfIntakeJournalGroupBounds(t *testing.T) {
-	if DefaultIntakeGroupBytes != 32<<20 {
-		t.Fatalf("default intake group budget = %d bytes, want 32 MiB", DefaultIntakeGroupBytes)
-	}
 	config := IntakeJournalConfig{
 		Bucket: "test", Prefix: "journal", Client: s3store.Config{Region: "us-east-1"},
 		GroupWindow: 5 * time.Second, GroupMaxBytes: 256 << 20,
 	}
 	if err := config.Validate(); err != nil {
 		t.Fatalf("upper bounds rejected: %v", err)
+	}
+	defaults := config
+	defaults.GroupMaxBytes = DefaultIntakeGroupBytes
+	if err := defaults.Validate(); err != nil || defaults.GroupMaxBytes <= 0 {
+		t.Fatalf("invalid default group budget of %d bytes: %v", defaults.GroupMaxBytes, err)
 	}
 	tooLong := config
 	tooLong.GroupWindow++
@@ -59,10 +88,22 @@ func TestPerfIntakeJournalGroupBounds(t *testing.T) {
 	}
 }
 
-// A new Prometheus block import uses compact source format v2 by default.
+// A default Prometheus block import stores the multi-chunk scalar fixture in fewer bytes than a legacy import, with identical verified sample counts.
 func TestPerfDefaultCompactSourceData(t *testing.T) {
-	version, err := SourceDataDefault.partVersion()
-	if err != nil || version != "prom-part-local-source-v2" {
-		t.Fatalf("default import format = %q, %v; want compact source format v2", version, err)
+	root := t.TempDir()
+	source := importFixture(t)
+	compact, err := ImportBlock(t.Context(), source, testTenant, filepath.Join(root, "default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := ImportBlockWithFormat(t.Context(), source, testTenant, filepath.Join(root, "legacy"), SourceDataLegacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compact.VerifiedSamples == 0 || compact.VerifiedSamples != legacy.VerifiedSamples {
+		t.Fatalf("verified samples: default %d, legacy %d", compact.VerifiedSamples, legacy.VerifiedSamples)
+	}
+	if compact.PartBytes >= legacy.PartBytes {
+		t.Fatalf("default import saved no storage: %d bytes versus %d legacy bytes", compact.PartBytes, legacy.PartBytes)
 	}
 }

@@ -1,34 +1,35 @@
 package carbon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-// Native sealed-group range pruning is off by default and can be enabled with 1 setting.
+// Switching native sealed-group range pruning on or off keeps the existing store open.
 func TestPerfStoreRangeReadsConfig(t *testing.T) {
-	cfg := NewConfig()
-	if cfg.Whisper.StoreRangeReads {
-		t.Fatal("range reads must default off")
-	}
 	path := filepath.Join(t.TempDir(), "go-carbon.conf")
-	if err := os.WriteFile(path, []byte("[whisper]\nstore-range-reads = true\n"), 0600); err != nil {
+	defaultPolicy := NewConfig().Whisper.StoreRangeReads
+	if err := os.WriteFile(path, []byte(fmt.Sprintf("[whisper]\nstore-range-reads = %t\n", !defaultPolicy)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	enabled, err := ReadConfig(path)
+	after, err := ReadConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !enabled.Whisper.StoreRangeReads || len(enabled.unknownKeys) != 0 {
+	if after.Whisper.StoreRangeReads == defaultPolicy || len(after.unknownKeys) != 0 {
 		t.Fatal("range-reads config was not consumed")
 	}
-	before := *enabled
-	before.Whisper.StoreRangeReads = false
+	before := *after
+	before.Whisper.StoreRangeReads = defaultPolicy
 	before.Whisper.StorageBackend = "pebble-chunk"
-	enabled.Whisper.StorageBackend = "pebble-chunk"
-	if storageSettingsChanged(&before, enabled) {
-		t.Fatal("range-reads changes must not require restart")
+	after.Whisper.StorageBackend = "pebble-chunk"
+	if storageSettingsChanged(&before, after) {
+		t.Fatalf("switching range reads to %t requires reopening the store", !defaultPolicy)
+	}
+	if storageSettingsChanged(after, &before) {
+		t.Fatalf("switching range reads to %t requires reopening the store", defaultPolicy)
 	}
 }
 

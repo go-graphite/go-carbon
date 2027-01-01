@@ -57,21 +57,36 @@ func TestPerfCacheGovernorThresholds(t *testing.T) {
 	})
 }
 
-// An operation gets one 10-minute verification read budget while the parent can still admit another read.
+// A stalled verification read stops within 10 minutes without canceling its parent or consuming the next read's budget.
 func TestPerfVerificationReadBudget(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		backend := &syncLiveBackend{}
 		read, cancel := backend.readContext(t.Context())
 		defer cancel()
-		deadline, ok := read.Deadline()
-		if !ok || time.Until(deadline) != 10*time.Minute {
-			t.Fatalf("verification deadline = %s, want 10m", time.Until(deadline))
+		stalled := make(chan error, 1)
+		go func() {
+			<-read.Done()
+			stalled <- read.Err()
+		}()
+		synctest.Wait()
+		if read.Err() != nil {
+			t.Fatalf("new read already expired: %v", read.Err())
 		}
 		time.Sleep(10 * time.Minute)
 		synctest.Wait()
-		if !errors.Is(read.Err(), context.DeadlineExceeded) || t.Context().Err() != nil {
-			t.Fatalf("read=%v, parent=%v", read.Err(), t.Context().Err())
+		select {
+		case err := <-stalled:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("stalled verification read still active after 10 minutes")
+		}
+		next, stop := backend.readContext(t.Context())
+		defer stop()
+		if next.Err() != nil || t.Context().Err() != nil {
+			t.Fatalf("next read=%v, parent=%v", next.Err(), t.Context().Err())
 		}
 	})
 }
@@ -105,11 +120,19 @@ func TestPerfNativeWindowRangeWorkers(t *testing.T) {
 	})
 }
 
-// A 64 MiB full-history verification budget admits 145 names for 4 stores and 3600 one-second slots.
+// Default full-history verification budgets at most 64 MiB for each multi-name point batch, including all stores and temporary point copies.
 func TestPerfFullHistoryPointBudget(t *testing.T) {
 	t.Parallel()
-	if got := fullVerifyBatchNames(1000, 4, 1, 0, 3600, defaultFullVerifyBudget); got != 145 {
-		t.Fatalf("point batch = %d, want 145", got)
+	for _, fixture := range []struct {
+		stores       int
+		step, window int64
+	}{{4, 1, 3600}, {2, 15, 86_400}, {8, 60, 30 * 86_400}} {
+		names := fullVerifyBatchNames(1000, fixture.stores, fixture.step, 0, fixture.window, defaultFullVerifyBudget)
+		pointsPerName := (fixture.window/fixture.step + 2) * int64(fixture.stores)
+		bytes := int64(names) * pointsPerName * 8 * 4
+		if names < 2 || bytes > 64<<20 {
+			t.Errorf("%+v: %d names require %d bytes; need a multi-name batch within 64 MiB", fixture, names, bytes)
+		}
 	}
 	if got := fullVerifyBatchNames(1000, 4, 1, 0, 3600, 1); got != 1 {
 		t.Fatalf("minimum point batch = %d, want 1", got)
@@ -136,14 +159,29 @@ func TestPerfSeparateVerificationStreams(t *testing.T) {
 	}
 }
 
-// A sync copy with no transfer overrides has a 30-minute stall timeout and a 16 MiB batch budget.
+// A default sync copy bounds batched transfer payloads to 16 MiB and aborts retries without progress on healthy peers within 30 minutes plus one backoff interval.
 func TestPerfSyncCopyStallBudget(t *testing.T) {
 	t.Parallel()
 	backend := &syncLiveBackend{}
 	options := backend.copyOptions("donor", "target", "names", "journal", 0)
-	if options.stallTimeout != 30*time.Minute || options.maxBytes != 16<<20 {
-		t.Fatalf("stall timeout=%v, bytes=%d", options.stallTimeout, options.maxBytes)
+	if options.maxBytes <= 0 || options.maxBytes > 16<<20 {
+		t.Errorf("sync copy batch budget %d bytes outside (0, 16 MiB]", options.maxBytes)
 	}
+	synctest.Test(t, func(t *testing.T) {
+		waiter := &hostWaiter{tick: options.tick, maxBackoff: options.maxBackoff, stallTimeout: options.stallTimeout}
+		budget := 30*time.Minute + options.maxBackoff
+		ctx, cancel := context.WithTimeout(t.Context(), budget+time.Nanosecond)
+		defer cancel()
+		attempts := 0
+		started := time.Now()
+		err := waiter.retryTransient(ctx, "copy", nil, func() error {
+			attempts++
+			return &apiError{Status: 429}
+		})
+		if elapsed := time.Since(started); attempts < 2 || !errors.Is(err, errCopyStall) || elapsed > budget {
+			t.Fatalf("copy did not retry and stop within %s: attempts=%d elapsed=%s error=%v", budget, attempts, elapsed, err)
+		}
+	})
 }
 
 // Downsize guards hold at 98% of either the disk-write or directional NIC capacity.

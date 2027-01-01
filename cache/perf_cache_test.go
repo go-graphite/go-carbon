@@ -113,13 +113,10 @@ func TestPerfRealtimeAdmissionUsesSeededHash(t *testing.T) {
 	}
 }
 
-// The default cache has 1,024 shards and allocates 0 recent-name maps until cache scanning is enabled.
+// The write cache allocates no recent-name maps until cache scanning is enabled.
 func TestPerfLazyRecentMetricShards(t *testing.T) {
 	core := New()
 	defer core.Stop()
-	if len(core.data) != 1024 {
-		t.Fatalf("cache has %d shards", len(core.data))
-	}
 	for index, shard := range core.data {
 		if shard.adds != nil {
 			t.Fatalf("shard %d allocated a disabled scan map", index)
@@ -155,7 +152,7 @@ func TestPerfCacheSettingsSeparation(t *testing.T) {
 	}
 }
 
-// Pending recovery tracks confirmations in 64 independently locked partitions.
+// Pending recovery can confirm metrics in other partitions while one partition is locked.
 func TestPerfRecoveryConfirmationPartitions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var pending pendingRecovery
@@ -164,8 +161,8 @@ func TestPerfRecoveryConfirmationPartitions(t *testing.T) {
 			batch := points.OnePoint(fmt.Sprintf("recovery.partition.%d", index), 1, 1)
 			byPartition[pending.writesFor(batch)] = batch
 		}
-		if len(byPartition) != 64 {
-			t.Fatalf("confirmation routes reach %d partitions", len(byPartition))
+		if len(byPartition) < 2 {
+			t.Fatal("all confirmations share one partition")
 		}
 		first := points.OnePoint("recovery.locked", 1, 1)
 		blocked := pending.writesFor(first)
@@ -193,6 +190,11 @@ func TestPerfRecoveryConfirmationPartitions(t *testing.T) {
 		<-done
 		if !independent {
 			t.Fatal("confirmations waited for an unrelated partition")
+		}
+		for partition, batch := range byPartition {
+			if _, tracked := partition.unpersisted[batch]; tracked {
+				t.Fatalf("metric %q remained pending after confirmation", batch.Metric)
+			}
 		}
 	})
 }

@@ -2,11 +2,15 @@ package carbon
 
 import (
 	"bytes"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/cockroachdb/pebble/vfs"
+	"github.com/go-graphite/go-carbon/buckyd"
+	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -44,42 +48,65 @@ func TestPerfStoreMaintenanceWarmup(t *testing.T) {
 	})
 }
 
-// Without an automatic budget, the shared store defaults to a 256 MiB block cache and a 64 MiB memtable.
+// Without automatic budgeting the shared store budgets at most 320 MiB for its block cache and one memtable combined.
 func TestPerfSharedStoreCacheDefaults(t *testing.T) {
-	got := NewConfig().Whisper
-	if got.StoreCacheSize != 256<<20 || got.StoreMemTableSize != 64<<20 {
-		t.Fatalf("block cache = %d bytes, memtable = %d bytes", got.StoreCacheSize, got.StoreMemTableSize)
-	}
+	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
+		cache, memtable := cfg.Whisper.StoreCacheSize, cfg.Whisper.StoreMemTableSize
+		if cache <= 0 || memtable <= 0 || uint64(cache)+uint64(memtable) > 320<<20 {
+			t.Fatalf("block cache %d bytes plus one memtable %d bytes must fit in 320 MiB", cache, memtable)
+		}
+	})
 }
 
-// The metric-store index refresh interval defaults to 30 seconds.
+// Metric-store index mutations trigger at most two refreshes per minute under sustained changes; a pending mutation is refreshed within a minute.
 func TestPerfStoreIndexRefreshInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var refreshes atomic.Int64
 		refresher := startIndexRefresher(func() error { refreshes.Add(1); return nil }, metricStoreIndexRefreshInterval)
 		defer refresher.close()
 		synctest.Wait()
-		for range 3 {
+		for range 12 {
 			refresher.notify()
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
 		}
-		time.Sleep(30*time.Second - time.Nanosecond)
-		synctest.Wait()
-		if got := refreshes.Load(); got != 0 {
-			t.Fatalf("refreshes before 30 seconds = %d, want 0", got)
+		if got := refreshes.Load(); got < 1 || got > 2 {
+			t.Fatalf("sustained index changes caused %d refreshes in a minute, want 1–2", got)
 		}
-		time.Sleep(time.Nanosecond)
+		time.Sleep(time.Minute)
 		synctest.Wait()
-		if got := refreshes.Load(); got != 1 {
-			t.Fatalf("refreshes at 30 seconds = %d, want 1", got)
+		before := refreshes.Load()
+		refresher.notify()
+		time.Sleep(time.Minute)
+		synctest.Wait()
+		if got := refreshes.Load() - before; got != 1 {
+			t.Fatalf("single index change caused %d refreshes within a minute, want 1", got)
 		}
 	})
 }
 
-// The daemon defaults to 0 for Buckyd's transfer concurrency, selecting its automatic cap.
+// Default Buckyd transfer admission offers at least one slot per host CPU when transfers are otherwise unblocked.
 func TestPerfBuckydAutomaticTransferConcurrency(t *testing.T) {
-	if got := New("").Config.Buckyd.MaxTransfers; got != 0 {
-		t.Fatalf("Buckyd transfer concurrency = %d, want automatic (0)", got)
+	db, err := store.Open("/store", store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20}.WithFS(vfs.NewMem()))
+	if err != nil {
+		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
+		settings := cfg.Buckyd
+		settings.TmpDir = t.TempDir()
+		svc, err := buckyd.New(settings, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if limit := svc.MaxTransfers(); limit < runtime.NumCPU() {
+			t.Fatalf("daemon admits only %d transfers on %d CPUs", limit, runtime.NumCPU())
+		}
+	})
 }
 
 // Prometheus reader cache budgets warn above 85% of the Go memory limit.

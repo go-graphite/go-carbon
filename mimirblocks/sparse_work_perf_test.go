@@ -157,11 +157,12 @@ func TestPerfMimirSparseHeaderAvoidsScan(t *testing.T) {
 	}
 }
 
-// The default 32-sampling Mimir sparse header reads its gzip header exactly 1 time.
+// A Mimir sparse header using the upstream default sampling rate is decoded in one gzip pass.
 // Each gzip header read, including Reset, allocates the optional Extra field anew.
 func TestPerfMimirDefaultSamplingOnePass(t *testing.T) {
 	fixture := makeSparsePerfFixture(t, 270)
-	wire := mimirWireFixture(t, fixture.object, 32)
+	const upstreamDefaultSampling = 32
+	wire := mimirWireFixture(t, fixture.object, upstreamDefaultSampling)
 	var compressed bytes.Buffer
 	zip := gzip.NewWriter(&compressed)
 	zip.Header.Extra = []byte("allocation marker")
@@ -171,15 +172,19 @@ func TestPerfMimirDefaultSamplingOnePass(t *testing.T) {
 	if err := zip.Close(); err != nil {
 		t.Fatal(err)
 	}
-	count := func(raw []byte) float64 {
-		return testing.AllocsPerRun(15, func() {
-			if _, err := convertMimirSparseHeader(t.Context(), fixture.object, raw, 1<<20); err != nil {
-				t.Fatal(err)
-			}
-		})
+	convert := func(raw []byte) {
+		if _, err := convertMimirSparseHeader(t.Context(), fixture.object, raw, 1<<20); err != nil {
+			t.Fatal(err)
+		}
 	}
-	plain, marked := count(gzipMimirFixture(t, wire)), count(compressed.Bytes())
-	if !raceDetector && marked-plain != 1 {
+	if raceDetector {
+		convert(compressed.Bytes())
+		return
+	}
+	unmarked := gzipMimirFixture(t, wire)
+	plain := testing.AllocsPerRun(15, func() { convert(unmarked) })
+	marked := testing.AllocsPerRun(15, func() { convert(compressed.Bytes()) })
+	if marked-plain != 1 {
 		t.Fatalf("gzip header reads = %.0f (%.0f marked minus %.0f unmarked allocations), want 1", marked-plain, marked, plain)
 	}
 }

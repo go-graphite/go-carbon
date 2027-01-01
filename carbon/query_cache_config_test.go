@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/go-graphite/go-carbon/cache"
 )
 
@@ -56,11 +57,28 @@ func TestQueryCacheCanonicalKeysConfig(t *testing.T) {
 	}
 }
 
-// The opt-in render range cache defaults to a 64 MiB budget and a 30-minute mutable window.
+// The built-in and example render range cache profiles budget at most 64 MiB of retained entries and exclude recent data for at least the configured writeout delay.
 func TestPerfQueryRangeCacheConfig(t *testing.T) {
-	defaults := NewConfig().Carbonserver
-	if defaults.QueryRangeCacheEnabled || defaults.QueryRangeCacheSizeMB != 64 || defaults.QueryRangeCacheMutable.Value() != 30*time.Minute {
-		t.Fatal("unexpected range cache defaults")
+	cfg := NewConfig()
+	check := func(profile string) {
+		t.Helper()
+		size := cfg.Carbonserver.QueryRangeCacheSizeMB
+		mutable := cfg.Carbonserver.QueryRangeCacheMutable
+		delay := cfg.Cache.WriteoutMaxDelay.Value()
+		if size <= 0 || size > 64 || mutable == nil || mutable.Value() < max(time.Second, delay) {
+			t.Fatalf("%s range cache budget=%d MiB, exclusion window=%v, writeout delay=%v; want 1–64 MiB and a window covering writeout delay", profile, size, mutable, delay)
+		}
+	}
+	check("built-in")
+	if _, err := toml.DecodeFile("../go-carbon.conf.example", cfg); err != nil {
+		t.Fatal(err)
+	}
+	check("example")
+}
+
+func TestQueryRangeCacheConfigValidation(t *testing.T) {
+	if NewConfig().Carbonserver.QueryRangeCacheEnabled {
+		t.Fatal("range caching must be opt-in")
 	}
 	for _, size := range []int{0, 1} {
 		path := filepath.Join(t.TempDir(), "go-carbon.conf")
@@ -73,7 +91,9 @@ func TestPerfQueryRangeCacheConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.Whisper.DataDir = t.TempDir()
-		if _, err := (&App{Config: cfg}).configureCarbonserver(cache.New()); (err != nil) != (size == 0) {
+		core := cache.New()
+		t.Cleanup(core.Stop)
+		if _, err := (&App{Config: cfg}).configureCarbonserver(core); (err != nil) != (size == 0) {
 			t.Fatalf("size=%d configure err=%v", size, err)
 		}
 	}

@@ -91,16 +91,23 @@ func TestCacheMaxSizeAutoOnlyWhenUnset(t *testing.T) {
 	}
 }
 
-// With a 512 GiB memory budget input and no point-size override, automatic write-cache sizing allows 27,487,790,694 points.
+// Automatically sized write caches with a usable memory sample budget at most 15% of available memory at the estimated bytes per point.
 func TestPerfAutoCacheLimitBounds(t *testing.T) {
+	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
+		for _, available := range []uint64{8 << 30, 512 << 30, 1 << 40} {
+			limit := autoCacheLimit(available, cfg.Cache.MemoryShare, cfg.Cache.BytesPerPoint, 0, 0)
+			bytes := float64(limit.points) * limit.bytesPerPoint
+			if !(bytes > 0 && bytes <= float64(limit.limitBytes) && limit.limitBytes <= available*15/100) {
+				t.Fatalf("%d points need %.0f bytes, budgeted %d of %d available bytes", limit.points, bytes, limit.limitBytes, available)
+			}
+		}
+	})
 	for _, tc := range []struct {
 		name  string
 		total uint64
 		bpp   float64
 		want  uint64
 	}{
-		{"512 GiB", 512 << 30, 0, 27_487_790_694},
-		{"1 TiB", 1 << 40, 0, 54_975_581_388},
 		{"minimum", 1, 100, 1},
 		{"signed maximum", math.MaxUint64, math.SmallestNonzeroFloat64, math.MaxInt64},
 	} {

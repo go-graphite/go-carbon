@@ -10,7 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-// Compact sample tiering maps 1 opt-in storage class, GLACIER_IR, and otherwise leaves the storage class unset.
+// Compact sample tiering leaves storage class unset unless explicitly opted in and rejects tiers that require a restore before reads.
 func TestPerfCompactDataStorageClass(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "carbon.conf")
@@ -55,7 +55,8 @@ path-style = true
 	const section = "\n[v2.prometheus.remote-retention]\nmode = "
 	const archive = "archive-interval = '10m'\n"
 	const compact = "compact-catalog-prefix = 'archive'\n"
-	const storageClass = "compact-data-storage-class = 'GLACIER_IR'\n"
+	const readableTier = "GLACIER_IR"
+	const storageClass = "compact-data-storage-class = '" + readableTier + "'\n"
 	const enrollment = "require-managed-compact = true\n"
 	const mirror = `[v2.prometheus.remote-retention.compact-mirror]
 bucket = "replica"
@@ -79,9 +80,9 @@ reclamation-keys = 40
 	}{
 		{"default", common + stores, "", prompart.S3RetentionOff},
 		{"compact while off", common + checkpoint + archive + stores + section + "'off'\n" + compact, "", prompart.S3RetentionOff},
-		{"compact Glacier Instant Retrieval", common + checkpoint + archive + stores + section + "'off'\n" + compact + storageClass, "", prompart.S3RetentionOff},
+		{"compact directly readable tier", common + checkpoint + archive + stores + section + "'off'\n" + compact + storageClass, "", prompart.S3RetentionOff},
 		{"compact rejects restore-required class", common + checkpoint + archive + stores + section + "'off'\n" + compact +
-			"compact-data-storage-class = 'GLACIER'\n", "must be empty or GLACIER_IR", ""},
+			"compact-data-storage-class = 'GLACIER'\n", "compact-data-storage-class", ""},
 		{"compact class requires prefix", common + checkpoint + archive + stores + section + "'off'\n" + storageClass, "requires compact-catalog-prefix", ""},
 		{"compact and per-seal observe", common + checkpoint + archive + stores + section + "'observe'\ncatalog-prefix = 'seals'\n" + compact, "", prompart.S3RetentionObserve},
 		{"compact needs archive", common + checkpoint + stores + section + "'off'\n" + compact, "requires local archiving", ""},
@@ -164,9 +165,12 @@ reclamation-keys = 40
 			if publication.CompactCascade != (tc.name == "managed compact cascade") {
 				t.Fatalf("compact cascade = %t", publication.CompactCascade)
 			}
-			class := publication.CompactDataStorageClass
-			if (class == "GLACIER_IR") != strings.Contains(tc.body, storageClass) {
-				t.Fatalf("compact storage class = %q", class)
+			wantClass := ""
+			if strings.Contains(tc.body, storageClass) {
+				wantClass = readableTier
+			}
+			if class := publication.CompactDataStorageClass; string(class) != wantClass {
+				t.Fatalf("compact storage class = %q, want %q", class, wantClass)
 			}
 		})
 	}

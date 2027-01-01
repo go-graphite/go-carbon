@@ -2,18 +2,15 @@ package carbonserver
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/cockroachdb/pebble/vfs"
 	promwire "github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/points"
 	"github.com/go-graphite/go-whisper"
@@ -180,11 +177,16 @@ func TestPerfGRPCDiscoveryReuse(t *testing.T) {
 	}
 }
 
-// A 1-second discovery override expires a cached miss before the ordinary 300-second entry.
+// A shorter discovery TTL makes a newly indexed metric visible by the overridden cache expiry without expiring unrelated misses before their ordinary TTL.
 func TestPerfDiscoveryExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		listener := newDiscoveryCacheTestListener(t)
-		if err := listener.SetDiscoveryCacheTTLs(map[string]time.Duration{"fast": time.Second}); err != nil {
+		const override = 10 * time.Second
+		ordinary := time.Duration(listener.discoveryCacheTTL(nil)) * time.Second
+		if ordinary <= override+time.Second {
+			t.Fatalf("ordinary TTL %v does not leave room to test shorter override %v", ordinary, override)
+		}
+		if err := listener.SetDiscoveryCacheTTLs(map[string]time.Duration{"fast": override}); err != nil {
 			t.Fatal(err)
 		}
 		find := func(query string, wantFiles int, wantHit bool) {
@@ -202,10 +204,12 @@ func TestPerfDiscoveryExpiry(t *testing.T) {
 				t.Fatal("insert failed", name)
 			}
 		}
+		time.Sleep(override - time.Second)
+		find("fast.*", 0, true)
 		time.Sleep(2 * time.Second)
 		find("fast.*", 1, false)
 		find("ordinary.*", 0, true)
-		time.Sleep(299 * time.Second)
+		time.Sleep(ordinary - override)
 		find("ordinary.*", 1, false)
 	})
 }
@@ -236,33 +240,6 @@ func TestPerfSparseMetadataBatch(t *testing.T) {
 	if err := result.UnmarshalVT(writer.Body.Bytes()); writer.Code != http.StatusOK || err != nil || len(result.Metrics) != 1 || result.Metrics[0].Name != "present" {
 		t.Fatalf("sparse info status=%d result=%+v err=%v", writer.Code, result.Metrics, err)
 	}
-}
-
-// With no fetch-worker override and 2 execution threads, a render uses 4 fetch workers.
-func TestPerfDefaultFetchWorkers(t *testing.T) {
-	previous := runtime.GOMAXPROCS(2)
-	defer runtime.GOMAXPROCS(previous)
-	listener, files, leaves := fetchWorkersFixtureOnFS(t, 8, "/store", vfs.NewMem())
-	synctest.Test(t, func(t *testing.T) {
-		entered := make(chan struct{}, len(files))
-		release := make(chan struct{})
-		listener.cacheGet = func(string) []points.Point {
-			entered <- struct{}{}
-			<-release
-			return nil
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			_, _ = listener.fetchData(context.Background(), "fetch.*", "", files, leaves, nil, 1789999872, 1790000000)
-		}()
-		synctest.Wait()
-		if got := len(entered); got != 4 {
-			t.Errorf("started %d fetch workers, want 4", got)
-		}
-		close(release)
-		<-done
-	})
 }
 
 // Overlaying 2 cached points on a stored response makes 0 heap allocations for intermediate slots.

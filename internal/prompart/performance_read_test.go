@@ -3,6 +3,7 @@ package prompart
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -11,12 +12,12 @@ import (
 	"runtime"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/mimirblocks"
 	"github.com/go-graphite/go-carbon/points"
-	"github.com/klauspost/compress/zstd"
 	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/prometheus/prometheus/tsdb/chunkenc"
@@ -73,30 +74,55 @@ func TestPerfVerifiedFrameRead(t *testing.T) {
 	require.Equal(t, 1, input.reads)
 }
 
-// Prometheus intake indexes use the same compression level as Zstandard's fastest encoder across 2 frames.
+// Prometheus intake index encoding takes at most 90% of ordinary part encoding time on the multi-frame fixture and preserves every index byte on readback.
 func TestPerfIntakeIndexEncoder(t *testing.T) {
 	var raw []byte
 	for row := 0; len(raw) < dataBlockSize+4096; row++ {
-		raw = fmt.Appendf(raw, "http_requests_total;status=%d;zone=%d;instance=%d\n", 200+row%5, row%37, row*919%1201)
+		symbols := [...]int{row % 16, row / 32, row / 128, row % 32, row % 13}
+		raw = binary.AppendUvarint(raw, uint64(len(symbols)))
+		for _, id := range symbols {
+			raw = binary.AppendUvarint(raw, uint64(id))
+		}
+		raw = binary.AppendUvarint(raw, uint64(18*row))
 	}
-	encode := func(open func(io.Writer) (*partFrameWriter, error)) []byte {
-		var out bytes.Buffer
-		writer, err := open(&out)
-		require.NoError(t, err)
-		defer writer.enc.Close()
-		_, err = writer.Write(raw)
+	write := func(writer *partFrameWriter, raw []byte) {
+		_, err := writer.Write(raw)
 		require.NoError(t, err)
 		require.NoError(t, writer.flush())
-		return out.Bytes()
 	}
-	want := encode(func(out io.Writer) (*partFrameWriter, error) {
-		return newPartFrameWriterAtLevel(out, zstd.SpeedFastest)
-	})
-	if bytes.Equal(want, encode(newPartFrameWriter)) {
-		t.Fatal("fixture does not distinguish the compression levels")
+	var encoded bytes.Buffer
+	intake, err := newIntakeIndexFrameWriter(&encoded)
+	require.NoError(t, err)
+	defer intake.enc.Close()
+	write(intake, raw)
+	reader, err := newPartFrameReader(&encoded)
+	require.NoError(t, err)
+	defer reader.dec.Close()
+	decoded, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	require.Equal(t, raw, decoded)
+	if raceDetector {
+		return
 	}
-	if got := encode(newIntakeIndexFrameWriter); !bytes.Equal(got, want) {
-		t.Fatalf("intake index differs from fastest encoding (%d versus %d bytes)", len(got), len(want))
+	intake.w = io.Discard
+	ordinary, err := newPartFrameWriter(io.Discard)
+	require.NoError(t, err)
+	defer ordinary.enc.Close()
+	write(ordinary, raw)
+	measure := func(writer *partFrameWriter) time.Duration {
+		start := time.Now()
+		for range 64 {
+			write(writer, raw)
+		}
+		return time.Since(start)
+	}
+	intakeTime, ordinaryTime := measure(intake), measure(ordinary)
+	for range 4 {
+		intakeTime = min(intakeTime, measure(intake))
+		ordinaryTime = min(ordinaryTime, measure(ordinary))
+	}
+	if intakeTime > 9*ordinaryTime/10 {
+		t.Fatalf("intake index encoding took %s versus %s for ordinary part encoding (budget: 90%%)", intakeTime, ordinaryTime)
 	}
 }
 

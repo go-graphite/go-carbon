@@ -206,20 +206,26 @@ func TestPerfCheckpointPrepareOnce(t *testing.T) {
 	}
 }
 
-// Checkpoint registration distributes distinct metric IDs across 256 ordinal shards.
+// When registering 4096 distinct checkpoint names, no single registration lock owns more than one sixty-fourth of the names.
 func TestPerfCheckpointIDShards(t *testing.T) {
 	t.Parallel()
 	builder := NewBuilder(nil)
-	seen := make(map[uint32]bool)
-	for index := range 4096 {
-		id, err := builder.ID(fmt.Sprintf("metric.%04d", index))
-		if err != nil {
+	const names = 4096
+	for index := range names {
+		if _, err := builder.ID(fmt.Sprintf("metric.%04d", index)); err != nil {
 			t.Fatal(err)
 		}
-		seen[id&255] = true
 	}
-	if len(seen) != 256 {
-		t.Fatalf("registration used %d ID shards, want 256", len(seen))
+	var registered uint32
+	for index := range builder.shards {
+		count := builder.shards[index].count
+		registered += count
+		if count > names/64 {
+			t.Errorf("registration shard %d owns %d names, budget %d", index, count, names/64)
+		}
+	}
+	if registered != names {
+		t.Fatalf("registered %d names, want %d", registered, names)
 	}
 }
 

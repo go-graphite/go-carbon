@@ -367,24 +367,24 @@ func TestCompactionControllerSamplesStoreIngress(t *testing.T) {
 	}
 }
 
-// Compaction headroom scales 60 MiB/s of learned output to 90 MiB/s at a factor of 1.5 without changing fixed budgets.
+// When learned compaction output dominates estimated ingress and debt is steady, automatic pacing tracks configured headroom; fixed budgets do not change.
 func TestPerfCompactionControllerHeadroomScalesBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := learnedCompactionController()
 		// 60 MiB/s learned output dominates 20 MiB/s ingress at the smoothed
 		// amplification, and constant debt adds no trend.
-		for _, tc := range []struct {
-			headroom float64
-			want     int64
-		}{{2, 120 << 20}, {1.5, 90 << 20}, {1, 60 << 20}, {4, 240 << 20}} {
-			c.setHeadroom(tc.headroom)
+		const learned = 60 << 20
+		for _, headroom := range []float64{c.stats().headroom, 1.5, 1, 4} {
+			c.setHeadroom(headroom)
 			st := c.stats()
-			if st.bypass != "" || st.headroom != tc.headroom || st.rate < tc.want || st.rate > tc.want+1<<20 {
-				t.Fatalf("headroom %v: want rate ~%d: %+v", tc.headroom, tc.want, st)
+			want := int64(headroom * learned)
+			if st.bypass != "" || st.rate < want || st.rate > want+want/50 {
+				t.Fatalf("headroom %v: rate outside two percent of %d: %+v", headroom, want, st)
 			}
 		}
 		// Fixed budgets ignore the headroom.
 		c.setMode(12345)
+		c.setHeadroom(2.5)
 		if st := c.stats(); st.rate != 12345 {
 			t.Fatalf("headroom changed a fixed budget: %+v", st)
 		}

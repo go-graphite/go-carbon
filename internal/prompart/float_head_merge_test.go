@@ -208,7 +208,7 @@ func TestPerfFloatHeadSkipsCanonicalLabelDecode(t *testing.T) {
 	require.Equal(t, "west", head.blocks[0].part.keys[0].Get("zone"))
 }
 
-// Prometheus sealing combines 3 published batches of the same scalar series through the archive head merge path.
+// Sealing 3 published batches with a repeated scalar series reuses the sample buffers of nonoverlapping series and preserves the merged samples.
 func TestPerfArchiveSealReusesRepeatedScalarRows(t *testing.T) {
 	const tenant = "tenant"
 	const name = "tenant.metric.label:%2F"
@@ -219,16 +219,32 @@ func TestPerfArchiveSealReusesRepeatedScalarRows(t *testing.T) {
 	}
 	var pending []prom.WriteSeries
 	var parts []*sealedPart
-	for _, data := range batches {
-		series := prom.WriteSeries{Name: name, Data: data, Late: prom.NewLateSamples([]int64{4, 7})}
-		pending = append(pending, series)
-		head, _, err := PrepareArchiveFloatHead(map[string][]prom.WriteSeries{tenant: {series}})
+	reader := NewFloatReader(ReaderOptions{})
+	t.Cleanup(func() { require.NoError(t, reader.Close()) })
+	var published []*points.Point
+	for index, data := range batches {
+		onlyHere := prom.Name(tenant, []prom.Label{{Name: prom.NameLabel, Value: fmt.Sprintf("unique_%d", index)}})
+		series := []prom.WriteSeries{
+			{Name: name, Data: data, Late: prom.NewLateSamples([]int64{4, 7})},
+			{Name: onlyHere, Data: []points.Point{{Timestamp: int64(index + 1), Value: 20}}},
+		}
+		pending = append(pending, series...)
+		head, _, err := PrepareArchiveFloatHead(map[string][]prom.WriteSeries{tenant: series})
 		require.NoError(t, err)
-		parts = append(parts, &head.blocks[0].part)
+		part := &head.blocks[0].part
+		parts = append(parts, part)
+		for _, row := range part.live {
+			if len(row) == 1 {
+				published = append(published, &row[0])
+			}
+		}
+		reader.AppendFloatHead(head)
 	}
 
-	merged, ok := mergeFloatHeadRows(tenant, parts, pending, true)
-	require.True(t, ok)
+	sealed, err := reader.PrepareFloatSealHead(len(batches), map[string][]prom.WriteSeries{tenant: pending}, true)
+	require.NoError(t, err)
+	require.Len(t, sealed.blocks, 1)
+	merged := sealed.blocks[0].part
 	expected, _, err := PrepareArchiveFloatHead(map[string][]prom.WriteSeries{tenant: pending})
 	require.NoError(t, err)
 	want := expected.blocks[0].part
@@ -236,14 +252,20 @@ func TestPerfArchiveSealReusesRepeatedScalarRows(t *testing.T) {
 	require.Equal(t, want.runs, merged.runs)
 	require.Equal(t, want.late, merged.late)
 	require.Equal(t, want.headLabelCount, merged.headLabelCount)
+	require.Len(t, published, len(batches))
+	for _, sample := range published {
+		if !slices.ContainsFunc(merged.live, func(row []points.Point) bool { return len(row) == 1 && &row[0] == sample }) {
+			t.Fatalf("sealing copied the published sample buffer at timestamp %d", sample.Timestamp)
+		}
+	}
 
 	// A head with an internal conflict has already discarded raw values.
 	// In this case sealing must rebuild from the pending requests.
-	pending[1].Data = append(slices.Clone(batches[1]), points.Point{Timestamp: 4, Value: 10})
-	head, _, err := PrepareArchiveFloatHead(map[string][]prom.WriteSeries{tenant: {pending[1]}})
+	pending[2].Data = append(slices.Clone(batches[1]), points.Point{Timestamp: 4, Value: 10})
+	head, _, err := PrepareArchiveFloatHead(map[string][]prom.WriteSeries{tenant: pending[2:4]})
 	require.NoError(t, err)
 	parts[1] = &head.blocks[0].part
-	_, ok = mergeFloatHeadRows(tenant, parts, pending, true)
+	_, ok := mergeFloatHeadRows(tenant, parts, pending, true)
 	require.False(t, ok)
 }
 

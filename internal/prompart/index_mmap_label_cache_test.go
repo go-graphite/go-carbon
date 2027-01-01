@@ -87,28 +87,28 @@ func TestPerfMappedLabelRowsReuseOwnedLabels(t *testing.T) {
 	}
 }
 
-// A wide mapped Prometheus part reserves up to 2,048 decoded-label slots, or 256 with limited shared headroom.
+// A wide mapped Prometheus part reserves space for at least 1,024 decoded labels with ample headroom and uses a smaller cache when necessary to stay within the shared residency budget.
 func TestPerfMappedLabelRowBudget(t *testing.T) {
 	const slotBytes = mappedLabelRowSlotBytes
-	const wideSlots, sharedSlots = 2048, 256
 	for _, test := range []struct {
-		name        string
-		rows        int
-		slots       int
-		budgetSlots int
+		name                        string
+		rows, minSlots, budgetSlots int
+		usedSlots                   int
 	}{
-		{name: "small part", rows: 7, slots: 7, budgetSlots: 7},
-		{name: "wide part", rows: 1 << 20, slots: wideSlots, budgetSlots: wideSlots},
-		{name: "shared budget", rows: 1 << 20, slots: sharedSlots, budgetSlots: sharedSlots},
-		{name: "no headroom", rows: 1 << 20, budgetSlots: sharedSlots - 1},
+		{name: "small part", rows: 7, minSlots: 7, budgetSlots: 64},
+		{name: "wide part", rows: 1 << 20, minSlots: 1024, budgetSlots: 4096},
+		{name: "shared budget", rows: 1 << 20, minSlots: 1, budgetSlots: 2048, usedSlots: 1536},
+		{name: "no headroom", rows: 1 << 20, budgetSlots: 512, usedSlots: 512},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			residency := labelResidency{budget: int64(test.budgetSlots) * slotBytes}
+			before := int64(test.usedSlots) * slotBytes
+			residency.used.Store(before)
 			slots, charge := residency.reserveMappedLabelRows(test.rows)
-			wantCharge := int64(test.slots) * slotBytes
-			if slots != test.slots || charge != wantCharge || residency.used.Load() != wantCharge {
-				t.Fatalf("reserved %d slots, charged %d, used %d; want %d slots and %d bytes",
-					slots, charge, residency.used.Load(), test.slots, wantCharge)
+			used := residency.used.Load()
+			if slots < test.minSlots || slots > test.rows || charge != int64(slots)*slotBytes || used != before+charge || used > residency.budget {
+				t.Fatalf("reserved %d slots, charged %d, used %d of %d bytes after starting at %d; need at least %d slots",
+					slots, charge, used, residency.budget, before, test.minSlots)
 			}
 		})
 	}

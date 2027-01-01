@@ -1,8 +1,10 @@
 package prometheus
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -22,7 +24,16 @@ import (
 
 const inflightRequestsMessage = "the write request has been rejected because the distributor exceeded the allowed number of inflight push requests (err-mimir-distributor-max-inflight-push-requests). To adjust the related limit, configure -distributor.instance-limits.max-inflight-push-requests, or contact your service administrator."
 
-// The Prometheus receiver admits 32 concurrent write requests by default across remote write and OTLP.
+type inflightLimitProbeBody struct{ reads int }
+
+func (body *inflightLimitProbeBody) Read([]byte) (int, error) {
+	body.reads++
+	return 0, io.EOF
+}
+
+func (*inflightLimitProbeBody) Close() error { return nil }
+
+// Remote write and OTLP share a finite receiver concurrency limit, and requests above it are rejected before their bodies are read.
 func TestPerfWriteInflightRequestLimit(t *testing.T) {
 	protobufStatus, err := proto.Marshal(&statuspb.Status{Code: int32(codes.Internal), Message: inflightRequestsMessage})
 	if err != nil {
@@ -33,25 +44,30 @@ func TestPerfWriteInflightRequestLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		limit *int
-		want  int
 	}{
-		{name: "default", want: 32},
-		{name: "configured", limit: &configured, want: configured},
+		{name: "default"},
+		{name: "configured", limit: &configured},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			options := Options{Listen: "127.0.0.1:0", MaxInflightRequests: tc.limit, OTLP: &OTLPOptions{Enabled: true}}
+			limit, err := options.InflightRequestLimit()
+			if err != nil || limit <= 0 || tc.limit != nil && limit != *tc.limit {
+				t.Fatalf("invalid effective concurrency limit: %d, %v", limit, err)
+			}
 			reg := metrics.NewPedanticRegistry()
 			m, err := prommetrics.NewOwner(reg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			entered := make(chan struct{}, tc.want)
+			entered := make(chan struct{}, limit+1)
 			durable := make(chan struct{})
 			sink := appendFunc(func(context.Context, string, []prom.WriteSeries) (error, error) {
 				entered <- struct{}{}
 				<-durable
 				return nil, nil
 			})
-			rcv, err := New(Options{Listen: "127.0.0.1:0", MaxInflightRequests: tc.limit, Metrics: m, OTLP: &OTLPOptions{Enabled: true}}, inflightTypedSink{sink})
+			options.Metrics = m
+			rcv, err := New(options, inflightTypedSink{sink})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -60,7 +76,7 @@ func TestPerfWriteInflightRequestLimit(t *testing.T) {
 			defer release()
 
 			const metric = "prom_write_inflight_request_limit"
-			expected := fmt.Sprintf("# HELP %[1]s Maximum number of concurrent remote-write and OTLP requests admitted by the receiver.\n# TYPE %[1]s gauge\n%[1]s %[2]d\n", metric, tc.want)
+			expected := fmt.Sprintf("# HELP %[1]s Maximum number of concurrent remote-write and OTLP requests admitted by the receiver.\n# TYPE %[1]s gauge\n%[1]s %[2]d\n", metric, limit)
 			if err := testutil.GatherAndCompare(reg, strings.NewReader(expected), metric); err != nil {
 				t.Fatal(err)
 			}
@@ -70,16 +86,26 @@ func TestPerfWriteInflightRequestLimit(t *testing.T) {
 				Labels:  []prompb.Label{{Name: "__name__", Value: "metric"}},
 				Samples: []prompb.Sample{{Timestamp: time.Now().UnixMilli(), Value: 1}},
 			})
-			finished := make(chan *httptest.ResponseRecorder, tc.want+1)
+			otlpBody, err := otlpFixture(t, "gauge").MarshalProto()
+			if err != nil {
+				t.Fatal(err)
+			}
+			finished := make(chan *httptest.ResponseRecorder, limit+1)
 			push := func() {
 				finished <- inflightTestResponse(rcv, writeRequest("one", "", body))
 			}
-			for range tc.want {
+			go func() {
+				request := httptest.NewRequest(http.MethodPost, "/otlp/v1/metrics", bytes.NewReader(otlpBody))
+				request.Header.Set(TenantHeader, "one")
+				request.Header.Set("Content-Type", otlpProtobuf)
+				finished <- inflightTestResponse(rcv, request)
+			}()
+			for range limit - 1 {
 				go push()
 			}
 			admitDeadline := time.NewTimer(2 * time.Second)
 			defer admitDeadline.Stop()
-			for range tc.want {
+			for range limit {
 				select {
 				case <-entered:
 				case w := <-finished:
@@ -103,13 +129,17 @@ func TestPerfWriteInflightRequestLimit(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					req := httptest.NewRequest(http.MethodPost, tc.path, nil)
-					req.Body = unreadInflightBody{}
+					probe := &inflightLimitProbeBody{}
+					req.Body = probe
 					req.Header.Set(TenantHeader, "one")
 					req.Header.Set("Content-Type", tc.contentType)
 					if tc.attempt != "" {
 						req.Header.Set("Retry-Attempt", tc.attempt)
 					}
 					w := inflightTestResponse(rcv, req)
+					if probe.reads != 0 {
+						t.Fatalf("over-limit request body read %d times", probe.reads)
+					}
 					if w.Code != tc.status || w.Body.String() != tc.message || w.Header().Get("Content-Type") != tc.responseType {
 						t.Fatalf("overload = %d %q (%s), want %d %q (%s)", w.Code, w.Body, w.Header().Get("Content-Type"), tc.status, tc.message, tc.responseType)
 					}
@@ -127,7 +157,7 @@ func TestPerfWriteInflightRequestLimit(t *testing.T) {
 				expectInstanceRejections(t, reg, rejected, 0)
 			}
 			release()
-			for range tc.want {
+			for range limit {
 				w := awaitInflightTest(t, finished)
 				if w.Code != http.StatusOK || w.Body.Len() != 0 {
 					t.Fatalf("admitted request returned %d %q", w.Code, w.Body)
