@@ -314,7 +314,8 @@ func TestTransferRetirementMarkersAreOperationScoped(t *testing.T) {
 	}
 }
 
-func TestTransferCachedMetadataAndUnorderedIDsMatchReference(t *testing.T) {
+// An unordered export of 4 live metrics reuses their cached metadata with 4 cache hits.
+func TestPerfTransferCachedMetadataAndUnorderedIDsMatchReference(t *testing.T) {
 	ctx := context.Background()
 	s, now := openTestStore(t, t.TempDir(), Options{ExactBlocks: true, MetadataCacheSize: 4 << 20, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, s)

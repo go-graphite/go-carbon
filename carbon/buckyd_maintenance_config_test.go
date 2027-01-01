@@ -6,7 +6,8 @@ import (
 	"testing"
 )
 
-func TestBuckydMaintenanceConcurrencyConfig(t *testing.T) {
+// Buckyd defaults to 2 concurrent maintenance requests and 8 maintenance workers.
+func TestPerfBuckydMaintenanceConcurrencyConfig(t *testing.T) {
 	t.Parallel()
 	if b := NewConfig().Buckyd; b.MaxMaintenanceRequests != 2 || b.MaintenanceWorkers != 8 {
 		t.Fatalf("defaults requests=%d workers=%d", b.MaxMaintenanceRequests, b.MaintenanceWorkers)

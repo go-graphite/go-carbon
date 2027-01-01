@@ -7,7 +7,8 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-func TestSpliceLongRunsAcrossHolesAndWrap(t *testing.T) {
+// The 512-slot sparse copy fixture splits into 4 timestamp runs without retaining any decoded points.
+func TestPerfSpliceLongRunsAcrossHolesAndWrap(t *testing.T) {
 	r := store.Retention{Step: 60, Count: 307}
 	points := make([]store.Point, 512)
 	for i := range points {

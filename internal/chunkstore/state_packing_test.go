@@ -5,7 +5,8 @@ import (
 	"testing"
 )
 
-func TestStateRecordPacking(t *testing.T) {
+// The continuation state cache packs a compressible 4096-byte tail without packing an incompressible tail of the same size.
+func TestPerfStateRecordPacking(t *testing.T) {
 	for _, packed := range []bool{false, true} {
 		data := make([]byte, 4096)
 		if !packed {

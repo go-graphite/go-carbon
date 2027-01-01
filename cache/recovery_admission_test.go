@@ -138,7 +138,8 @@ func TestBlockedRecoveryReleasesBatchEligibility(t *testing.T) {
 	}
 }
 
-func TestCapturePacesThroughReservationExhaustion(t *testing.T) {
+// Capture reservation exhaustion leaves a 1-point batch deferred until the cache occupancy ceiling blocks recovery.
+func TestPerfCapturePacesThroughReservationExhaustion(t *testing.T) {
 	c := New()
 	c.SetMaxSize(1000)
 	if err := c.SetWriteoutBatching(960, time.Hour); err != nil {

@@ -170,7 +170,26 @@ func TestBatchRoundTripAndReuse(t *testing.T) {
 	}
 }
 
-func TestBatchRecycleReleasesHighWater(t *testing.T) {
+// Input log staging retains 24 bytes per point for a presized array of 128 points and reuses both columns after reset.
+func TestPerfInputLogStagingResidency(t *testing.T) {
+	const count = 128
+	batch := Batch{Refs: make([]*StreamRef, 0, count), Points: make([]points.Point, 0, count)}
+	ref := NewStreamRef("metric")
+	input := make([]points.Point, count)
+	batch.AppendPoints(ref, input)
+	if got := batch.Bytes(); got != 24*count || batch.Len() != count {
+		t.Fatalf("staged %d points in %d bytes", batch.Len(), got)
+	}
+	if got := testing.AllocsPerRun(10, func() {
+		batch.Reset()
+		batch.AppendPoints(ref, input)
+	}); got != 0 {
+		t.Fatalf("reusing the staging columns allocated %g times", got)
+	}
+}
+
+// Recycling a 10,000-point staging burst after a 1-point window retains less than 25% of peak capacity and at most 4,096 bytes.
+func TestPerfBatchRecycleReleasesHighWater(t *testing.T) {
 	var b Batch
 	refs := []*StreamRef{NewStreamRef("a"), NewStreamRef("b")}
 	for i := 0; i < 10000; i++ {
@@ -190,5 +209,36 @@ func TestBatchRecycleReleasesHighWater(t *testing.T) {
 	got := b.Entries(nil)
 	if len(got) != 1 || got[0].Ref != refs[1] || math.Float64bits(got[0].Value) != 1<<63 || got[0].Timestamp != math.MinInt64 {
 		t.Fatal("trimmed buffer changed point")
+	}
+}
+
+// A warmed 64-point input log batch stages 24 bytes per point in 2 columns with 0 heap allocations.
+func TestPerfBatchRawStaging(t *testing.T) {
+	const count = 64
+	ref := NewStreamRef("staging.raw")
+	batch := Batch{Refs: make([]*StreamRef, 0, count), Points: make([]points.Point, 0, count)}
+	allocs := testing.AllocsPerRun(100, func() {
+		batch.Reset()
+		for index := range int64(count) {
+			batch.Append(ref, float64(index), -index)
+		}
+	})
+	if allocs != 0 || batch.Bytes() != 24*count || len(batch.Points) != count || len(batch.Refs) != count {
+		t.Fatalf("staging allocations=%g bytes=%d points=%d refs=%d", allocs, batch.Bytes(), len(batch.Points), len(batch.Refs))
+	}
+	if batch.Points[count-1] != (points.Point{Value: 63, Timestamp: -63}) || batch.Refs[count-1] != ref {
+		t.Fatal("staging did not retain the original point and reference")
+	}
+}
+
+// Growing each 1,024-entry input log column by 1 point reserves at most 1,200 entries.
+func TestPerfBatchBoundedGrowth(t *testing.T) {
+	const size = 1024
+	batch := Batch{Refs: make([]*StreamRef, size), Points: make([]points.Point, size)}
+	if !batch.Append(NewStreamRef("staging.growth"), 1, 1) || batch.Len() != size+1 {
+		t.Fatal("append did not report growing both full columns")
+	}
+	if cap(batch.Refs) > 1200 || cap(batch.Points) > 1200 {
+		t.Fatalf("staging grew to %d refs and %d points", cap(batch.Refs), cap(batch.Points))
 	}
 }

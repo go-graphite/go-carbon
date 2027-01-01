@@ -57,7 +57,8 @@ func BenchmarkSealedDecodeOwned(b *testing.B) {
 	}
 }
 
-func TestSealedPointBufferReuse(t *testing.T) {
+// A reused sealed block decoder holds at most 8192 points and 160 KiB of decoded bytes.
+func TestPerfSealedPointBufferReuse(t *testing.T) {
 	var scratch SealedPointBuffer
 	for _, n := range []int{1, 127, 4096, MaxSealedPoints, 32} {
 		for _, kind := range []string{"counter", "decimal", "random", "special", "gaps"} {

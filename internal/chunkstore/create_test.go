@@ -87,7 +87,8 @@ func TestCreateNotReadyFindsExistingCatalog(t *testing.T) {
 	}
 }
 
-func TestCreateExistingDoesNotWaitForAllocation(t *testing.T) {
+// Looking up an already existing chunk metric waits for 0 new metric ID allocations.
+func TestPerfCreateExistingDoesNotWaitForAllocation(t *testing.T) {
 	s, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true})
 	if err != nil {
 		t.Fatal(err)

@@ -13,6 +13,40 @@ import (
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
 )
 
+// Looking up metadata for 1 present and 3 absent series takes 1 replica request.
+func TestPerfSparseReplicaRequests(t *testing.T) {
+	backend := newSyncLiveBackend(syncLiveOptions{carbonPort: 8080})
+	calls := 0
+	backend.client.Transport = syncInfoRoundTrip(func(request *http.Request) (*http.Response, error) {
+		calls++
+		data, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		var names protov3.MultiGlobRequest
+		if err := names.UnmarshalVT(data); err != nil {
+			return nil, err
+		}
+		var result protov3.MultiMetricsInfoResponse
+		for _, name := range names.Metrics {
+			if name == "present" {
+				result.Metrics = append(result.Metrics, &protov3.MetricsInfoResponse{Name: name})
+			} else if request.URL.Query().Get("allowPartial") != "1" {
+				return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("Metric not found"))}, nil
+			}
+		}
+		data, err = result.MarshalVT()
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(data))}, nil
+	})
+	got, err := backend.Info(t.Context(), "http://replica.test:4242", []string{"present", "missing.a", "missing.b", "missing.c"})
+	if _, found := got["present"]; err != nil || !found || len(got) != 1 || calls != 1 {
+		t.Fatalf("sparse metadata took %d requests, result=%v, err=%v", calls, got, err)
+	}
+}
+
 func TestSyncInfoPartialMatchesLegacy(t *testing.T) {
 	t.Parallel()
 	for _, presentEvery := range []int{0, 3, 1} {

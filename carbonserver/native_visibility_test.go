@@ -15,9 +15,58 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 	"github.com/go-graphite/go-carbon/buckyd"
 	"github.com/go-graphite/go-carbon/cache"
+	"github.com/go-graphite/go-carbon/helper"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"go.uber.org/zap"
 )
+
+// A newly imported metric queues 1 realtime discovery item without requiring a catalog scan.
+func TestPerfNativeImportQueuesDiscovery(t *testing.T) {
+	open := func() *store.Store {
+		db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}.WithFS(vfs.NewMem()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return db
+	}
+	const name = "copy.fixture"
+	donor, target := open(), open()
+	if _, err := donor.Create(t.Context(), store.MetricConfig{Name: name, Retentions: []store.Retention{{Step: 1, Count: 60}}, AggregationMethod: store.Sum}); err != nil {
+		t.Fatal(err)
+	}
+	records, err := donor.ExportTransfer(t.Context(), []string{name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := buckyd.New(buckyd.Config{TmpDir: t.TempDir()}, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := service.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	listener := &CarbonserverListener{trieIndex: true, concurrentIndex: true, newMetricsQueue: helper.NewMetricQueue()}
+	service.SetOnNativeImport(listener.QueueNewMetric)
+	var body bytes.Buffer
+	if err := store.WriteTransfer(&body, records); err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	service.Handler().ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/transfer/import", &body))
+	if response.Code != http.StatusOK {
+		t.Fatalf("transfer import got HTTP %d: %s", response.Code, response.Body)
+	}
+	if got := listener.newMetricsQueue.Take(2); len(got) != 1 || got[0] != name {
+		t.Fatalf("discovery queue after native import = %v, want [copy.fixture]", got)
+	}
+}
 
 // Bulk transfers bypass the ingestion cache. Their committed names must reach
 // normal reads even while startup recovery blocks every catalog scan.

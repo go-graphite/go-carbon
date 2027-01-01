@@ -6,7 +6,8 @@ import (
 	"time"
 )
 
-func TestStoreReservationsSeparateCollidingNames(t *testing.T) {
+// A late write reserves 1 metric name and leaves the same stripe available to another name.
+func TestPerfStoreReservationsSeparateCollidingNames(t *testing.T) {
 	p := &Whisper{}
 	name := "held"
 	collision := ""

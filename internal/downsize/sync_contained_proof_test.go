@@ -142,10 +142,8 @@ func (f *containedRedoHarness) WindowProofs(_ context.Context, host string, name
 	return out, nil
 }
 
-// The incident shape: a sync stopped inside its verify round resumes after the
-// target took live writes for names it had already verified. No completed
-// backend comparison repeats and done does not fall back.
-func TestSyncContainedProofResumeAfterLiveWritesRepeatsNothing(t *testing.T) {
+// Resuming verification after live writes to 2 completed names repeats 0 completed backend comparisons.
+func TestPerfSyncContainedProofResume(t *testing.T) {
 	t.Parallel()
 	h, o := newRedoHarness(t, unsyncedStateDir(t))
 	f := &containedRedoHarness{redoHarness: h, incarnation: "durable"}

@@ -16,8 +16,9 @@ import (
 
 type referenceReadIO struct {
 	store.ContinuationIO
-	fail  map[string]error
-	reads []string
+	fail   map[string]error
+	reads  []string
+	probes []string
 }
 
 func (kv *referenceReadIO) Get(k []byte) ([]byte, error) {
@@ -28,9 +29,13 @@ func (kv *referenceReadIO) Get(k []byte) ([]byte, error) {
 	return kv.ContinuationIO.Get(k)
 }
 
-func (kv *referenceReadIO) Probe(k []byte) ([]byte, error) { return kv.Get(k) }
+func (kv *referenceReadIO) Probe(k []byte) ([]byte, error) {
+	kv.probes = append(kv.probes, string(k))
+	return kv.Get(k)
+}
 
-func TestReferenceReadProbePrecedenceAndErrors(t *testing.T) {
+// Resolving a classic reference without an override routes 2 key checks through the shared snapshot probe.
+func TestPerfReferenceReadProbes(t *testing.T) {
 	p := continuationBodyKey(1, 'p', 0, 0, 0)
 	a := continuationBodyKey(1, 'a', 0, 0, 0)
 	r := continuationBodyKey(1, 'r', 0, 0, 1)
@@ -73,6 +78,9 @@ func TestReferenceReadProbePrecedenceAndErrors(t *testing.T) {
 				}
 				if !bytes.Equal(want, encoded) || !errors.Is(err, wantErr) || !reflect.DeepEqual(wantReads, kv.reads) {
 					t.Fatalf("changed result/error/read order: %v/%v %q/%q", wantErr, err, wantReads, kv.reads)
+				}
+				if tc.name == "reference" && (len(kv.probes) < 2 || kv.probes[0] != string(p) || kv.probes[1] != string(a)) {
+					t.Fatalf("probes = %q, want override and alias first", kv.probes)
 				}
 			}
 		})

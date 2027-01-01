@@ -58,7 +58,8 @@ func TestQueueLag(t *testing.T) {
 	})
 }
 
-func TestAddRespectsUpdateInterval(t *testing.T) {
+// With a tag update interval of 2, 2 ordinary tag updates queue only 1 refresh and an immediate update still queues its own refresh.
+func TestPerfAddRespectsUpdateInterval(t *testing.T) {
 	db, err := leveldb.Open(storage.NewMemStorage(), nil)
 	if err != nil {
 		t.Fatal(err)

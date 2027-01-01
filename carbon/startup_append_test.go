@@ -63,9 +63,10 @@ func TestStartupCaptureQueuedRecords(t *testing.T) {
 	}
 }
 
+// Submitting a warm burst of 64 startup capture records makes 0 heap allocations per record.
 // A burst keeps queued requests pending so an escaping held request cannot be
 // hidden by the sequential, uncontended path through appendLoop.
-func TestStartupCaptureSubmissionAllocations(t *testing.T) {
+func TestPerfStartupCaptureSubmissionAllocations(t *testing.T) {
 	if isolatedTestProcess(t) {
 		return
 	}

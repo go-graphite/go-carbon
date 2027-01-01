@@ -81,6 +81,23 @@ func TestSelectRequestWindowVersion(t *testing.T) {
 	}
 }
 
+// Decoding a Prometheus Select request with 8 matchers takes at most 12 heap allocations.
+func TestPerfSelectRequestAllocations(t *testing.T) {
+	want := SelectRequest{Tenant: "demo", Start: 0, End: 64, Mode: publicprom.SelectWindow,
+		EvalStart: 32, EvalEnd: 64, Range: 16, Step: 1, Func: "count_over_time"}
+	for index := range 8 {
+		want.Matchers = append(want.Matchers, Matcher{Name: "room", Value: fmt.Sprint(index), Type: "!="})
+	}
+	body := publicprom.EncodeSelectRequest(want)
+	got, err := DecodeSelectRequest(body)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded request %+v, error %v", got, err)
+	}
+	if allocs := testing.AllocsPerRun(30, func() { _, _ = DecodeSelectRequest(body) }); allocs > 12 {
+		t.Fatalf("request decoding took %.0f allocations, want at most 12", allocs)
+	}
+}
+
 func TestDecodeSelectRequestFieldOrderAndOwnership(t *testing.T) {
 	for _, size := range []int{0, 1, 4, 5, 12} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {

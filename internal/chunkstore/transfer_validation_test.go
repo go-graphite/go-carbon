@@ -13,10 +13,11 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
+// Transfer revision validation leaves a colliding stripe available for 1 unrelated foreground write.
 // Exercise both publication paths, including stale stripe epochs, with a
 // colliding writer at exactly the revision read. Compare the final database
 // bytes with the same operations performed serially.
-func TestTransferValidationDoesNotHoldSiblingStripes(t *testing.T) {
+func TestPerfTransferValidationDoesNotHoldSiblingStripes(t *testing.T) {
 	for _, partitioned := range []bool{false, true} {
 		t.Run(fmt.Sprint(partitioned), func(t *testing.T) {
 			ctx := context.Background()

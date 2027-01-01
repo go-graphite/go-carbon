@@ -40,7 +40,8 @@ func fixedRestartFixture(t *testing.T) (*restartCatalogWatch, syncOptions, syncR
 	return &restartCatalogWatch{readyFixture: f}, o, r
 }
 
-func TestReadyFixedRestartReusesCatalog(t *testing.T) {
+// A single fixed-catalog restart recovery uses 1 inode for both the original and recovery union catalogs.
+func TestPerfRestartCatalogReuse(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		f, o, r := fixedRestartFixture(t)

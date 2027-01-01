@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -108,10 +107,12 @@ func TestWindowRetryParallelExactResume(t *testing.T) {
 	}
 }
 
-func TestWindowRetryBatchedPendingRefresh(t *testing.T) {
+// Refreshing 1200 pending names makes 3 requests, each bounded by 500 names and 64 KiB of export data.
+func TestPerfPendingWindowRefreshBatches(t *testing.T) {
 	t.Parallel()
 	calls := 0
-	donor := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	b := newSyncLiveBackend(syncLiveOptions{})
+	b.m.client.Transport = syncInfoRoundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/v1/transfer/export" {
 			t.Error("unexpected path", r.URL.Path)
 		}
@@ -126,15 +127,13 @@ func TestWindowRetryBatchedPendingRefresh(t *testing.T) {
 			t.Error("per-name/unbounded refresh", len(names))
 		}
 		calls++
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-	}))
-	defer donor.Close()
+		return &http.Response{StatusCode: http.StatusRequestEntityTooLarge, Body: http.NoBody}, nil
+	})
 	names := make([]string, 1200)
 	for i := range names {
 		names[i] = fmt.Sprintf("pending.%04d", i)
 	}
-	b := newSyncLiveBackend(syncLiveOptions{})
-	if err := b.prepareWindowSelection(context.Background(), donor.URL, names); err != nil {
+	if err := b.prepareWindowSelection(t.Context(), "http://donor", names); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 3 {

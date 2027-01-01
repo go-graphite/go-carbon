@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -13,12 +12,14 @@ import (
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-func TestSingleMetricWaitsForAdaptiveByteBudget(t *testing.T) {
+// An oversized single metric waits for its adaptive byte budget to grow from 1 to 2 to 4 MiB.
+func TestPerfSingleMetricAdaptiveByteBudget(t *testing.T) {
 	t.Parallel()
 	const maximum = 4 << 20
 	var tune *tuner
 	var budgets []int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	const target = "http://target"
+	transport := perfSyncHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/transfer/verify" {
 			_, _ = w.Write([]byte(`{"verified":1}`))
 			return
@@ -47,15 +48,14 @@ func TestSingleMetricWaitsForAdaptiveByteBudget(t *testing.T) {
 		w.Header().Set("X-Transfer-Bytes", "3000000")
 		_ = json.NewEncoder(w).Encode([]chunkstore.TransferProof{{Source: chunkstore.TransferVersion{Name: "large"}, Target: chunkstore.TransferVersion{Name: "large"}, Digest: "digest"}})
 	}))
-	defer server.Close()
-	tune = newTestTuner([]string{"source", server.URL}, capacity{1, 1, maximum, 1}, true, 0, 0)
+	tune = newTestTuner([]string{"source", target}, capacity{1, 1, maximum, 1}, true, 0, 0)
 	j, err := openJournal(filepath.Join(t.TempDir(), "state"), "plan")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer j.close()
-	m := mover{client: server.Client(), tuner: tune, journal: j}
-	if err := m.execute(context.Background(), task{Stream: "stream", End: 1, Source: "source", Target: server.URL, Names: []string{"large"}}); err != nil {
+	m := mover{client: &http.Client{Transport: transport}, tuner: tune, journal: j}
+	if err := m.execute(t.Context(), task{Stream: "stream", End: 1, Source: "source", Target: target, Names: []string{"large"}}); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(budgets, []int64{1 << 20, 2 << 20, 4 << 20}) {

@@ -9,7 +9,8 @@ import (
 	"testing"
 )
 
-func TestPeerDictionaryOptions(t *testing.T) {
+// The stream encoder defaults to a 64 MiB peer dictionary limit and accepts explicit limits from 1 MiB to 1 GiB.
+func TestPerfPeerDictionaryOptions(t *testing.T) {
 	for _, limit := range []int{-1, (1 << 20) - 1, (1 << 30) + 1} {
 		if _, err := NewEncoder(Options{PeerDictionaryBytes: limit}); !errors.Is(err, ErrLimit) {
 			t.Fatalf("limit %d: %v", limit, err)
@@ -18,7 +19,7 @@ func TestPeerDictionaryOptions(t *testing.T) {
 	for _, limit := range []int{0, 1 << 20, 1 << 30} {
 		e := encoder(t, Options{PeerDictionaryBytes: limit})
 		if limit == 0 {
-			limit = DefaultDictionaryBytes
+			limit = 64 << 20
 		}
 		if e.opts.PeerDictionaryBytes != limit {
 			t.Fatal("peer default or explicit value lost")

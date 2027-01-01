@@ -10,7 +10,8 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-func TestValidatePromRemoteRetentionOptIn(t *testing.T) {
+// Compact sample tiering maps 1 opt-in storage class, GLACIER_IR, and otherwise leaves the storage class unset.
+func TestPerfCompactDataStorageClass(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "carbon.conf")
 	common := fmt.Sprintf(`

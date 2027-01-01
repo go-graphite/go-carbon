@@ -146,10 +146,12 @@ func TestStoredPointMatchRejectsUnalignedNeighbors(t *testing.T) {
 	}
 }
 
+// Replaying an already persisted late point skips at least 1 unchanged compressed block plan.
+//
 // A confirmed metric can be retained behind an unconfirmed generation, then
 // replayed after a crash. Compare every archive with the original planner,
 // including new corrections and holes older than the persisted maximum.
-func TestReplayDuplicatesAndGenuineLateDataMatchPlanningOracle(t *testing.T) {
+func TestPerfReplayDuplicatesAndGenuineLateDataMatchPlanningOracle(t *testing.T) {
 	for _, buckets := range []bool{false, true} {
 		t.Run(fmt.Sprintf("buckets=%t", buckets), func(t *testing.T) {
 			ctx := context.Background()

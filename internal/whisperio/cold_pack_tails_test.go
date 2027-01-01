@@ -362,6 +362,35 @@ func TestColdPackTailsProtectBufferedHead(t *testing.T) {
 	}
 }
 
+// An opt-in cold-pack sweep seals 1 stopped 64-point native tail and rewrites 0 blocks on the next sweep.
+func TestPerfColdPackTailOnce(t *testing.T) {
+	now := time.Unix(1793700000, 0)
+	ctx := context.Background()
+	cfg := store.MetricConfig{Name: "tails.perf", Retentions: []store.Retention{{Step: 60, Count: 43200}}, AggregationMethod: store.Average}
+	codec := &tailSeedCodec{seeds: map[string]mapContinuationIO{}}
+	codec.seeds[cfg.Name] = tailSeed(t, codec, cfg, now, 25*time.Hour, 64, false, 2)
+	opts := coldOptions(codec).WithFS(testutil.NoSyncFS{FS: vfs.Default})
+	opts.TimeBuckets = false
+	opts.Now = func() time.Time { return now }
+	opts.RelayoutMinFreeBytes = 1
+	path := t.TempDir()
+	db := tailOpen(t, path, opts)
+	defer func() { _ = db.Close() }()
+	if _, err := db.Create(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	db = tailRelayout(t, db, path, &opts)
+	for _, sweep := range []struct {
+		enabled bool
+		packed  uint64
+	}{{false, 0}, {true, 1}, {true, 1}} {
+		tailSweep(t, db, sweep.enabled, "exact")
+		if got := db.ColdPackStats().Blocks; got != sweep.packed {
+			t.Fatalf("packed %d blocks, want cumulative %d (opt-in=%v)", got, sweep.packed, sweep.enabled)
+		}
+	}
+}
+
 func TestColdPackTailsWindowAndShortRange(t *testing.T) {
 	t.Parallel()
 	for _, age := range []time.Duration{0, 24 * time.Hour, 24*time.Hour + time.Minute} {

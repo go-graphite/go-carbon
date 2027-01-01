@@ -150,8 +150,10 @@ func TestClassicReanchorPacerInlineAndAged(t *testing.T) {
 	}
 }
 
+// A re-anchor pacer set to 20 repairs per second grants at most 100 repairs plus its burst allowance in 5 seconds.
+//
 // Repairs granted over T seconds never exceed rate*T + burst.
-func TestClassicReanchorPacerBudget(t *testing.T) {
+func TestPerfClassicReanchorPacerBudget(t *testing.T) {
 	clock := &fakePaceClock{t: time.Unix(1_000_000, 0)}
 	const rate, seconds = 20.0, 5
 	pacer := newClassicReanchorPacer(rate, time.Hour, clock.now)

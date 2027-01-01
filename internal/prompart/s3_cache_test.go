@@ -19,7 +19,8 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prom"
 )
 
-func TestS3CacheVerifiedRestartAndRepair(t *testing.T) {
+// A verified Prometheus S3 inventory retained across a restart requires 0 GETs for the fixture Select.
+func TestPerfS3CacheVerifiedRestartAndRepair(t *testing.T) {
 	t.Parallel()
 
 	// Every receipt and corrupt-object path works with a single frame.

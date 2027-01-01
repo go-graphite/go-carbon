@@ -67,7 +67,8 @@ func unpackWrite(t *testing.T, call capturedWrite, limits writeBatchLimits) (pro
 	return req, body
 }
 
-func TestWriteBatchDefault(t *testing.T) {
+// The Prometheus ruler sends 2,001 small recording-rule samples in 1 request with its default batch limits.
+func TestPerfWriteBatchDefault(t *testing.T) {
 	e := newTestEvaluator(t, nil, nil)
 	sink := e.prom.Appendable.(*remoteSink)
 	client := &batchTestClient{}
@@ -138,7 +139,8 @@ func TestWriteBatchOrderAndRetry(t *testing.T) {
 	})
 }
 
-func TestWriteBatchBytesAndRollback(t *testing.T) {
+// The Prometheus ruler keeps each write batch within a configured 180-byte limit.
+func TestPerfWriteBatchBytesAndRollback(t *testing.T) {
 	client := &batchTestClient{}
 	limits := writeBatchLimits{bytes: 180}
 	sink := &remoteSink{client: client, limits: limits, timeout: time.Second}

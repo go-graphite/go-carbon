@@ -25,30 +25,31 @@ func TestThroughputFoldBounds(t *testing.T) {
 	}
 }
 
-func TestLimitedThroughputFoldsInBatches(t *testing.T) {
+// A namespace limited to 159 million points folds 1,024 points at a time into its shared throughput counter.
+func TestPerfLimitedThroughputFoldsInBatches(t *testing.T) {
 	t.Parallel()
-	const quota = 159_000_000
+	const quota, batch = 159_000_000, 1_024
 	q := newThroughputUsagePerNamespace(0, &Quota{Throughput: quota}, &QuotaUsage{})
 	r := q.dpRecorder()
-	for range throughputFoldMax - 1 {
+	for range batch - 1 {
 		q.increase(1, 3)
 	}
 	if got := atomic.LoadInt64(&r.dataPoints); got != 0 {
 		t.Fatalf("folded %d points before the stripe filled", got)
 	}
-	if got := r.total(); got != throughputFoldMax-1 {
-		t.Fatalf("total = %d, want %d", got, throughputFoldMax-1)
+	if got := r.total(); got != batch-1 {
+		t.Fatalf("total = %d, want %d", got, batch-1)
 	}
 	q.increase(1, 3)
-	if got := atomic.LoadInt64(&r.dataPoints); got != throughputFoldMax {
-		t.Fatalf("enforced usage = %d after a full stripe, want %d", got, throughputFoldMax)
+	if got := atomic.LoadInt64(&r.dataPoints); got != batch {
+		t.Fatalf("enforced usage = %d after a full stripe, want %d", got, batch)
 	}
 	if got := r.stripes[3].n.Load(); got != 0 {
 		t.Fatalf("stripe kept %d points after folding", got)
 	}
 	// Enforcement still sees usage: fill the quota through many stripes.
 	for i := uint64(0); atomic.LoadInt64(&r.dataPoints) < quota; i++ {
-		q.increase(throughputFoldMax, i)
+		q.increase(batch, i)
 	}
 	if q.withinQuota(1, time.Hour) {
 		t.Fatal("quota not enforced once folded usage reached it")

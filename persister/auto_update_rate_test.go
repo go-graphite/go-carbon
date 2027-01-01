@@ -98,6 +98,16 @@ func TestAutoUpdateController(t *testing.T) {
 	})
 }
 
+// A persister with a fixed 13,700-update limit takes 0 ordinary throttle permits while backlogged.
+func TestPerfFixedRateBacklogBypass(t *testing.T) {
+	var persister Whisper
+	persister.SetMaxUpdatesPerSecond(13700)
+	persister.SetBacklogged(func() bool { return true })
+	if persister.throttleUpdates() {
+		t.Fatal("fixed-rate persister throttled backlog")
+	}
+}
+
 func TestAutoUpdateRateModes(t *testing.T) {
 	for _, fixed := range []int{0, 13700, 23000} {
 		p := &Whisper{}

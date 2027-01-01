@@ -116,7 +116,8 @@ func TestSyncFullSumDifferential(t *testing.T) {
 	}
 }
 
-func TestSyncSumMixedHolderSkipsPointReads(t *testing.T) {
+// Full-history verification of 1 name with matching legacy donor and target digests makes 0 point reads.
+func TestPerfFullHistoryLegacyDigestSkipsPoints(t *testing.T) {
 	t.Parallel()
 	f, o, _ := threeSources(t)
 	b := &sumSyncFixture{fakeSync: f, old: map[string]bool{syncD1: true}}
@@ -157,22 +158,25 @@ func TestSyncLiveSumModeNegotiation(t *testing.T) {
 	}
 }
 
-func TestSyncFullSumDifferentBoundsFallBack(t *testing.T) {
+// Full-history sum negotiation makes 0 digest-only comparisons when the donor and target bounds differ by 1 archive step.
+func TestPerfSumDigestBoundsFallback(t *testing.T) {
 	t.Parallel()
 	f, o, _ := threeSources(t)
 	b := &sumSyncFixture{fakeSync: f, old: map[string]bool{}, clipped: true}
 	s := &syncer{o: o, b: b}
+	s.masks.Store("a.clean", uint64(1))
 	s.masks.Store("b.holes", uint64(1))
 	var want, got syncRow
-	names := []string{"b.holes"}
-	schemas := map[string][]syncArchive{"b.holes": syncTestSchema}
+	names := []string{"a.clean", "b.holes"}
+	schemas := map[string][]syncArchive{"a.clean": syncTestSchema, "b.holes": syncTestSchema}
 	if err := s.checkFullReference(context.Background(), &want, names, schemas); err != nil {
 		t.Fatal(err)
 	}
+	before := f.fetches.Load()
 	if err := s.checkFull(context.Background(), &got, names, schemas, syncTestNow); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(want, got) || s.prog.digests.Load() != 0 {
+	if !reflect.DeepEqual(want, got) || s.prog.digests.Load() != 0 || f.fetches.Load() == before {
 		t.Fatalf("incompatible bounds matched: %+v / %+v", got, want)
 	}
 }
@@ -265,7 +269,9 @@ func (f *countedTargetSHA) Digest(ctx context.Context, host string, names []stri
 	}
 	return f.servingSHA.Digest(ctx, host, names, from, until)
 }
-func TestSyncLegacyTargetReadOnceAfterNegotiation(t *testing.T) {
+
+// Full-history verification requests the legacy target digest only 1 time after negotiation.
+func TestPerfSyncLegacyTargetReadOnceAfterNegotiation(t *testing.T) {
 	t.Parallel()
 	f, o, _ := threeSources(t)
 	b := &countedTargetSHA{servingSHA: &servingSHA{&sumSyncFixture{fakeSync: f, old: map[string]bool{syncT: true, syncD1: true, syncD2: true, syncP: true}}}}
@@ -326,7 +332,9 @@ func (f *countedMixedFull) Fetch(ctx context.Context, store string, names []stri
 	f.detail.Add(int64(len(names)))
 	return f.fakeSync.Fetch(ctx, store, names, from, until)
 }
-func TestSyncMixedSHADigestBeforePointReads(t *testing.T) {
+
+// Full-history verification makes 0 point reads when compatible digests agree across versions.
+func TestPerfSyncMixedSHADigestBeforePointReads(t *testing.T) {
 	t.Parallel()
 	for _, holes := range []bool{false, true} {
 		t.Run(fmt.Sprint(holes), func(t *testing.T) {
@@ -428,7 +436,8 @@ func TestSyncFullAbsentLegacySourceDifferential(t *testing.T) {
 	}
 }
 
-func TestSyncFullSumPacksSparseFallback(t *testing.T) {
+// Full-history verification with 500 names and 3 sparse mismatches makes 3 point-fetch calls instead of 7.
+func TestPerfSyncFullSumPacksSparseFallback(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
 	b := &sumSyncFixture{fakeSync: f}
@@ -509,7 +518,8 @@ func (b *omittedSumSource) Fetch(ctx context.Context, host string, names []strin
 	return b.sumSyncFixture.Fetch(ctx, host, names, from, until)
 }
 
-func TestSyncFullSumOmittedDonorReadsFirst(t *testing.T) {
+// Full-history verification with 4 names and omitted donor digests reads only 2 target digests and 2 target point sets.
+func TestPerfSyncFullSumOmittedDonorReadsFirst(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
 	b := &omittedSumSource{sumSyncFixture: &sumSyncFixture{fakeSync: f}, cacheOnly: "only.in.serving.api"}

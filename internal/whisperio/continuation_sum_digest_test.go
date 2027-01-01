@@ -479,7 +479,8 @@ func (kv sumCacheOnlyIO) Visit(key []byte, fn func([]byte, []byte) error) error 
 	return fmt.Errorf("unexpected continuation scan: %x", key)
 }
 
-func TestSumDigestSparseAndPartialNoReconstruction(t *testing.T) {
+// A cached sum of the sparse fixture, including clipped buckets, uses 0 point-group reads.
+func TestPerfSumDigestSparseAndPartialNoReconstruction(t *testing.T) {
 	ctx := context.Background()
 	now := 1700000000
 	clock := func() time.Time { return time.Unix(int64(now), 0) }

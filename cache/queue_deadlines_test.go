@@ -128,6 +128,28 @@ func TestQueueDeadlinesProbeAcrossRegionAndRehash(t *testing.T) {
 	}
 }
 
+// A warm writeout scan skips all 4 regions in one lock visit when their deadlines are still in the future.
+func TestPerfDeferredWriteoutRegionSkip(t *testing.T) {
+	shard := &Shard{items: *newItemTable(1024)}
+	settings := &cacheSettings{writeoutScanYield: true, writeoutMinPoints: 8, writeoutMaxDelay: time.Hour}
+	now := time.Unix(1000, 0)
+	for region := range 4 {
+		metric := newItem(fmt.Sprintf("deferred.%d", region), 0)
+		metric.firstArrival = now.Add(time.Duration(region) * time.Minute)
+		metric.compact.append(1, 1)
+		shard.items.setHashed(uint64(region*256)<<shardBits, metric)
+	}
+	var cold queueScan
+	for more := true; more; {
+		_, _, more = cold.appendRegion(shard, now, settings, true, Noop, nil)
+	}
+	var warm queueScan
+	queued, next, more := warm.appendRegion(shard, now.Add(time.Second), settings, true, Noop, nil)
+	if more || cap(queued) != 0 || next != now.Add(time.Hour) {
+		t.Fatalf("warm scan: more=%t, queue capacity=%d, wakeup=%v", more, cap(queued), next)
+	}
+}
+
 func TestQueueDeadlinesWakeOnThreshold(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New()

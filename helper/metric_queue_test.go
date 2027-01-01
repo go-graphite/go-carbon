@@ -6,7 +6,8 @@ import (
 	"testing"
 )
 
-func TestMetricQueueCoalescesThroughAcknowledgement(t *testing.T) {
+// Three notifications for the same index name before acknowledgement yield 1 queued item.
+func TestPerfMetricQueueCoalescesThroughAcknowledgement(t *testing.T) {
 	q := NewMetricQueue()
 	q.Add("a")
 	q.Add("a")

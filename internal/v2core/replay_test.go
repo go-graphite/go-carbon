@@ -367,6 +367,21 @@ func TestNativeReplayRefusesTornCommittedSegment(t *testing.T) {
 	}
 }
 
+// Replay refuses segment 129 or row 262145 without increasing its committed residency counters.
+func TestPerfNativeReplayResidencyLimit(t *testing.T) {
+	engine := &Engine{ownerView: &ownerView{packed: &packedCatalog{}}}
+	limit := engine.l0RowLimit()
+	if limit != 262144 {
+		t.Fatalf("row limit = %d, want 262144", limit)
+	}
+	for _, before := range []L0Stats{{Segments: 128, Rows: 128, Bytes: 128}, {Segments: 2, Rows: 262144, Bytes: 128}} {
+		stats := before
+		if err := stats.add(l0Segment{Rows: 1, Bytes: 1}, limit); !errors.Is(err, errL0Limit) || stats != before {
+			t.Fatalf("over limit: stats = %+v, err = %v, want %+v unchanged", stats, err, before)
+		}
+	}
+}
+
 func TestNativeReplayLimitIsAtomic(t *testing.T) {
 	root := replayFixture(t)
 	base, _ := readReplay(t, root, "")

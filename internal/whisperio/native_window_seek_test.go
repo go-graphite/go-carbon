@@ -18,14 +18,28 @@ type windowCountingIO struct {
 	mapContinuationIO
 	revision uint64
 	groups   int
+	visited  int
 }
 
 func (m *windowCountingIO) ContinuationRevision() uint64 { return m.revision }
 func (m *windowCountingIO) Get(k []byte) ([]byte, error) {
-	if len(k) == 20 && k[0] == 'f' && k[9] == 'p' {
+	if isWindowPointGroup(k) {
 		m.groups++
 	}
 	return m.mapContinuationIO.Get(k)
+}
+
+func (m *windowCountingIO) Visit(prefix []byte, visit func([]byte, []byte) error) error {
+	return m.mapContinuationIO.Visit(prefix, func(key, value []byte) error {
+		if isWindowPointGroup(key) {
+			m.visited++
+		}
+		return visit(key, value)
+	})
+}
+
+func isWindowPointGroup(key []byte) bool {
+	return len(key) == 20 && key[0] == 'f' && key[9] == 'p'
 }
 
 func TestNativeWindowPatchInvalidatedIndex(t *testing.T) {
@@ -213,7 +227,26 @@ func TestNativeWindowSeekReferencedGroups(t *testing.T) {
 	}
 }
 
-func TestNativeWindowSeekCompressedIndex(t *testing.T) {
+type compressedWindowReads struct {
+	mapContinuationIO
+	groups int
+}
+
+func (view *compressedWindowReads) Visit(prefix []byte, visit func([]byte, []byte) error) error {
+	return view.mapContinuationIO.Visit(prefix, func(key, value []byte) error {
+		body := key
+		if len(body) == 25 && body[0] == 'T' {
+			body = body[5:]
+		}
+		if len(body) == 20 && body[0] == 'f' && body[9] == 'c' {
+			view.groups++
+		}
+		return visit(key, value)
+	})
+}
+
+// A 60-second indexed native window reads fewer compressed groups than the full 19,000-point history.
+func TestPerfNativeWindowSeekCompressedIndex(t *testing.T) {
 	ctx := context.Background()
 	clock := func() time.Time { return time.Unix(30000, 0) }
 	codec := &ContinuationCodec{}
@@ -246,7 +279,8 @@ func TestNativeWindowSeekCompressedIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, gs, err := codec.NativeWindowSnapshot(ctx, kv, snapshot.Metadata, clock, window)
+	selected := &compressedWindowReads{mapContinuationIO: kv}
+	got, gs, err := codec.NativeWindowSnapshot(ctx, selected, snapshot.Metadata, clock, window)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,15 +290,12 @@ func TestNativeWindowSeekCompressedIndex(t *testing.T) {
 	if err := store.EqualSnapshots(want, got); err != nil {
 		t.Fatal(err)
 	}
-	full, ok, err := codec.nativeFragments(ctx, kv, snapshot.Metadata, clock, 0)
+	full := &compressedWindowReads{mapContinuationIO: kv}
+	_, ok, err := codec.nativeFragments(ctx, full, snapshot.Metadata, clock, 0)
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	selected, ok, err := codec.nativeFragments(ctx, kv, snapshot.Metadata, clock, 0, window)
-	if err != nil || !ok {
-		t.Fatal(ok, err)
-	}
-	if len(full[0]) < 2 || len(selected[0]) >= len(full[0]) {
-		t.Fatal("block index did not prune history", len(full[0]), len(selected[0]))
+	if selected.groups == 0 || selected.groups >= full.groups {
+		t.Fatalf("window read %d compressed groups out of %d", selected.groups, full.groups)
 	}
 }

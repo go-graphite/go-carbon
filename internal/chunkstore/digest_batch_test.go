@@ -6,11 +6,14 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"github.com/cockroachdb/pebble/vfs"
 )
 
-func TestDigestBatchSnapshotAndMissing(t *testing.T) {
+// All 3 names in a digest batch share 1 immutable read view, including a missing name.
+func TestPerfDigestBatchSnapshot(t *testing.T) {
 	ctx := context.Background()
-	s, err := Open(t.TempDir(), Options{Now: func() time.Time { return time.Unix(10000, 0) }})
+	s, err := Open("/store", Options{fs: vfs.NewMem(), Now: func() time.Time { return time.Unix(10000, 0) }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,8 +32,14 @@ func TestDigestBatchSnapshotAndMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	visited := make([]bool, len(names))
+	var shared *digestReadBatch
 	changed := false
 	err = s.DigestBatch(ctx, names, func(ctx context.Context, i int) error {
+		batch := s.digestReadBatch(ctx)
+		if batch == nil || batch.view == nil || (shared != nil && shared != batch) {
+			t.Fatal("digest callback did not reuse the batch read view")
+		}
+		shared = batch
 		visited[i] = true
 		if !changed {
 			changed = true

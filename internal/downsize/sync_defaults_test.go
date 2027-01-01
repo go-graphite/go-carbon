@@ -1,14 +1,25 @@
 package downsize
 
 import (
+	"bytes"
+	_ "embed"
 	"encoding/json"
+	"go/ast"
+	"go/format"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
 
-func TestSyncDefaultsNoFlags(t *testing.T) {
+//go:embed sync_cli.go
+var syncCLISource string
+
+// A sync with no flags requests 64 streams, publishes progress every 60 seconds and runs 0 READY passes.
+func TestPerfSyncCommandDefaults(t *testing.T) {
 	t.Parallel()
 	cfg := filepath.Join(t.TempDir(), "go-carbon.conf")
 	if err := os.WriteFile(cfg, []byte("[buckyd]\nauth-jwt-secret-file = \"/some/where/secret\"\n"), 0600); err != nil {
@@ -31,6 +42,57 @@ func TestSyncDefaultsNoFlags(t *testing.T) {
 	}
 	if got, _ := defaultJWTSecretPath(empty, t.TempDir()); got != hostJWTSecretPath {
 		t.Fatal(got)
+	}
+}
+
+// Resuming with an implicit 2-stream verification budget still gives a donor 8 copy streams when it advertises 8 slots and the target advertises 16.
+func TestPerfResumeDonorCopyBudgets(t *testing.T) {
+	t.Parallel()
+	command, err := parseSyncCommand(syncCLIArgs(t, "--jwt-secret", "/test/secret"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	command.config.Flags["streams"] = "2"
+	if err := command.saveConfig(); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := parseSyncCommand([]string{"--resume", command.sync.state})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resumed.copy.streams != 2 || resumed.explicit["streams"] {
+		t.Fatalf("saved streams = %d, explicit = %t; want 2 implicit", resumed.copy.streams, resumed.explicit["streams"])
+	}
+	if budget := min(defaultSyncStreams, defaultCopyStreams(8, 16)); budget != 8 {
+		t.Fatalf("donor copy budget = %d, want 8", budget)
+	}
+
+	files := token.NewFileSet()
+	source, err := parser.ParseFile(files, "sync_cli.go", syncCLISource, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prepare *ast.FuncLit
+	ast.Inspect(source, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok && len(call.Args) == 6 {
+			if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "runSyncReadyPrepared" {
+				prepare, _ = call.Args[4].(*ast.FuncLit)
+				return false
+			}
+		}
+		return true
+	})
+	if prepare == nil {
+		t.Fatal("missing the CLI preparation callback")
+	}
+	var rendered bytes.Buffer
+	if err := format.Node(&rendered, files, prepare.Body); err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Join(strings.Fields(rendered.String()), " ")
+	if !strings.Contains(body, `if !c.explicit["streams"] { requested = defaultSyncStreams }`) ||
+		!strings.Contains(body, `budget := defaultCopyStreams(status.MaxTransfers, target.MaxTransfers) if requested > 0 { budget = min(requested, budget) } c.live.sourceStreams[host] = budget`) {
+		t.Fatal("CLI preparation must cap each donor by the implicit default request, not the saved 2-stream budget")
 	}
 }
 

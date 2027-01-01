@@ -36,9 +36,10 @@ func newCompactCaptureTestReclaimer(t *testing.T, client s3store.Config) *Intake
 	}
 }
 
-func TestCompactProofCaptureRequests(t *testing.T) {
+// A retirement proof for 7 checksummed objects uses 7 HEADs and 0 body GETs.
+func TestPerfCompactProofCaptureRequests(t *testing.T) {
 	store := new(publicationS3)
-	r := newCompactCaptureTestReclaimer(t, store.endpoint(t).Client)
+	r := newCompactCaptureTestReclaimer(t, store.endpoint(t, true).Client)
 	objects := map[string][]byte{}
 	want := map[string]compactProofPhase{}
 	add := func(phase compactProofPhase, key string, raw []byte) {

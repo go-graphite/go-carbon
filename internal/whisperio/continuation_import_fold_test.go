@@ -1175,11 +1175,9 @@ func TestImportFoldVerifyRejectsWrongFold(t *testing.T) {
 	}
 }
 
-// TestImportFoldWritesLess measures the bytes a conversion of a metric with
-// a sidecar and its first update write to the store: importing the sidecar
-// verbatim, which the update folds, against folding it during the import.
+// Import-time sidecar folding writes at most 100% of the bytes written by deferring the fold to the first update in the sidecar fixture.
 // Bytes are keys plus values set, as the codec hands them to the store.
-func TestImportFoldWritesLess(t *testing.T) {
+func TestPerfImportFoldWritesLess(t *testing.T) {
 	type sample struct{ importBytes, updateBytes, importKeys, updateKeys int }
 	type source struct {
 		path   string

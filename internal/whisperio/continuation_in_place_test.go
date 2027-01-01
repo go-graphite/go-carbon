@@ -366,11 +366,10 @@ func inPlaceKeyStream(sidecar bool) (store.Metadata, []int, [][]store.Point) {
 	return store.Metadata{MetricConfig: store.MetricConfig{Name: "keys", Retentions: rets, AggregationMethod: store.Average}}, at, batches
 }
 
-// TestInPlaceKeepsFileAndWritesLess runs the same stream with and without the
-// in-place paths and checks, for every update the in-place run patched, that
-// the main file kept its identity there and the update wrote far fewer keys
-// than the rewrite or replay of the other run.
-func TestInPlaceKeepsFileAndWritesLess(t *testing.T) {
+// In-place rollup and sidecar corrections use at most 50% of the key writes of full rewrites in the continuation fixtures.
+// The same stream runs with and without the in-place paths to check that the
+// main file keeps its identity and the update writes fewer keys.
+func TestPerfInPlaceKeepsFileAndWritesLess(t *testing.T) {
 	defer func(v bool) { inPlaceRollupPatches = v }(inPlaceRollupPatches)
 	for _, buckets := range []bool{false, true} {
 		for _, sidecar := range []bool{false, true} {

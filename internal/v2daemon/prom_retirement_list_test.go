@@ -20,7 +20,8 @@ func retirementListTestEndpoint(t *testing.T, cfg s3store.Config,
 	t.Helper()
 	endpoint, err := url.Parse(cfg.Endpoint)
 	require(t, err)
-	if endpoint.Hostname() != "127.0.0.1" {
+	_, inProcess := cfg.HTTPClient.(compactReclaimTestClient)
+	if !inProcess && endpoint.Hostname() != "127.0.0.1" {
 		t.Fatalf("unexpected object fixture endpoint %q", endpoint.Host)
 	}
 	client := cfg.HTTPClient

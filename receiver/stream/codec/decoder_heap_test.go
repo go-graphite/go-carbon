@@ -6,7 +6,17 @@ import (
 	"fmt"
 	"runtime"
 	"testing"
+	"unsafe"
 )
+
+// A stream decoder's predictor and caller slot use at most 33 bytes of dictionary backing storage per name, excluding name storage.
+func TestPerfDecoderEntrySize(t *testing.T) {
+	decoder := Decoder{entries: make([]entry, 1), valid: make([]bool, 1)}
+	bytesPerSlot := unsafe.Sizeof(decoder.entries[0]) + unsafe.Sizeof(decoder.valid[0])
+	if bytesPerSlot > 33 {
+		t.Fatalf("decoder slot uses %d bytes, want at most 33", bytesPerSlot)
+	}
+}
 
 // These frames use the documented raw wire format directly: cold state holds
 // 65,536 definitions without predictors; each warm row has a constant value.

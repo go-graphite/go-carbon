@@ -134,9 +134,10 @@ func TestSyncWindowRangeBudgetEndsRetryLoop(t *testing.T) {
 	}
 }
 
+// Native window replay reports exhaustion at its configured limit of 3 failures and does not report it twice.
 // Store-down passes fail the capability checks before any range runs, so an
 // outage never spends range budgets.
-func TestWindowBudgetsCountOnlyToLimit(t *testing.T) {
+func TestPerfWindowBudgetsCountOnlyToLimit(t *testing.T) {
 	t.Parallel()
 	var w windowBudgets
 	key := windowRangeKey("journal", 0, 1)

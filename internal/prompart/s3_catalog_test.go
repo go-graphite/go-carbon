@@ -28,10 +28,10 @@ type catalogFixture struct {
 	local  *Reader
 }
 
-func newCatalogFixture(t testing.TB) catalogFixture {
+func newCatalogFixture(t testing.TB, inProcess ...bool) catalogFixture {
 	t.Helper()
 	store := &publicationS3{}
-	config := store.endpoint(t)
+	config := store.endpoint(t, inProcess...)
 	local := NewFloatReader(ReaderOptions{})
 	t.Cleanup(func() { _ = local.Close() })
 	writer, err := OpenS3BlockPublisher(S3BlockUploadConfig{Read: config}, local, ReaderOptions{})

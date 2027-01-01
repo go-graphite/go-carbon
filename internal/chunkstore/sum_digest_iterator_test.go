@@ -16,19 +16,23 @@ type iteratorDigestCodec struct{ bucketCodec }
 
 func (iteratorDigestCodec) SumDigest(_ context.Context, io ContinuationIO, _ Metadata, _, _ int, _ func() time.Time, _ ...int) ([]SumArchive, error) {
 	cached := io.(*digestCacheIO)
+	var shared *pebble.Iterator
 	for _, key := range [][]byte{[]byte("plain"), []byte("absent"), ContinuationBucketKey(7, []byte("g"))} {
 		got, gotErr := cached.Probe(key)
 		want, wantErr := cached.Get(key)
 		if !bytes.Equal(got, want) || !errors.Is(gotErr, wantErr) {
 			return nil, fmt.Errorf("snapshot probe differs from Get: %q", key)
 		}
-	}
-	if cached.iter == nil {
-		return nil, errors.New("digest reopened tables instead of sharing an iterator")
+		if cached.iter == nil || (shared != nil && shared != cached.iter) {
+			return nil, errors.New("digest reopened tables instead of sharing an iterator")
+		}
+		shared = cached.iter
 	}
 	return []SumArchive{{Sum: "exact", Count: 1}}, nil
 }
-func TestSumDigestSharesSnapshotIterator(t *testing.T) {
+
+// Three classic digest probes in one snapshot use 1 shared iterator.
+func TestPerfSumDigestSnapshotIterator(t *testing.T) {
 	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: iteratorDigestCodec{}})
 	defer closeTestStore(t, s)
 	m := createTestMetric(t, s, "snapshot.digest")

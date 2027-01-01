@@ -23,7 +23,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-func TestWarmRecentFloatSeals(t *testing.T) {
+// Recovery warms 19 recent checkpoint indexes and opens 0 indexes outside the two-hour window in a fixture with 20 seals.
+func TestPerfWarmRecentFloatSeals(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()
 	ctx := t.Context()
@@ -37,15 +38,18 @@ func TestWarmRecentFloatSeals(t *testing.T) {
 	})
 	const generations = 20
 	const recent = int64(3 * time.Hour / time.Millisecond)
+	const cutoff = recent + generations - int64(2*time.Hour/time.Millisecond)
 	const staleBits = 0x7ff0000000000002
 	name := string(prom.AppendValidatedName(nil, "one", "metric", []prom.Label{{Name: "zone", Value: "é"}}))
 	for i := range generations {
 		timestamp := recent + int64(i)
 		switch i {
 		case 0:
-			timestamp = 1
+			timestamp = cutoff
 		case 1:
 			timestamp = recent + generations
+		case 2:
+			timestamp = cutoff + 1
 		}
 		head, _, err := PrepareFloatHead(map[string][]prom.WriteSeries{"one": {
 			{Name: name, Data: []points.Point{{Timestamp: timestamp, Value: math.Float64frombits(staleBits)}}},

@@ -73,7 +73,8 @@ func TestCapacityQuietReadReferenceCanRiseFallAndExpire(t *testing.T) {
 	}
 }
 
-func TestCapacityReadRegressionOnlyRollsBackConfirmedProbeOnce(t *testing.T) {
+// A read latency spike without a confirmed writeout probe causes 0 reductions to the automatic writeout limit.
+func TestPerfCapacityReadRegressionOnlyRollsBackConfirmedProbeOnce(t *testing.T) {
 	now := time.Now()
 	for _, probe := range []bool{false, true} {
 		c := autoCapacityController{limit: 100000}

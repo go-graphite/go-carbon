@@ -254,7 +254,8 @@ func TestPendingReadHandoffAndPersistence(t *testing.T) {
 	}
 }
 
-func TestPendingPreparedNamesAvoidRepeatedDiscovery(t *testing.T) {
+// Replaying 3 points for a preclassified saved name makes 0 discovery lookups.
+func TestPerfPendingPreparedNamesAvoidRepeatedDiscovery(t *testing.T) {
 	t.Parallel()
 	for _, prepared := range []bool{false, true} {
 		name := "unprepared"
@@ -305,9 +306,10 @@ func TestPendingPreparedNamesAvoidRepeatedDiscovery(t *testing.T) {
 	}
 }
 
+// Dropping the last of 2 restored metrics leaves 0 outstanding batches to pin the checkpoint.
 // The persister drops a metric it cannot store with Pop. A saved metric dropped
 // that way must not keep pending recovery from draining.
-func TestPendingRecoveryRetiresDroppedMetric(t *testing.T) {
+func TestPerfPendingRecoveryRetiresDroppedMetric(t *testing.T) {
 	t.Parallel()
 	c := New()
 	if err := c.AttachPendingRecovery(pendingFixture(t)); err != nil {
@@ -502,9 +504,10 @@ func TestDumpDuringPendingRecovery(t *testing.T) {
 	}
 }
 
+// Splitting a 2-name pending checkpoint into up to 7 segments writes the unclaimed name exactly once and the claimed name 0 times.
 // Raw-copied unclaimed records must restore exactly like the decoded ones,
 // each metric once, across any number of parts.
-func TestDumpPendingRangesCoverEachMetricOnce(t *testing.T) {
+func TestPerfDumpPendingRangesCoverEachMetricOnce(t *testing.T) {
 	t.Parallel()
 	bundle := pendingFixture(t)
 	c := New()

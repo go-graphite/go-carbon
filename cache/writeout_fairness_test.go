@@ -9,21 +9,21 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// An endlessly replenished warm prefix must not replace the cold tail on every
-// refresh. Point ownership stays in the cache; scheduling may only change which
-// metric is popped first, including across the nonblocking batch-fill path.
-func TestWriteoutRefreshDrainsColdTail(t *testing.T) {
+// With a warm name replenished on every refresh, writeout drains 8 cold names in at most 40 attempts.
+func TestPerfWriteoutRefreshDrainsColdTail(t *testing.T) {
 	testWriteoutRefreshDrainsTail(t, false)
 }
 
-func TestWriteoutRefreshDrainsRecoveryTail(t *testing.T) {
+// With a warm name replenished on every recovery refresh, writeout drains 8 saved names in at most 40 attempts.
+func TestPerfWriteoutRefreshDrainsRecoveryTail(t *testing.T) {
 	testWriteoutRefreshDrainsTail(t, true)
 }
 
+// Two overlapping writeout plans spend 0 admissions on a name already consumed.
 // Retained plans can repeat a name after the current plan has written it.
 // Recovery and pressure disable batching, but must still reject absent names
 // before the persister spends a mandatory writeout admission.
-func TestWriteoutRefreshSkipsConsumedNames(t *testing.T) {
+func TestPerfWriteoutRefreshSkipsConsumedNames(t *testing.T) {
 	for _, draining := range []bool{false, true} {
 		for _, nonblocking := range []bool{false, true} {
 			t.Run(fmt.Sprintf("draining=%v/nonblocking=%v", draining, nonblocking), func(t *testing.T) {

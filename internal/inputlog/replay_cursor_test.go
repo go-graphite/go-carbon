@@ -8,7 +8,8 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestReplayCursorResumesInsideFrame(t *testing.T) {
+// Resuming a 120-point journal after a partial replay delivers each point to the apply callback only once across both passes.
+func TestPerfReplayCursorSkipsAppliedPoints(t *testing.T) {
 	dir := t.TempDir()
 	src := newFakeSource()
 	src.refs = make(map[string]*StreamRef)

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
@@ -60,13 +61,24 @@ func (b *precheckBackend) Copy(ctx context.Context, source, target string, names
 	return b.fakeSync.Copy(ctx, source, target, names, journal)
 }
 
-func TestSyncPrecheckBoundedCheckpoint(t *testing.T) {
+// Retention precheck starts 2 workers and makes 2 metadata reads for the 2 unchecked names after resume.
+func TestPerfRetentionPrecheckCheckpoint(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, perfRetentionPrecheckCheckpoint)
+}
+
+func perfRetentionPrecheckCheckpoint(t *testing.T) {
+	t.Helper()
 	dir := t.TempDir()
 	j, err := openSyncJournal(filepath.Join(dir, "sync.jsonl"), "test")
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() {
+		if j != nil {
+			j.close()
+		}
+	}()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	started := make(chan string, 2)
@@ -93,17 +105,20 @@ func TestSyncPrecheckBoundedCheckpoint(t *testing.T) {
 	s := &syncer{o: syncOptions{from: []string{syncD1}, batch: 1, streams: 2}, b: b, j: j}
 	result := make(chan error, 1)
 	go func() { _, _, _, err := s.dropShort(ctx, 0, []string{"a", "b", "c"}); result <- err }()
-	for i := 0; i < 2; i++ {
-		select {
-		case <-started:
-		case <-time.After(5 * time.Second):
-			t.Fatal("workers did not start together")
-		}
+	synctest.Wait()
+	if len(started) != 2 {
+		cancel()
+		<-result
+		t.Fatalf("started %d metadata workers, want 2", len(started))
 	}
+	<-started
+	<-started
 	close(release)
 	deadline := time.Now().Add(5 * time.Second)
 	for len(j.find(func(r syncRow) bool { return r.Kind == "prechecked" })) == 0 {
 		if time.Now().After(deadline) {
+			cancel()
+			<-result
 			t.Fatal("checkpoint missing")
 		}
 		time.Sleep(time.Millisecond)
@@ -120,7 +135,6 @@ func TestSyncPrecheckBoundedCheckpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer j.close()
 	s.j = j
 	s.o.batch = 2 // regroup on resume; the cached single-name result must survive
 	var calls atomic.Int64

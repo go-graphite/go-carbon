@@ -106,6 +106,43 @@ func TestNativePendingNameAppearsAfterCandidates(t *testing.T) {
 	}
 }
 
+// Native publication releases the writer stripe for 1 imported name before waiting for durability.
+func TestPerfNativeReleaseBeforeSync(t *testing.T) {
+	source, _ := openTestStore(t, "/source", Options{fs: vfs.NewMem(), ExactBlocks: true})
+	defer closeTestStore(t, source)
+	target, _ := openTestStore(t, "/target", Options{fs: vfs.NewMem(), ExactBlocks: true})
+	defer closeTestStore(t, target)
+	name := createTestMetric(t, source, "native.sync").Name
+	pin, err := source.PinNativeSource()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.Close()
+	var wire bytes.Buffer
+	if err := pin.Write(t.Context(), []string{name}, &wire); err != nil {
+		t.Fatal(err)
+	}
+	var checked int
+	target.nativeTestHook = func(stage string) error {
+		if stage == "publish-committed" {
+			stripe := &target.metricMu[target.metricStripe(name)]
+			if !stripe.TryLock() {
+				return errors.New("writer stripe is held before SyncWait")
+			}
+			defer stripe.Unlock()
+			if target.importPendingLocked(name) != nil {
+				return errors.New("name remains reserved before SyncWait")
+			}
+			checked++
+		}
+		return nil
+	}
+	request := NativeRange{Operation: strings.Repeat("1", 64), Plan: strings.Repeat("2", 64), Stream: strings.Repeat("3", 64), Source: "donor", End: 1, Names: []string{name}}
+	if result, err := target.NativeImport(t.Context(), request, &wire); err != nil || result.CopiedCount != 1 || checked != 1 {
+		t.Fatalf("copy count = %d, checked = %d: %v", result.CopiedCount, checked, err)
+	}
+}
+
 func TestNativeCrashVisibilityAndReceipt(t *testing.T) {
 	for _, stage := range []string{"reserved", "staged", "native-stage-batch", "ingested", "before-publish", "publish-committed", "published"} {
 		t.Run(stage, func(t *testing.T) {
@@ -296,7 +333,8 @@ func TestNativeReceiptWaitsForPublicationSync(t *testing.T) {
 	}
 }
 
-func TestNativeReservationsReleaseCreationLockBeforeSync(t *testing.T) {
+// Native transfer reservation lets a second reservation allocate IDs before the first WAL sync completes.
+func TestPerfNativeReservationsReleaseCreationLockBeforeSync(t *testing.T) {
 	fs := &nativeSyncFS{FS: vfs.NewMem()}
 	target, _ := openTestStore(t, "/target", Options{fs: fs, ExactBlocks: true, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, target)

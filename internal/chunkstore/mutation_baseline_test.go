@@ -7,7 +7,8 @@ import (
 	"github.com/cockroachdb/pebble"
 )
 
-func TestMutationBaselineStateFence(t *testing.T) {
+// A matching continuation baseline can read 2 copies of the old value without reading the database.
+func TestPerfMutationBaselineStateFence(t *testing.T) {
 	s, _ := openTestStore(t, t.TempDir(), Options{ExactBlocks: true})
 	defer closeTestStore(t, s)
 	s.stateCache = newStateCache(64<<20, footprintStateKeys{})

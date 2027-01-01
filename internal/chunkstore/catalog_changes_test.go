@@ -11,7 +11,8 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-func TestCatalogPageDoesNotReadRevisions(t *testing.T) {
+// A catalog page with 2 names reads 0 metric revisions.
+func TestPerfCatalogPageSkipsRevisions(t *testing.T) {
 	ctx := context.Background()
 	s, now := openTestStore(t, "/store", Options{fs: vfs.NewMem()})
 	defer closeTestStore(t, s)

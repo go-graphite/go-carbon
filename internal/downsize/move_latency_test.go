@@ -2,7 +2,8 @@ package downsize
 
 import "testing"
 
-func TestLatencyIdleEnvelope(t *testing.T) {
+// Downsize pauses on the third consecutive write-latency breach and keeps a 2 ms floor on quiet devices.
+func TestPerfDownsizeLatencyEnvelope(t *testing.T) {
 	t.Parallel()
 	h := hostLimit{latencyBaseline: &backlogBaseline{Min: 100, Median: 500, Max: 12691}}
 	for _, await := range []float64{.5, 12.690667, 3, 12.690667} {

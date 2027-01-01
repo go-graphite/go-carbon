@@ -15,9 +15,10 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
+// A sync window selection opens 2 independent donor pins concurrently.
 // Both pin callbacks must start before either completes. This exercises the
 // shared-controller lifetime, rather than merely running an HTTP mock in parallel.
-func TestSyncWindowConcurrentDonorPins(t *testing.T) {
+func TestPerfSyncWindowConcurrentDonorPins(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()

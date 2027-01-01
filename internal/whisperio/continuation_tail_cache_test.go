@@ -114,7 +114,8 @@ func TestContinuationTailReadReuseParity(t *testing.T) {
 	}
 }
 
-func TestContinuationTailReadCacheInvalidation(t *testing.T) {
+// Reading the same missing continuation group twice makes 1 store lookup.
+func TestPerfContinuationTailReadCacheInvalidation(t *testing.T) {
 	kv := &appendTailKV{data: map[string][]byte{}}
 	b := &continuationPointBuffer{ContinuationIO: kv, cacheReads: true}
 	f := appendTailFile(kv)

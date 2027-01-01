@@ -102,6 +102,11 @@ func useCatalogJournalTestServer(t *testing.T, objects *journalObjectTestServer,
 	for _, with := range wrap {
 		handler = with(handler)
 	}
+	if _, inProcess := cfg.JournalS3.Client.HTTPClient.(compactReclaimTestClient); inProcess {
+		client := compactReclaimHTTPClient(handler)
+		cfg.BlockS3.Read.Client.HTTPClient, cfg.JournalS3.Client.HTTPClient = client, client
+		return
+	}
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	cfg.BlockS3.Read.Client.Endpoint, cfg.JournalS3.Client.Endpoint = server.URL, server.URL

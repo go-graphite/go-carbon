@@ -10,7 +10,8 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestPendingRecoveryUsesMemoryAdmissionAboveHalfCache(t *testing.T) {
+// With a 6-point cache limit and available recovery memory, pending recovery admits 5 saved points without a half-cache stall.
+func TestPerfPendingRecoveryUsesMemoryAdmissionAboveHalfCache(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		c := New()
@@ -55,7 +56,8 @@ func TestPendingRecoveryUsesMemoryAdmissionAboveHalfCache(t *testing.T) {
 	})
 }
 
-func TestPendingRecoverySkipsLiveClaimsUnderPressure(t *testing.T) {
+// With a full 1-point cache, pending recovery does not wait for capacity for either of 2 already claimed metrics.
+func TestPerfPendingRecoverySkipsLiveClaimsUnderPressure(t *testing.T) {
 	t.Parallel()
 	for _, memory := range []bool{false, true} {
 		for _, preclaimed := range []bool{false, true} {

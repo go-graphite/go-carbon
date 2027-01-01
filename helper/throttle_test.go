@@ -116,7 +116,8 @@ func TestSoftThrottleAccountsForCoalescedTicks(t *testing.T) {
 	})
 }
 
-func TestSoftThrottleDelayedPublisherCannotExceedBurst(t *testing.T) {
+// A delayed soft throttle with a burst of 40 permits banks at most 40 permits after a 10-second stall.
+func TestPerfSoftThrottleDelayedPublisherCannotExceedBurst(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var clock atomic.Int64
 		now := func() time.Time { return time.Unix(0, clock.Load()) }
@@ -204,7 +205,8 @@ func TestSoftThrottleOldBufferAndDelayedCreditShareBurst(t *testing.T) {
 	})
 }
 
-func TestSoftThrottleSinglePermitBurstKeepsConfiguredRate(t *testing.T) {
+// A soft throttle with a 1-permit burst stays within 1 permit of its configured per-second rate.
+func TestPerfSoftThrottleSinglePermitBurstKeepsConfiguredRate(t *testing.T) {
 	for _, rate := range []int{17, 27, 31} {
 		t.Run(fmt.Sprint(rate), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

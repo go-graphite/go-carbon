@@ -5,6 +5,27 @@ import (
 	"testing"
 )
 
+// Canonical validation of a dense 128-slot point run makes 0 heap allocations.
+func TestPerfCanonicalPointRunAllocations(t *testing.T) {
+	if raceDetector {
+		t.Skip("the race detector changes heap allocation counts")
+	}
+	block := PointBlock{Present: [2]uint64{^uint64(0), ^uint64(0)}}
+	for index := range block.Points {
+		block.Points[index] = Point{Timestamp: 1_700_000_000 + int64(index), Value: float64(index) / 3}
+	}
+	encoded := EncodePointBlock(&block)
+	allocations := testing.AllocsPerRun(20, func() {
+		first, last, count, ok := CanonicalPointRun(encoded, 1)
+		if !ok || count != 128 || first != block.Points[0].Timestamp || last != block.Points[127].Timestamp {
+			t.Fatalf("canonical run was not recognized: %d..%d, %d slots", first, last, count)
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("canonical run validation allocated %g objects, want 0", allocations)
+	}
+}
+
 func TestCanonicalPointRunAgainstDecoder(t *testing.T) {
 	for _, count := range []int{1, 63, 64, 65, 128} {
 		for _, value := range []float64{0, 123, .123, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64, math.NaN(), math.Inf(1)} {

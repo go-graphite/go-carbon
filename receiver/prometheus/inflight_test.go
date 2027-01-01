@@ -22,7 +22,8 @@ import (
 
 const inflightRequestsMessage = "the write request has been rejected because the distributor exceeded the allowed number of inflight push requests (err-mimir-distributor-max-inflight-push-requests). To adjust the related limit, configure -distributor.instance-limits.max-inflight-push-requests, or contact your service administrator."
 
-func TestWriteInflightRequestLimit(t *testing.T) {
+// The Prometheus receiver admits 32 concurrent write requests by default across remote write and OTLP.
+func TestPerfWriteInflightRequestLimit(t *testing.T) {
 	protobufStatus, err := proto.Marshal(&statuspb.Status{Code: int32(codes.Internal), Message: inflightRequestsMessage})
 	if err != nil {
 		t.Fatal(err)

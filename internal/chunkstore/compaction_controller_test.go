@@ -58,7 +58,8 @@ func TestCompactionControllerLearnsIngress(t *testing.T) {
 	})
 }
 
-func TestCompactionControllerKeepsPacingOnDebt(t *testing.T) {
+// With debt bypass disabled, automatic compaction keeps pacing at 10 GiB of debt instead of dropping to 0 bytes per second.
+func TestPerfCompactionControllerKeepsPacingOnDebt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := learnedCompactionController()
 		c.setDebtBypass(false)
@@ -366,7 +367,8 @@ func TestCompactionControllerSamplesStoreIngress(t *testing.T) {
 	}
 }
 
-func TestCompactionControllerHeadroomScalesBudget(t *testing.T) {
+// Compaction headroom scales 60 MiB/s of learned output to 90 MiB/s at a factor of 1.5 without changing fixed budgets.
+func TestPerfCompactionControllerHeadroomScalesBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := learnedCompactionController()
 		// 60 MiB/s learned output dominates 20 MiB/s ingress at the smoothed

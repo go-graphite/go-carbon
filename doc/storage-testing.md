@@ -3,6 +3,9 @@
 > Design overview, data layout, write and read paths, tuning and production
 > lessons: [Pebble store design notes](pebble-storage/README.md).
 
+Runtime budgets and their regression tests are listed in the
+[performance spec](../docs/spec/performance.md).
+
 The `persister/storage_*_test.go` suite exercises the vendored Whisper libraries
 and go-carbon's `internal/chunkstore`. Classic Go Whisper is the behavioral oracle
 for cwhisper, cwhisper OOO and `pebble-chunk`. No external service or fixture

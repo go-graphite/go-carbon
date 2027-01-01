@@ -265,7 +265,8 @@ func TestPromHistoryCacheSelectLimits(t *testing.T) {
 	}
 }
 
-func TestPromHistoryCacheBeforeMutableCutover(t *testing.T) {
+// A primed Prometheus history cache accepts 1 immutable read before cutover and accepts 0 reads crossing cutover.
+func TestPerfHistoryCacheBeforeMutableCutover(t *testing.T) {
 	block, _, _ := newSelectFixtureBlock(t)
 	cutover := int64(50)
 	history, err := prompart.OpenHistorySources(t.Context(), map[string]prompart.HistorySource{

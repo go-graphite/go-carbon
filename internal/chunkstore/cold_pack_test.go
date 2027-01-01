@@ -156,10 +156,12 @@ func TestColdPackBudgetsAndFailures(t *testing.T) {
 		})
 	}
 }
-func TestColdPackPacerAndStop(t *testing.T) {
+
+// Cold packing with a 1 MiB/s budget waits another 900 ms after reading 1 MiB in 100 ms.
+func TestPerfColdPackPacerAndStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Store{maintenanceCtx: context.Background()}
-		s.coldPack.options, _ = NormalizeColdPack(ColdPackOptions{Mode: "off", CPUFraction: .1, BytesPerSecond: 1 << 20})
+		s.coldPack.options, _ = NormalizeColdPack(ColdPackOptions{Mode: "off", CPUFraction: .5, BytesPerSecond: 1 << 20})
 		started := time.Now()
 		time.Sleep(100 * time.Millisecond)
 		s.coldPack.stats.ReadBytes = 1 << 20

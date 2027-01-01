@@ -24,7 +24,8 @@ func cadenceCache(t *testing.T) *Cache {
 	return c
 }
 
-func TestRestartRestoresArrivalAndPhaseInEveryDumpFormat(t *testing.T) {
+// Restarting from any of the 3 checkpoint formats shifts the next phased writeout deadline by 0 seconds.
+func TestPerfRestartRestoresArrivalAndPhaseInEveryDumpFormat(t *testing.T) {
 	t.Parallel()
 	for _, format := range []recovery.Format{recovery.FormatLegacy, recovery.FormatCompact, recovery.FormatBlocks} {
 		t.Run(format.String(), func(t *testing.T) {
@@ -175,7 +176,8 @@ func TestLegacyRestartDoesNotInventArrivalAge(t *testing.T) {
 	}
 }
 
-func TestRestoredOlderArrivalRefreshesExistingDeadline(t *testing.T) {
+// Restoring a point with an arrival 1 hour older than its resident batch makes that metric ready in the next queue build.
+func TestPerfRestoredOlderArrivalRefreshesExistingDeadline(t *testing.T) {
 	c := cadenceCache(t)
 	defer c.Stop()
 	c.Add(points.OnePoint("older", 1, 100))
@@ -204,7 +206,8 @@ func TestKnownArrivalDoesNotDeferLegacyUrgentBatch(t *testing.T) {
 	}
 }
 
-func TestUnloggedRestoreRemainsUrgentWithKnownAge(t *testing.T) {
+// A restored 1-point batch with known arrival and no durable journal is ready immediately even with paced batching enabled.
+func TestPerfUnloggedRestoreRemainsUrgentWithKnownAge(t *testing.T) {
 	c := batchingCache(t, 960, 1800*time.Second)
 	defer c.Stop()
 	c.SetWriteoutPacing(true)

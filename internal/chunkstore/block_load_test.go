@@ -82,8 +82,9 @@ func TestBlockLoadConcurrency(t *testing.T) {
 	}
 }
 
+// Automatic chunk block-load concurrency follows the execution thread count, clamped to 16–256.
 // GOMAXPROCS is process-wide, so these cases must remain sequential.
-func TestBlockLoadAutomaticConcurrency(t *testing.T) {
+func TestPerfBlockLoadAutomaticConcurrency(t *testing.T) {
 	previous := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(previous)
 	for _, tc := range []struct{ cpus, want int }{{1, 16}, {16, 16}, {32, 32}, {64, 64}, {192, 192}, {256, 256}, {512, 256}} {

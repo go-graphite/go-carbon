@@ -22,6 +22,37 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 )
 
+// Restarting a compact catalog with a writer seal cache retires 0 of its 1 recovered cached inputs outside the cache's own policy.
+func TestPerfCompactWriterCacheRecovery(t *testing.T) {
+	root := t.TempDir()
+	catalog := &promCompactCatalog{}
+	catalog.through.Store(1)
+	store := &PrometheusStore{
+		id: v2part.PartID{1}, checkpoints: filepath.Join(root, "checkpoints"),
+		archive: promArchive{through: 1, compact: catalog}, writerCache: &promWriterCache{budget: 1 << 20},
+	}
+	file := promRecoveryFile{path: filepath.Join(root, "seal"), sequence: 1}
+	name := string(prom.AppendValidatedName(nil, "sample", "metric", nil))
+	head, _, err := prompart.PrepareFloatHead(map[string][]prom.WriteSeries{
+		"sample": {{Name: name, Data: []points.Point{{Timestamp: archiveTestDay, Value: 1}}}},
+	})
+	require(t, err)
+	seal, err := prompart.PublishFloatSeal(t.Context(), file.path, store.id, 1, 1, head, false)
+	require(t, err)
+	require(t, seal.Close())
+	before, err := promWriterSealBytes(file.path)
+	require(t, err)
+	if before == 0 {
+		t.Fatal("fixture has no cached payload")
+	}
+	store.pruneRecoveredArchives([]promRecoveryFile{file})
+	after, err := promWriterSealBytes(file.path)
+	require(t, err)
+	if after != before {
+		t.Fatalf("recovery retained %d of %d cached payload bytes", after, before)
+	}
+}
+
 func TestPrometheusArchiveCatchUp(t *testing.T) {
 	const backlog = 256
 	root := t.TempDir()

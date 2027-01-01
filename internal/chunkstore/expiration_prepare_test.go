@@ -35,9 +35,36 @@ func (*pausedExpirationCodec) Update(_ context.Context, io ContinuationIO, _ Met
 	return io.Set(ContinuationBucketKey(7, []byte("new")), []byte("new write"))
 }
 
+// Deleting 1 unchanged expiration candidate opens 0 additional catalog views under its writer stripe.
+func TestPerfExpirationReusesPreparedMetadata(t *testing.T) {
+	readBlocks := func(invalidateEpoch bool) uint64 {
+		store, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20})
+		defer closeTestStore(t, store)
+		store.StopBackground()
+		metric := createTestMetric(t, store, "expiration.fixture")
+		if err := store.db.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		if invalidateEpoch {
+			store.mutationEpoch[store.metricStripe(metric.Name)].Store(math.MaxUint64)
+		}
+		before := store.db.Metrics().BlockCache
+		if result, err := store.DeleteBatchIfUnchanged(t.Context(), []Metadata{metric}); err != nil || len(result) != 1 || result[0] != nil {
+			t.Fatalf("delete: %v, %v", result, err)
+		}
+		after := store.db.Metrics().BlockCache
+		return uint64(after.Hits + after.Misses - before.Hits - before.Misses)
+	}
+	stable, fenced := readBlocks(false), readBlocks(true)
+	if stable >= fenced {
+		t.Fatalf("stable candidate read %d blocks, forced revalidation read %d", stable, fenced)
+	}
+}
+
+// Expiration allows a concurrent write during preparation of a 2-name delete batch and rejects the changed candidate.
 // Finish a mutation while key collection is paused, pinning the optimistic
 // window instead of depending on the scheduler to race the two operations.
-func TestExpirationPreparationRevalidatesConcurrentMutation(t *testing.T) {
+func TestPerfExpirationPreparationRevalidatesConcurrentMutation(t *testing.T) {
 	for _, action := range []string{"update", "recreate", "saturated-update", "saturated-recreate"} {
 		t.Run(action, func(t *testing.T) {
 			codec := &pausedExpirationCodec{entered: make(chan struct{}), release: make(chan struct{})}
@@ -62,6 +89,13 @@ func TestExpirationPreparationRevalidatesConcurrentMutation(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("preparation did not start")
 			}
+			stripe := &s.metricMu[s.metricStripe(old.Name)]
+			if !stripe.TryLock() {
+				close(codec.release)
+				<-done
+				t.Fatal("key collection held the writer stripe")
+			}
+			stripe.Unlock()
 			mutated := make(chan error, 1)
 			go func() {
 				var err error

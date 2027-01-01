@@ -88,9 +88,10 @@ func TestReadConcurrency(t *testing.T) {
 	}
 }
 
+// With 1 configured read slot, a second cold read queues instead of starting another read.
 // Exercise the same admission paths as renders and digest/fetch requests,
 // including reuse, cancellation and shrink while readers still own their slots.
-func TestReadAdmissionResizeAndQueue(t *testing.T) {
+func TestPerfReadAdmissionResizeAndQueue(t *testing.T) {
 	s, now := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ReadConcurrency: 1})
 	defer s.Close()
 	m := createTestMetric(t, s, "admission.metric")
@@ -149,7 +150,8 @@ func TestReadAdmissionResizeAndQueue(t *testing.T) {
 	}
 }
 
-func TestAutomaticReadConcurrency(t *testing.T) {
+// Automatic chunk read concurrency is 4 times the execution thread count, clamped to 32–1024.
+func TestPerfAutomaticReadConcurrency(t *testing.T) {
 	old := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(old)
 	for _, tc := range []struct{ procs, want int }{{1, 32}, {8, 32}, {16, 64}, {32, 128}, {192, 768}, {512, 1024}} {

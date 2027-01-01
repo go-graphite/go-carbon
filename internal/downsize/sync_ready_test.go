@@ -165,7 +165,9 @@ func TestReadyGates(t *testing.T) {
 		})
 	}
 }
-func TestReadyRestartDuringRunFillsAndAccepts(t *testing.T) {
+
+// After 1 observed restart, a bound READY recovery verifies only the observed gap and runs 0 full-history passes.
+func TestPerfRestartObservationScope(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		f, o, r := newReadyFixture(t, 100)

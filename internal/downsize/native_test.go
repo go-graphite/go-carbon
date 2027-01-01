@@ -263,7 +263,8 @@ func TestNativeControllerLostAckCannotReplayThroughMetricPath(t *testing.T) {
 	}
 }
 
-func TestNativeCompletedStreamDoesNotReadPlanRows(t *testing.T) {
+// A fully covered native resume stream reads 0 plan rows.
+func TestPerfNativeCompletedStreamDoesNotReadPlanRows(t *testing.T) {
 	t.Parallel()
 	deferred := []task{{Start: 0, End: 1, Native: &nativeRangeState{Receipt: store.NativeReceipt{Count: 1}, Done: []byte{0}}}}
 	if !nativeStreamCovered(deferred, 1, false) || nativeStreamCovered(deferred, 1, true) {

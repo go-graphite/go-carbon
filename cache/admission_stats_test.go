@@ -10,6 +10,23 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
+// Between scrapes, live input receipts publish once every 64 single-point appends on a shard.
+func TestPerfLiveReceiptPublication(t *testing.T) {
+	core := New()
+	defer core.Stop()
+	name := []byte("receipt.fixture")
+	shard := core.GetShard(string(name))
+	for count := 1; count <= 128; count++ {
+		core.AddPoint(name, 1, int64(count))
+		if got, want := shard.livePointsPublished.Load(), uint64(count/64*64); got != want {
+			t.Fatalf("after %d points the shard published %d, want %d", count, got, want)
+		}
+	}
+	if received := core.AdmissionStats().Received; received != 128 {
+		t.Fatalf("received %d points, want 128", received)
+	}
+}
+
 func TestAdmissionStatsThrottleAcrossInputPaths(t *testing.T) {
 	c := New()
 	c.SetMaxSize(0)

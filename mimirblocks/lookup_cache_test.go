@@ -57,7 +57,8 @@ func (i *countedIndex) Series(_ context.Context, _ storage.SeriesRef, builder *l
 	return nil
 }
 
-func TestLookupCacheVisitParity(t *testing.T) {
+// The Mimir lookup cache holds the repeated visit fixture to 4 series reads and 2 postings reads.
+func TestPerfLookupCacheVisitParity(t *testing.T) {
 	newBlock := func(source *countedIndex) *Block {
 		return &Block{min: 0, max: 10, index: source, stones: tombstones.NewMemTombstones()}
 	}

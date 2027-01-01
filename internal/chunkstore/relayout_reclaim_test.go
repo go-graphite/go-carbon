@@ -128,6 +128,17 @@ func (f *reclaimBudgetFS) GetDiskUsage(string) (vfs.DiskUsage, error) {
 	}
 	return vfs.DiskUsage{AvailBytes: free}, nil
 }
+
+// Relayout admits at most 320 bytes of new reclaim work with 740 bytes free and a 100-byte reserve.
+func TestPerfRelayoutReclaimHalfHeadroom(t *testing.T) {
+	fs := &reclaimBudgetFS{FS: vfs.NewMem()}
+	store, _ := openTestStore(t, "/store", Options{fs: fs, RelayoutMinFreeBytes: 100, RelayoutReclaimBytes: 500})
+	defer closeTestStore(t, store)
+	if limit, headroom := store.relayoutReclaimCapacity(); limit != 500 || headroom != 320 {
+		t.Fatalf("configured limit = %d, space budget = %d", limit, headroom)
+	}
+}
+
 func TestRelayoutReclaimHalfHeadroomAndLiveThreshold(t *testing.T) {
 	t.Parallel()
 	fs := &reclaimBudgetFS{FS: vfs.NewMem()}

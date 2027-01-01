@@ -115,6 +115,25 @@ func TestContinuationRangeReadOracle(t *testing.T) {
 	}
 }
 
+// A sealed-group read for 1 timestamp decodes 1 of the fixture's 3 groups when time pruning is enabled.
+func TestPerfContinuationPrunesSealedGroups(t *testing.T) {
+	const groupSize = 4096
+	file, block, records, expected := rangeBlockFixture(t, 3*groupSize, "regular", true)
+	descriptor := blockDescriptor{count: len(expected), bucketed: true, packed: store.ColdPackPoints}
+	for _, group := range []int{0, 2} {
+		value := records[string(descriptor.groupKey(42, 0, 1, group))]
+		value[len(value)-1] ^= 1
+	}
+	selected := expected[groupSize]
+	if _, err := file.ReadStorageBlock(block); err == nil {
+		t.Fatal("full read did not detect a corrupted unselected group")
+	}
+	actual, err := file.ReadStorageBlockRange(block, selected.Time, selected.Time)
+	if err != nil || len(actual) != 1 || actual[0].Time != selected.Time || math.Float64bits(actual[0].Value) != math.Float64bits(selected.Value) {
+		t.Fatalf("single-group read returned %v: %v", actual, err)
+	}
+}
+
 func TestContinuationRangeReadValidation(t *testing.T) {
 	for _, change := range []string{"missing", "count", "first", "last", "selected-crc", "skipped-crc", "header", "io"} {
 		t.Run(change, func(t *testing.T) {

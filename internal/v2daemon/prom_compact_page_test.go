@@ -17,7 +17,8 @@ import (
 
 const compactPageJournalPrefix = "prom-journal-v1/stream/request-"
 
-func TestPrometheusCompactProofPageRequests(t *testing.T) {
+// Retiring 1000 compact journal objects uses 1 bulk delete and 3 listings without individual object probes.
+func TestPerfPrometheusCompactProofPageRequests(t *testing.T) {
 	for _, tc := range []struct {
 		keys    int
 		heads   int

@@ -69,7 +69,8 @@ func TestSidecarsAdmin(t *testing.T) {
 	}
 }
 
-func TestSidecarsAuthAndAdmission(t *testing.T) {
+// The authenticated sidecar maintenance endpoint rejects a batch of 10001 metrics before starting maintenance.
+func TestPerfSidecarsAuthAndAdmission(t *testing.T) {
 	db := anchorStore(t)
 	s, err := New(Config{TmpDir: t.TempDir()}, db)
 	if err != nil {

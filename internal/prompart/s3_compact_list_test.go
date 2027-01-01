@@ -22,8 +22,9 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-func TestCompactRetainedList(t *testing.T) {
-	f := newCatalogFixture(t)
+// A retained compact generation with verified content tags uses 1 LIST without per-object HEADs or body GETs.
+func TestPerfCompactRetainedList(t *testing.T) {
+	f := newCatalogFixture(t, true)
 	owner, binding := v2part.PartID{1}, v2part.Digest{2}
 	name := hex.EncodeToString(owner[:])
 	const mirrorPrefix = "mirror-compact"

@@ -24,9 +24,11 @@ type renderBufferTestCase struct {
 	cancel  bool
 }
 
+// The render response buffer allows 1 slot for a single metric and at most 1,000 slots for a wide glob.
+//
 // Compare serialized output from the real producer with its original buffer
 // and the bounded buffer, including requests larger than either queue.
-func TestRenderResponseBufferPreservesStream(t *testing.T) {
+func TestPerfRenderResponseBufferPreservesStream(t *testing.T) {
 	t.Parallel()
 	listener, tr, expanded := renderBufferFixture(t)
 	for _, tc := range []renderBufferTestCase{

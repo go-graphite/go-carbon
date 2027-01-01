@@ -29,12 +29,21 @@ func auditCompactClosure(ctx context.Context, after, through uint64) context.Con
 	return context.WithValue(ctx, compactClosureAuditKey{}, audit)
 }
 
+// An unchanged compact closure receipt checks 16 object identities with 0 body GETs.
+func TestPerfCompactClosureReceipts(t *testing.T) {
+	testCompactClosureReceipts(t, 4, true)
+}
+
 func TestCompactClosureReceipts(t *testing.T) {
-	f := newCatalogFixture(t)
+	testCompactClosureReceipts(t, 33, false)
+}
+
+func testCompactClosureReceipts(t *testing.T, delta uint64, requestBudgetOnly bool) {
+	t.Helper()
+	f := newCatalogFixture(t, requestBudgetOnly)
 	owner := v2part.PartID{1}
 	binding := v2part.Digest{2}
 	name := hex.EncodeToString(owner[:])
-	const delta = 33
 	publish := func(g uint64) { publishCompactReceiptGeneration(t, t.Context(), f, owner, g) }
 	for i := uint64(1); i < delta; i++ {
 		publish(i)
@@ -110,7 +119,7 @@ func TestCompactClosureReceipts(t *testing.T) {
 	}
 	// The legacy copy inventory rereads each manifest for sidecars.
 	t.Logf("full copy inventory: GET=%d HEAD=%d bytes=%d", gets.Load(), heads.Load(), readBytes.Load())
-	if gets.Swap(0) != 5*delta || heads.Swap(0) != 0 || readBytes.Swap(0) == 0 {
+	if gets.Swap(0) != int64(5*delta) || heads.Swap(0) != 0 || readBytes.Swap(0) == 0 {
 		t.Fatal("full walk did not cover all retained generations")
 	}
 	cachedKeys := make(map[string]struct{})
@@ -119,15 +128,18 @@ func TestCompactClosureReceipts(t *testing.T) {
 		t.Fatalf("receipt changed the verified copy inventory: %v", err)
 	}
 	t.Logf("retained receipt and one new generation: GET=%d HEAD=%d bytes=%d", gets.Load(), heads.Load(), readBytes.Load())
-	if gets.Swap(0) != 4 || heads.Swap(0) != 4*(delta-1) || readBytes.Swap(0) == 0 {
+	if gets.Swap(0) != 4 || heads.Swap(0) != int64(4*(delta-1)) || readBytes.Swap(0) == 0 {
 		t.Fatal("expected only the new manifest, descriptor, index and data to be read")
 	}
 	if _, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, compactClosureInputs{previous: next}, nil, floatVerifyBodies); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("unchanged receipt: GET=%d HEAD=%d bytes=%d", gets.Load(), heads.Load(), readBytes.Load())
-	if gets.Swap(0) != 0 || heads.Swap(0) != 4*delta || readBytes.Swap(0) != 0 {
+	if gets.Swap(0) != 0 || heads.Swap(0) != int64(4*delta) || readBytes.Swap(0) != 0 {
 		t.Fatal("unchanged root should only check stored object identities")
+	}
+	if requestBudgetOnly {
+		return
 	}
 
 	floor := before.root
@@ -138,7 +150,7 @@ func TestCompactClosureReceipts(t *testing.T) {
 		t.Fatalf("receipt loss changed the verified copy inventory: %v", err)
 	}
 	t.Logf("cold floor and one new generation: GET=%d HEAD=%d bytes=%d", gets.Load(), heads.Load(), readBytes.Load())
-	if gets.Swap(0) != 2*(delta-1)+4 || heads.Swap(0) != 2*(delta-1) || readBytes.Swap(0) == 0 ||
+	if gets.Swap(0) != int64(2*(delta-1)+4) || heads.Swap(0) != int64(2*(delta-1)) || readBytes.Swap(0) == 0 ||
 		cold.Archive[0].Bodies || !cold.Archive[delta-1].Bodies {
 		t.Fatal("expected inventory GETs plus HEADs for retained parts, and full validation for the new generation")
 	}
@@ -146,7 +158,7 @@ func TestCompactClosureReceipts(t *testing.T) {
 	if _, err := source.verifyCompactClosure(t.Context(), testCatalog, after, owner, binding, false, coldInput, nil, floatVerifyBodies); err != nil {
 		t.Fatal(err)
 	}
-	if gets.Swap(0) != 0 || heads.Swap(0) != 4*delta || readBytes.Swap(0) != 0 {
+	if gets.Swap(0) != 0 || heads.Swap(0) != int64(4*delta) || readBytes.Swap(0) != 0 {
 		t.Fatal("a receipt rebuilt from the floor should support a warm check")
 	}
 
@@ -154,7 +166,7 @@ func TestCompactClosureReceipts(t *testing.T) {
 		name  string
 		i     int
 		prior *compactClosureReceipt
-	}{{"retained", 0, next}, {"new", delta - 1, verified}} {
+	}{{"retained", 0, next}, {"new", int(delta - 1), verified}} {
 		t.Run(which.name, func(t *testing.T) {
 			g := root.Owners[0].Generations[which.i]
 			key := next.Archive[which.i].key(catalogShard(testCatalog, name, g), 3) // Index.

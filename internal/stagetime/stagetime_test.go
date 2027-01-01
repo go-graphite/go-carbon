@@ -229,18 +229,21 @@ func TestBatchPartitionIncludesEveryInterval(t *testing.T) {
 	})
 }
 
-func TestReusableTimerAllocations(t *testing.T) {
+// Recording persister batch stages with worker-owned scratch makes 0 heap allocations per batch.
+func TestPerfReusableStageTimer(t *testing.T) {
 	var scratch Update
 	ctx := context.Background()
 	start := time.Now()
-	allocs := testing.AllocsPerRun(80, func() {
-		_, u := StartReusable(ctx, start, &scratch)
-		u.Enter(Route)
-		u.Enter(Commit)
-		u.FinishUpdate(start)
+	allocs := testing.AllocsPerRun(10, func() {
+		for range SampleEvery {
+			_, timer := StartReusable(ctx, start, &scratch)
+			timer.Enter(Route)
+			timer.Enter(Commit)
+			timer.FinishUpdate(start)
+		}
 	})
 	if allocs != 0 {
-		t.Fatalf("instrumentation allocates %g times/batch", allocs)
+		t.Fatalf("instrumentation makes %g allocations per %d batches", allocs, SampleEvery)
 	}
 }
 

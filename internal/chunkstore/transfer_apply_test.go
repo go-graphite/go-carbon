@@ -11,7 +11,8 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-func TestTransferPreparationLetsCollidingForegroundWriteFinish(t *testing.T) {
+// Legacy import preparation allows 1 colliding foreground write to finish and re-prepares only once.
+func TestPerfTransferPreparationLetsCollidingForegroundWriteFinish(t *testing.T) {
 	ctx := context.Background()
 	source, now := openTestStore(t, "/source", Options{fs: vfs.NewMem(), ExactBlocks: true, SyncInterval: time.Hour})
 	target, _ := openTestStore(t, "/target", Options{fs: vfs.NewMem(), ExactBlocks: true, SyncInterval: time.Hour})

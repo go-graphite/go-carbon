@@ -21,6 +21,52 @@ func (c *Cache) makeQueueAt(now time.Time) (chan string, time.Time) {
 	return plan.ordinary, next
 }
 
+// Cache statistics report the size of 1 busy shard without waiting for its writer to release the lock.
+func TestPerfCacheStatDoesNotWaitForWriter(t *testing.T) {
+	core := New()
+	defer core.Stop()
+	const name = "perf.stat.busy"
+	core.Add(points.OnePoint(name, 1, 1))
+	shard := core.GetShard(name)
+	shard.mu.Lock()
+	finished := make(chan float64, 1)
+	go func() {
+		var size float64
+		core.Stat(func(metric string, value float64) {
+			if metric == "size" {
+				size = value
+			}
+		})
+		finished <- size
+	}()
+	select {
+	case size := <-finished:
+		shard.mu.Unlock()
+		if size != 1 {
+			t.Fatalf("busy shard reported %v points, want 1", size)
+		}
+	case <-time.After(250 * time.Millisecond):
+		shard.mu.Unlock()
+		<-finished
+		t.Fatal("cache statistics waited for the shard writer")
+	}
+}
+
+// Sorted writeout serves the earlier of 2 nonempty metrics before the longer series.
+func TestPerfSortedWriteoutServesOldest(t *testing.T) {
+	core := New()
+	defer core.Stop()
+	if err := core.SetWriteStrategy("sorted"); err != nil {
+		t.Fatal(err)
+	}
+	core.Add(points.OnePoint("later", 1, 20).Add(2, 21))
+	core.Add(points.OnePoint("earlier", 3, 10))
+	queue := core.makeQueue()
+	if first, second := <-queue, <-queue; first != "earlier" || second != "later" {
+		t.Fatalf("sorted writeout order: %q, %q", first, second)
+	}
+}
+
 func TestCacheHas(t *testing.T) {
 	c := New()
 	if c.Has("hello.world") {

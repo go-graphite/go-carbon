@@ -149,12 +149,12 @@ func TestSyncLiveCopyForbiddenProbe(t *testing.T) {
 	}
 }
 
-// A long-name page can be truncated by the shared decoder byte budget even
-// when the server returns HTTP 200. Retry the cursor and remember the cap.
-func TestSyncListTruncatedPage(t *testing.T) {
+// A truncated 10000-name catalog page retries at the same cursor with a 5000-name cap and reuses that cap.
+func TestPerfSyncTruncatedCatalogPage(t *testing.T) {
 	t.Parallel()
 	var limits []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	b := newSyncLiveBackend(syncLiveOptions{hostWait: time.Second})
+	b.m.client.Transport = perfSyncHTTP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		limits = append(limits, r.URL.Query().Get("limit"))
 		if r.URL.Query().Get("after") != "cursor" {
 			t.Errorf("cursor changed: %s", r.URL.RawQuery)
@@ -165,10 +165,8 @@ func TestSyncListTruncatedPage(t *testing.T) {
 		}
 		_, _ = io.WriteString(w, `["next"]`)
 	}))
-	defer srv.Close()
-	b := newSyncLiveBackend(syncLiveOptions{hostWait: time.Second})
 	for range 2 {
-		names, err := b.List(context.Background(), srv.URL, "", "cursor", 10000)
+		names, err := b.List(t.Context(), "http://donor", "", "cursor", 10000)
 		if err != nil || len(names) != 1 || names[0] != "next" {
 			t.Fatalf("names=%v err=%v", names, err)
 		}
@@ -178,7 +176,8 @@ func TestSyncListTruncatedPage(t *testing.T) {
 	}
 }
 
-func TestSyncCopyTransferControls(t *testing.T) {
+// Both the sync copy probe and fill inherit a 16 MiB byte budget and an 80-second idle timeout.
+func TestPerfSyncCopyTransferControls(t *testing.T) {
 	t.Parallel()
 	b := newSyncLiveBackend(syncLiveOptions{copyBytes: 16 << 20, copyIdle: 80 * time.Second})
 	dir := unsyncedStateDir(t)
@@ -284,9 +283,8 @@ func TestSyncIOTimings(t *testing.T) {
 	}
 }
 
-// Oversized metadata requests retry at the same cursor, and future calls to
-// that store reuse the cap. A different store retains its own request size.
-func TestSyncInfoAdaptiveBatch(t *testing.T) {
+// Failed 7-name metadata requests halve to 3 then 1 and keep the learned limit on the affected store only.
+func TestPerfSyncInfoAdaptiveBatch(t *testing.T) {
 	t.Parallel()
 	for _, failure := range []error{io.EOF, io.ErrUnexpectedEOF, context.DeadlineExceeded} {
 		t.Run(failure.Error(), func(t *testing.T) {

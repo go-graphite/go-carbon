@@ -17,7 +17,12 @@ import (
 
 func compactCheckpointTestConfig(t *testing.T, wraps ...func(http.Handler) http.Handler) (*journalObjectTestServer, PrometheusConfig) {
 	t.Helper()
-	objects, cfg := checkpointStoreTest(t)
+	return compactCheckpointFixture(t, false, wraps...)
+}
+
+func compactCheckpointFixture(t *testing.T, inProcess bool, wraps ...func(http.Handler) http.Handler) (*journalObjectTestServer, PrometheusConfig) {
+	t.Helper()
+	objects, cfg := checkpointStoreTest(t, inProcess)
 	useCatalogJournalTestServer(t, objects, &cfg, wraps...)
 	cfg.CompactCatalogPrefix = compactTestPrefix
 	cfg.Archive = &PrometheusArchivePolicy{Interval: time.Hour}

@@ -250,7 +250,8 @@ func TestPrometheusCompactCatalogRejectsInvalidEvictedInput(t *testing.T) {
 	}
 }
 
-func TestPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
+// A warm compact writer restoring a retained base makes 0 remote body reads for that base.
+func TestPerfPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 	objects, cfg := compactCheckpointTestConfig(t)
 	cfg.WriterSealCacheBytes = 1 << 20
 	writeCompactTestSeal(t, cfg, archiveBitSample{10, 1 << 63})
@@ -342,8 +343,18 @@ func TestPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 	}
 }
 
-func TestPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) {
-	source, cfg, _ := compactReclaimFixture(t, 2, false)
+// Managed compaction leaves 0 superseded roots and 0 covered seal-cache bytes even with generation expiry disabled.
+func TestPerfPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) {
+	testPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t, false)
+}
+
+func TestPrometheusManagedCompactWriterCacheReopen(t *testing.T) {
+	testPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t, true)
+}
+
+func testPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T, reopen bool) {
+	t.Helper()
+	source, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	cfg.WriterSealCacheBytes = 1 << 20
 	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
 	p := openJournalTestStore(t, cfg)
@@ -418,6 +429,9 @@ func TestPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) 
 		}
 	}
 	require(t, p.Close())
+	if !reopen {
+		return
+	}
 
 	cfg.reclaim = nil
 	cfg.RequireManagedCompact = true

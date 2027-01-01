@@ -45,7 +45,8 @@ store-expiration-max-compaction-debt = 10000000
 	}
 }
 
-func TestStoreExpirationConfigDefaults(t *testing.T) {
+// By default, shared-store expiration checks every hour, scans up to 100,000 names per second and deletes up to 100 names per second with 8 workers.
+func TestPerfStoreExpirationConfigDefaults(t *testing.T) {
 	cfg := NewConfig()
 	if got := cfg.Whisper.StoreExpiration.Value(); got != 0 {
 		t.Fatalf("expiration = %v, want 0", got)

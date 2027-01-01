@@ -470,9 +470,8 @@ func TestPlanFreeCopyEndToEndTargetWins(t *testing.T) {
 	}
 }
 
-// storectl fills the transfer slots both ends advertise instead of a fixed
-// guess: the old 64 ceiling held copies at a fraction of the hosts' caps.
-func TestDefaultCopyStreams(t *testing.T) {
+// Store-copy defaults to the smaller advertised transfer limit, or 64 streams when neither endpoint advertises a limit.
+func TestPerfDefaultCopyStreams(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ source, target, want int }{
 		{128, 128, 128}, {128, 192, 128}, {192, 128, 128}, {59, 128, 59},

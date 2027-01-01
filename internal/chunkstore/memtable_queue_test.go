@@ -6,9 +6,10 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
+// The exact chunk store queues at most 4 memtables before stalling writes when each memtable is 2 GiB.
 // Every queued memtable is replayed from the WAL before a restarted store
 // serves, so large memtables get a shallower queue.
-func TestMemTableQueueIsBoundedByBytes(t *testing.T) {
+func TestPerfMemTableQueueIsBoundedByBytes(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		size uint64

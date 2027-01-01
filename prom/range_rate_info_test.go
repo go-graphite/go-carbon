@@ -3,14 +3,47 @@ package prom
 import (
 	"bytes"
 	"crypto/ed25519"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/histogramwire"
 	"github.com/prometheus/prometheus/model/labels"
 )
+
+// Range pushdown falls back when rate annotation names would exceed 8 KiB of response headers.
+func TestPerfRangeAnnotationBudget(t *testing.T) {
+	request := SelectRequest{
+		Tenant: "demo", Start: 1, End: 30, Mode: SelectWindow,
+		Range: 10, Step: 10, EvalStart: 10, EvalEnd: 30, Func: "increase",
+		Matchers:      []Matcher{{Name: labels.MetricName, Value: "demo_.*", Type: "=~"}},
+		Aggregate:     AggregateRequest{Op: AggregateSum, Start: 10, End: 30, Step: 10},
+		RangeRateInfo: true,
+	}
+	const limit = 8 << 10
+	length := 0
+	for len(SelectRangeRateInfoHeader)+4+base64.RawURLEncoding.EncodedLen(length+1) <= limit {
+		length++
+	}
+	for _, size := range []int{length, length + 1} {
+		name := "demo_" + strings.Repeat("x", size-len("demo_"))
+		input := []SelectSeries{{
+			Labels:  labels.FromStrings(labels.MetricName, name),
+			Samples: []SelectSample{{Timestamp: 6, Value: 1}, {Timestamp: 8, Value: 2}},
+		}}
+		rows, result, err := EvaluateSelectRange(t.Context(), request, input)
+		if size == length {
+			if err != nil || len(rows) != 1 || result == nil || !slices.Equal(result.RateInfoNames, []string{name}) {
+				t.Fatalf("rate annotation at the cap did not produce one row with its name: %v", err)
+			}
+		} else if err != nil || rows != nil || result != nil {
+			t.Fatalf("oversized rate annotation did not fall back: %v", err)
+		}
+	}
+}
 
 func TestRangeRateInfoNames(t *testing.T) {
 	req := SelectRequest{

@@ -17,8 +17,9 @@ import (
 	"github.com/go-graphite/go-carbon/internal/s3store"
 )
 
-func TestPrometheusCompactCopySampleVerification(t *testing.T) {
-	source, cfg, _ := compactReclaimFixture(t, 2, false)
+// A checksummed compact mirror commit reads 0 sample bodies while checking retained sample identities.
+func TestPerfPrometheusCompactCopySampleVerification(t *testing.T) {
+	source, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
 	setChecksumHeads := func(s *journalObjectTestServer, enabled bool) {
 		s.mu.Lock()

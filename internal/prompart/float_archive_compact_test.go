@@ -98,6 +98,39 @@ func TestFloatArchiveCompactionRefusals(t *testing.T) {
 	}
 }
 
+// Compacting 2 closed Prometheus fragments for one block produces 1 replacement part.
+func TestPerfClosedFragmentCompaction(t *testing.T) {
+	root := t.TempDir()
+	name := string(prom.AppendValidatedName(nil, testTenant, "counter", nil))
+	var inputs []FloatArchiveInput
+	for index, stamp := range []int64{1, 21} {
+		seq := uint64(index + 1)
+		path := filepath.Join(root, fmt.Sprintf("seal-%d", seq))
+		putMergeTestSeal(t, path, seq, map[string][]prom.WriteSeries{
+			testTenant: {{Name: name, Data: []points.Point{{Timestamp: stamp, Value: 1}}}},
+		})
+		seal, err := OpenFloatSealForMerge(t.Context(), path, archiveMergeTestID, seq, seq)
+		require.NoError(t, err)
+		archive, committed, err := PublishFloatArchiveInputs(t.Context(), path+"-archive", archiveMergeTestID, seq, seq, []FloatArchiveInput{seal}, false, nil)
+		require.NoError(t, err)
+		require.True(t, committed)
+		require.NoError(t, archive.Close())
+		input, err := OpenFloatArchiveForMerge(t.Context(), path+"-archive", archiveMergeTestID, seq, seq)
+		require.NoError(t, err)
+		inputs = append(inputs, input)
+	}
+	plan, err := PlanFloatArchiveCompaction(inputs, nil, ownerChunkRange)
+	require.NoError(t, err)
+	require.Len(t, plan.Children(), 2)
+	merged, committed, err := plan.Write(t.Context(), filepath.Join(root, "merged"), false)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, merged.Close()) })
+	require.True(t, committed)
+	require.Len(t, merged.blocks, 1)
+	require.Len(t, merged.blocks[0].parts, 1)
+	require.EqualValues(t, 2, merged.blocks[0].parts[0].desc.Samples)
+}
+
 func TestFloatArchiveReplacementKeepsPinnedReadAndWritableTail(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

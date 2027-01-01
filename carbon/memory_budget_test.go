@@ -11,7 +11,8 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-func TestMemoryBudget(t *testing.T) {
+// An explicit memory budget assigns 70% to Go and 13% each to the shared-store block and metadata caches.
+func TestPerfMemoryBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name, budget, overrides, gomemlimit string
 		invalid                             bool
@@ -147,9 +148,8 @@ func TestMemoryBudgetRuntime(t *testing.T) {
 	}
 }
 
-// Without memory-budget or GOMEMLIMIT the Go limit is half of host memory:
-// 1511 GiB hosts get about 755 GiB instead of a fixed pin far below RAM.
-func TestDefaultGoMemoryLimit(t *testing.T) {
+// The default Go memory limit is 50% of detected available memory when neither an explicit budget nor `GOMEMLIMIT` is set.
+func TestPerfDefaultGoMemoryLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name, budget, gomemlimit string
 		available                uint64

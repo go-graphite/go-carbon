@@ -56,7 +56,8 @@ func TestQueryCacheCanonicalKeysConfig(t *testing.T) {
 	}
 }
 
-func TestQueryRangeCacheConfig(t *testing.T) {
+// The opt-in render range cache defaults to a 64 MiB budget and a 30-minute mutable window.
+func TestPerfQueryRangeCacheConfig(t *testing.T) {
 	defaults := NewConfig().Carbonserver
 	if defaults.QueryRangeCacheEnabled || defaults.QueryRangeCacheSizeMB != 64 || defaults.QueryRangeCacheMutable.Value() != 30*time.Minute {
 		t.Fatal("unexpected range cache defaults")

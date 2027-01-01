@@ -35,7 +35,9 @@ func (b *restartWindowWatch) Fetch(ctx context.Context, host string, names []str
 	b.mu.Unlock()
 	return b.fakeSync.Fetch(ctx, host, names, from, until)
 }
-func TestRestartWindowProofBoundsAndEmptyNames(t *testing.T) {
+
+// Restart recovery issues 0 point or digest reads outside its 480-second gap.
+func TestPerfRestartReadsStayInGap(t *testing.T) {
 	t.Parallel()
 	for _, legacy := range []bool{false, true} {
 		for _, hole := range []bool{false, true} {

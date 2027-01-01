@@ -22,7 +22,8 @@ import (
 	"github.com/lomik/zapwriter"
 )
 
-func TestStartupHistoryReleaseWhileReplayIncomplete(t *testing.T) {
+// With history replay still incomplete, a confirmed 1-record prefix is reclaimable without waiting for later history.
+func TestPerfStartupHistoryReleasesConfirmedPrefix(t *testing.T) {
 	defer zapwriter.Test()()
 	s, core, sink := spoolReleaseFixture(t)
 	s.pauseReplay()

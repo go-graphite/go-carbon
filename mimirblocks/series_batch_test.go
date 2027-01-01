@@ -178,7 +178,8 @@ func TestSparseSeriesBatchSharedLimitAndCancellation(t *testing.T) {
 	}
 }
 
-func TestSparseSeriesBatchSharesDiskPages(t *testing.T) {
+// A repeated Mimir series batch served by retained disk pages makes 0 additional index GETs.
+func TestPerfSparseSeriesBatchSharesDiskPages(t *testing.T) {
 	idx, refs, endpoint := seriesBatchFixture(t, false)
 	cache := idx.object.pages
 	disk, err := openDiskPages(t.TempDir(), int64(len(refs))*2*pageBytes, 1)

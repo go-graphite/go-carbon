@@ -16,7 +16,18 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-func TestPromCardinalityPostingsSelectRefs(t *testing.T) {
+type cardinalityWorkContext struct {
+	context.Context
+	checks int
+}
+
+func (work *cardinalityWorkContext) Err() error {
+	work.checks++
+	return work.Context.Err()
+}
+
+// A warm live cardinality lookup for 3 of 12,003 series makes at most 32 cancellation checks instead of visiting the whole head.
+func TestPerfPromCardinalityPostingsSelectRefs(t *testing.T) {
 	const tenant = "postings"
 	now := time.Now().UnixMilli()
 	p := &PrometheusStore{
@@ -60,6 +71,12 @@ func TestPromCardinalityPostingsSelectRefs(t *testing.T) {
 	}
 	if total, err := p.ReadPromCardinalityMatching(t.Context(), tenant, prom.CardinalityActive, selection, visit); err != nil || total != 12003 || count != 3 {
 		t.Fatalf("lazy read: matched %d, total %d, err %v", count, total, err)
+	}
+	work := &cardinalityWorkContext{Context: t.Context()}
+	count = 0
+	selection.Total = false
+	if _, err := p.ReadPromCardinalityMatching(work, tenant, prom.CardinalityActive, selection, visit); err != nil || count != 3 || work.checks > 32 {
+		t.Fatalf("warm selection: visits=%d checks=%d err=%v", count, work.checks, err)
 	}
 	postings := c.tenants[tenant]
 	for _, tc := range []struct {

@@ -9,7 +9,8 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-func TestNativeCombineBudget(t *testing.T) {
+// Native combine defaults to 2 workers and 2 GiB of scratch memory when memory detection is unavailable.
+func TestPerfNativeCombineBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		workers   int

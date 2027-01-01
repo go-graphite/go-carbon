@@ -149,7 +149,8 @@ func TestRangeGroupsDeclineDuplicateOutputs(t *testing.T) {
 	}
 }
 
-func TestRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
+// A flat grouped extrema Select returns each compact group in 1 XOR chunk with no dense sample slice.
+func TestPerfRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
 	makeRow := func(id, room string, samples ...SelectSample) SelectSeries {
 		return SelectSeries{Labels: labels.FromStrings("__name__", "demo", "id", id, "room", room), Samples: samples}
 	}
@@ -263,7 +264,8 @@ func TestRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
 	}
 }
 
-func TestRangeGroupsCompactIncreaseMatchesDense(t *testing.T) {
+// A flat grouped increase Select returns its 80 evaluation points in 1 XOR chunk instead of a dense sample slice.
+func TestPerfRangeGroupsCompactIncreaseMatchesDense(t *testing.T) {
 	row := func(id, room string, points ...SelectSample) SelectSeries {
 		return SelectSeries{Labels: labels.FromStrings(labels.MetricName, "requests", "id", id, "room", room),
 			Samples: points}
@@ -357,6 +359,51 @@ func TestRangeGroupsCompactIncreaseMatchesDense(t *testing.T) {
 				t.Fatalf("series %d step %d: different constant value or timestamp", i, j)
 			}
 		}
+	}
+}
+
+// Two overlapping zero-increase runs covering 100 evaluation cells keep 0 dense group cells before encoding.
+func TestPerfRangeGroupsOverlayZeroRuns(t *testing.T) {
+	spec := AggregateRequest{Op: AggregateSum, Start: 0, End: 99, Step: 1, Lookback: 1, Grouping: []string{"room"}}
+	agg, err := NewAggregator(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer agg.Release()
+	groups := rangeGroups{agg: agg, builder: labels.NewScratchBuilder(2), compact: true, compactIncrease: true}
+	for ordinal, span := range []constantRangeSpan{{start: 0, end: 100}, {start: 30, end: 65}} {
+		if !groups.add(labels.FromStrings("id", string(rune('a'+ordinal)), "room", "shared"), nil, span, uint32(ordinal+1)) {
+			t.Fatalf("declined contributor %d", ordinal)
+		}
+	}
+	if len(agg.groups) != 1 || agg.cells != 100 || len(agg.groups[0].cells) != 0 {
+		t.Fatalf("groups=%d charged cells=%d, want 1 group and 100 charged but no dense cells", len(agg.groups), agg.cells)
+	}
+}
+
+// A constant 256-point in-process extrema group retains at most 128 encoded bytes and no typed sample backing array.
+func TestPerfInProcessConstantExtremaBytes(t *testing.T) {
+	const steps = 256
+	const start = 1
+	raw := []SelectSeries{{Labels: labels.FromStrings("__name__", "metric"), Samples: []SelectSample{{Timestamp: start, Value: 5}}}}
+	request := SelectRequest{Tenant: "one", Start: 0, End: steps, Mode: SelectWindow,
+		EvalStart: start, EvalEnd: steps, Range: steps + 1, Step: 1, Func: "max_over_time",
+		Aggregate: AggregateRequest{Op: AggregateSum, Start: start, End: steps, Step: 1}}
+	rows, result, err := EvaluateSelectRangeInProcess(t.Context(), request, raw)
+	if err != nil || result == nil || len(rows) != 1 {
+		t.Fatalf("in-process extrema result = %v, counts = %v, error = %v", rows, result, err)
+	}
+	row := rows[0]
+	if cap(row.Samples) != 0 || len(row.XORChunks) == 0 || len(row.XORChunks) > 128 {
+		t.Fatalf("sample slots = %d, encoded bytes = %d", cap(row.Samples), len(row.XORChunks))
+	}
+	_, offset := binary.Uvarint(row.XORChunks)
+	if offset <= 0 {
+		t.Fatal("missing XOR chunk length")
+	}
+	chunk, err := chunkenc.FromData(chunkenc.EncXOR, row.XORChunks[offset:])
+	if err != nil || chunk.NumSamples() != steps {
+		t.Fatalf("expected %d encoded points: %v", steps, err)
 	}
 }
 

@@ -27,7 +27,8 @@ func legacyLateRows(rows map[int]prom.LateSamples) map[int][]int64 {
 	return late
 }
 
-func TestFloatLateRoundTrip(t *testing.T) {
+// A Prometheus float seal stores late samples in format 2 instead of the legacy format 1.
+func TestPerfFloatLateRoundTrip(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

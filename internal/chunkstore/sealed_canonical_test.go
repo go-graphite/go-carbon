@@ -54,7 +54,8 @@ func TestCanonicalSealedRunAgainstDecoder(t *testing.T) {
 	}
 }
 
-func TestCanonicalBytePlanesWithoutPointExpansion(t *testing.T) {
+// Canonical proofs of 8192-slot dense byte planes expand 0 points.
+func TestPerfCanonicalBytePlanesWithoutPointExpansion(t *testing.T) {
 	for _, count := range []int{4, 128, 8192} {
 		for _, value := range []float64{.1, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64, math.NaN(), math.Inf(-1)} {
 			points := make([]Point, count)
@@ -71,7 +72,7 @@ func TestCanonicalBytePlanesWithoutPointExpansion(t *testing.T) {
 			if known != want || known && (first != points[0].Timestamp || last != points[count-1].Timestamp || n != count) {
 				t.Fatalf("count=%d value=%g proof=%t range=%d:%d:%d", count, value, known, first, last, n)
 			}
-			if len(scratch.points) != 0 {
+			if cap(scratch.points) != 0 {
 				t.Fatal("expanded points while proving a byte-plane group")
 			}
 			if known {

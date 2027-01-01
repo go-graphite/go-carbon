@@ -13,7 +13,8 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestPrometheusJournalPipelineBackpressure(t *testing.T) {
+// The journal collector buffers a second group of 2 requests while the first group is held by the consumer.
+func TestPerfPrometheusJournalPipelineBackpressure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const window = 100 * time.Millisecond
 		p := testJournalCollector(t, window, 32<<20)
@@ -40,6 +41,54 @@ func TestPrometheusJournalPipelineBackpressure(t *testing.T) {
 		}
 		if _, ok := <-groups; ok {
 			t.Fatal("collector left a group after shutdown")
+		}
+	})
+}
+
+// With an S3 journal PUT stalled, the owner collects 2 requests for the next group before acknowledging the first.
+func TestPerfJournalPipelineCollectsDuringPut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		objects := &journalObjectTestServer{objects: make(map[string]journalObject), serverTime: time.Now()}
+		client := compactReclaimHTTPClient(objects)
+		cfg := checkpointStoreTestConfig(journalStoreTestConfig(t, journalPerfEndpoint, client))
+		const window = 25 * time.Millisecond
+		cfg.JournalS3.GroupWindow = window
+		cfg.JournalS3.GroupPipeline = true
+		owner := openJournalTestStore(t, cfg)
+		entered, release := make(chan struct{}), make(chan struct{})
+		defer close(release)
+		objects.setPut(func(_ http.ResponseWriter, r *http.Request, persist func()) {
+			if strings.HasSuffix(r.URL.Path, promSequence("request", 1)) {
+				close(entered)
+				<-release
+			}
+			persist()
+		})
+		first := enqueuePipelineTestPoint(t, owner, 1, 0)
+		time.Sleep(window)
+		synctest.Wait()
+		select {
+		case <-entered:
+		default:
+			t.Fatal("first PUT did not start")
+		}
+		for timestamp := int64(2); timestamp <= 3; timestamp++ {
+			synctest.Wait()
+			select {
+			case owner.writes <- promWrite{
+				promRequest: promRequest{tenant: "one", batch: []prom.WriteSeries{{
+					Name: "one.metric", Data: []points.Point{{Timestamp: timestamp}},
+				}}},
+				result: make(chan promWriteResult, 1),
+			}:
+			default:
+				t.Fatalf("owner could not collect request %d while PUT was blocked", timestamp)
+			}
+		}
+		select {
+		case <-first:
+			t.Fatal("first group acknowledged before the PUT was released")
+		default:
 		}
 	})
 }

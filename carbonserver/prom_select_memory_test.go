@@ -32,7 +32,8 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 )
 
-func TestPromSelectMemoryBudgetParity(t *testing.T) {
+// Prepared Select advertises the exact decoded wire byte count for all 3 encodings: identity, gzip and zstd.
+func TestPerfSelectPreparedDecodedBytes(t *testing.T) {
 	block, _, _ := newSelectFixtureBlock(t)
 	bucket := filepath.Dir(block)
 	writeSelectMemoryBlock(t, bucket, "00000000000000000000000003", 64, 0)
@@ -212,7 +213,8 @@ func writeSelectMemoryBlock(t *testing.T, bucket, id string, seriesCount int, of
 	selectMust(t, cw.Close())
 }
 
-func TestPromSelectMemoryHoldsBudgetThroughWrite(t *testing.T) {
+// A stalled Prometheus history Select retains 64 KiB of its shared memory budget until the response write finishes.
+func TestPerfPromSelectMemoryHoldsBudgetThroughWrite(t *testing.T) {
 	block, _, _ := newSelectFixtureBlock(t)
 	history, err := prompart.OpenHistoryReader(t.Context(), map[string]string{selectFixtureTenant: filepath.Dir(block)})
 	selectMust(t, err)
@@ -268,7 +270,8 @@ func TestPromSelectMemoryHoldsBudgetThroughWrite(t *testing.T) {
 	})
 }
 
-func TestConcurrentPromSelectsReachWritesWithinBudget(t *testing.T) {
+// Eight concurrent Prometheus history Selects reach response writes without exclusive admission under a 2 MiB shared memory budget.
+func TestPerfConcurrentPromSelectsReachWritesWithinBudget(t *testing.T) {
 	const clients = 8
 	root := t.TempDir()
 	writeSelectMemoryBlock(t, root, "00000000000000000000000003", 192, 0)

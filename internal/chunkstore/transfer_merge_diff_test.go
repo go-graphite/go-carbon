@@ -282,7 +282,41 @@ func diffSnapshots(a, b store.Snapshot) string {
 	return ""
 }
 
-// TestTransferMergeAppendMatchesRestore is the gate for the append merge of
+// Merging 1 compatible classic transfer into an existing classic metric uses the in-place path without a full restore.
+func TestPerfClassicTransferMerge(t *testing.T) {
+	const now = 1_760_000_040
+	clock := func() time.Time { return time.Unix(now, 0) }
+	source := openMergeDiffStore(t, vfs.NewMem(), "/source", clock)
+	target := openMergeDiffStore(t, vfs.NewMem(), "/target", clock)
+	fixture := mergeDiffCase{
+		config: store.MetricConfig{Name: "classic.merge", Retentions: []store.Retention{{Step: 60, Count: 1024}}, AggregationMethod: store.Last},
+		source: [][]store.Point{{{Timestamp: now - 180, Value: 1}}},
+		target: [][]store.Point{{{Timestamp: now - 180, Value: 2}, {Timestamp: now - 120, Value: 3}}},
+	}
+	keepClock := func(mergeDiffCase, int) {}
+	seedMergeDiff(t, []mergeDiffCase{fixture}, clock, func(c mergeDiffCase) ([][]store.Point, int) { return c.source, 1 }, keepClock, source)
+	seedMergeDiff(t, []mergeDiffCase{fixture}, clock, func(c mergeDiffCase) ([][]store.Point, int) { return c.target, 1 }, keepClock, target)
+	target.SetTransferMergeAppendForTest(true)
+	records, err := source.ExportTransfer(t.Context(), []string{fixture.config.Name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := target.Stats()
+	proofs, err := target.ImportTransfer(t.Context(), records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := target.VerifyTransfer(t.Context(), proofs); err != nil {
+		t.Fatal(err)
+	}
+	after := target.Stats()
+	if after.TransferMergeAppendedClassic-before.TransferMergeAppendedClassic != 1 {
+		t.Fatalf("classic transfer did not merge in place: %v", after.TransferMergeFallbacks)
+	}
+}
+
+// At least 1 in 4 present names in the transfer merge fixture use the append path instead of restoring all archives.
+// TestPerfTransferMergeAppendMatchesRestore is the gate for the append merge of
 // present continuation names. Random transfers (absent, present, overlapping,
 // NaN, late, ring-aliased, stale names, written out of order; sources and
 // targets each compressed or classic) are imported into two
@@ -291,7 +325,7 @@ func diffSnapshots(a, b store.Snapshot) string {
 // live input must match bit for bit, name by name.
 //
 // CHUNKSTORE_MERGE_DIFF_ROUNDS raises the number of 64-name rounds (default 2).
-func TestTransferMergeAppendMatchesRestore(t *testing.T) {
+func TestPerfTransferMergeAppendMatchesRestore(t *testing.T) {
 	t.Parallel()
 	rounds := 2
 	if v, err := strconv.Atoi(os.Getenv("CHUNKSTORE_MERGE_DIFF_ROUNDS")); err == nil && v > 0 {

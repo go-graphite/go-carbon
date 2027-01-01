@@ -3,12 +3,54 @@ package buckyd
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 )
+
+// An archive-anchor maintenance request accepts at most 32 metric names.
+func TestPerfArchiveAnchorRequestNameLimit(t *testing.T) {
+	service, _ := testService(t)
+	service.secret = []byte("anchor-secret")
+	names := make([]string, 33)
+	for index := range names {
+		names[index] = "fixture." + strconv.Itoa(index)
+	}
+	for _, fixture := range []struct{ count, want int }{{32, http.StatusOK}, {33, http.StatusBadRequest}} {
+		body, err := json.Marshal(map[string][]string{"names": names[:fixture.count]})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/v1/maintenance/archive-anchors", bytes.NewReader(body))
+		request.Header.Set(authHeader, token(t, service.secret, []string{"*"}, []string{"read"}))
+		response := httptest.NewRecorder()
+		service.Handler().ServeHTTP(response, request)
+		if response.Code != fixture.want {
+			t.Fatalf("maintenance request for %d names got HTTP %d, want %d", fixture.count, response.Code, fixture.want)
+		}
+	}
+}
+
+// An archive-anchor maintenance request reads at most 128 KiB of JSON.
+func TestPerfArchiveAnchorRequestBodyLimit(t *testing.T) {
+	service, _ := testService(t)
+	service.secret = []byte("anchor-secret")
+	const payload = `{"names":["fixture"]}`
+	for _, fixture := range []struct{ size, want int }{{128 << 10, http.StatusOK}, {128<<10 + 1, http.StatusRequestEntityTooLarge}} {
+		body := append(bytes.Repeat([]byte{' '}, fixture.size-len(payload)), payload...)
+		request := httptest.NewRequest(http.MethodPost, "/v1/maintenance/archive-anchors", bytes.NewReader(body))
+		request.Header.Set(authHeader, token(t, service.secret, []string{"*"}, []string{"read"}))
+		response := httptest.NewRecorder()
+		service.Handler().ServeHTTP(response, request)
+		if response.Code != fixture.want {
+			t.Fatalf("maintenance body of %d bytes got HTTP %d, want %d", fixture.size, response.Code, fixture.want)
+		}
+	}
+}
 
 func TestArchiveAnchorMaintenanceAuthorizationAndLimits(t *testing.T) {
 	s, _ := testService(t)

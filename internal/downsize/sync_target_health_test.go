@@ -21,9 +21,14 @@ type targetHealthTransport func(*http.Request) (*http.Response, error)
 
 func (f targetHealthTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestTargetHealthCacheHysteresisAndOverflow(t *testing.T) {
+// Target ingest admits 0 waiting sync batches at 75% and releases all 16 below 60% fill.
+func TestPerfTargetHealthAdmissionHysteresis(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		g := newTargetHealthGate("target", .75, .60)
+		command, err := parseSyncCommand(syncCLIArgs(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := newTargetHealthGate("target", command.health.high, command.health.low)
 		var body string
 		client := &http.Client{Transport: targetHealthTransport(func(*http.Request) (*http.Response, error) {
 			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil

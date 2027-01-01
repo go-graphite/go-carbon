@@ -10,7 +10,8 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestWarmFirstQueuePartitionsByReadinessThenAge(t *testing.T) {
+// A restart plan with 2 warm and 2 cold names schedules both warm names first and keeps age order within each group.
+func TestPerfWarmFirstQueuePartitionsByReadinessThenAge(t *testing.T) {
 	c := New()
 	defer c.Stop()
 	c.SetRestartOrder(func() bool { return true })
@@ -59,61 +60,67 @@ func TestWarmFirstQueueRefreshFindsLaterWarmArrival(t *testing.T) {
 	})
 }
 
-func TestRefreshKeepsWritingWhileQueueRebuildWaits(t *testing.T) {
-	for _, allWarm := range []bool{false, true} {
-		t.Run(fmt.Sprint(allWarm), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				c := New()
-				defer c.Stop()
-				c.SetRestartOrder(func() bool { return true })
-				entered, release := make(chan struct{}), make(chan struct{})
-				var calls atomic.Int64
-				c.SetRestartWarmFirst(func(name string) bool { return allWarm || name == "warm-later" }, func(exit <-chan bool) bool {
-					if calls.Add(1) == 1 {
-						return true
-					}
-					close(entered)
-					select {
-					case <-release:
-						return true
-					case <-exit:
-						return false
-					}
-				}, func() {})
-				c.Add(points.OnePoint("cold-one", 1, 1))
-				c.Add(points.OnePoint("cold-two", 1, 2))
-				q, abort := c.WriteoutQueue(), make(chan bool)
-				defer close(abort)
-				if got := q.Get(abort); got != "cold-one" {
-					t.Fatal(got)
-				}
-				c.Pop("cold-one")
-				c.Add(points.OnePoint("warm-later", 1, 3))
-				time.Sleep(time.Second + time.Millisecond)
-				got := make(chan string, 1)
-				go func() { got <- q.Get(abort) }()
-				<-entered
-				select {
-				case name := <-got:
-					if name != "cold-two" {
-						t.Fatal("pending refresh hid eligible old work", name)
-					}
-					c.Pop(name)
-				case <-time.After(time.Second):
-					t.Fatal("queue rebuild parked writeout despite eligible old work")
-				}
-				q.RLock()
-				rebuild := q.rebuild
-				q.RUnlock()
-				finished := rebuild(abort)
-				close(release)
-				<-finished
-				if name := q.Get(abort); name != "warm-later" {
-					t.Fatal("finished refresh did not expose newer warm work", name)
-				}
-			})
-		})
-	}
+// A replacement writeout queue blocked on admission leaves 1 eligible cold metric writable from the old queue.
+func TestPerfColdQueueRefresh(t *testing.T) {
+	testRefreshKeepsWritingWhileQueueRebuildWaits(t, false)
+}
+
+func TestWarmRefreshKeepsWritingWhileQueueRebuildWaits(t *testing.T) {
+	testRefreshKeepsWritingWhileQueueRebuildWaits(t, true)
+}
+
+func testRefreshKeepsWritingWhileQueueRebuildWaits(t *testing.T, allWarm bool) {
+	t.Helper()
+	synctest.Test(t, func(t *testing.T) {
+		c := New()
+		defer c.Stop()
+		c.SetRestartOrder(func() bool { return true })
+		entered, release := make(chan struct{}), make(chan struct{})
+		var calls atomic.Int64
+		c.SetRestartWarmFirst(func(name string) bool { return allWarm || name == "warm-later" }, func(exit <-chan bool) bool {
+			if calls.Add(1) == 1 {
+				return true
+			}
+			close(entered)
+			select {
+			case <-release:
+				return true
+			case <-exit:
+				return false
+			}
+		}, func() {})
+		c.Add(points.OnePoint("cold-one", 1, 1))
+		c.Add(points.OnePoint("cold-two", 1, 2))
+		q, abort := c.WriteoutQueue(), make(chan bool)
+		defer close(abort)
+		if got := q.Get(abort); got != "cold-one" {
+			t.Fatal(got)
+		}
+		c.Pop("cold-one")
+		c.Add(points.OnePoint("warm-later", 1, 3))
+		time.Sleep(time.Second + time.Millisecond)
+		got := make(chan string, 1)
+		go func() { got <- q.Get(abort) }()
+		<-entered
+		select {
+		case name := <-got:
+			if name != "cold-two" {
+				t.Fatal("pending refresh hid eligible old work", name)
+			}
+			c.Pop(name)
+		case <-time.After(time.Second):
+			t.Fatal("queue rebuild parked writeout despite eligible old work")
+		}
+		q.RLock()
+		rebuild := q.rebuild
+		q.RUnlock()
+		finished := rebuild(abort)
+		close(release)
+		<-finished
+		if name := q.Get(abort); name != "warm-later" {
+			t.Fatal("finished refresh did not expose newer warm work", name)
+		}
+	})
 }
 
 func TestWarmFirstQueueAdmissionCancelsWithoutLocks(t *testing.T) {
@@ -213,9 +220,8 @@ func TestWarmFirstQueuePlansWarmOverlap(t *testing.T) {
 	}
 }
 
-// A large plan must start its replacement before consumers use half of it,
-// even when the preceding scan took longer than the remaining write time.
-func TestQueueStartsReplacementBeforeHalfConsumed(t *testing.T) {
+// A replacement writeout scan can start while at least 126 names from a 128-name plan remain unconsumed.
+func TestPerfQueueStartsReplacementBeforeHalfConsumed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New()
 		defer c.Stop()

@@ -95,7 +95,8 @@ func TestFSTBuilderReuseCompatibility(t *testing.T) {
 	}
 }
 
-func TestFSTBuilderReuseAllocations(t *testing.T) {
+// Building an FST for the long-path scan fixture makes at most 32 heap allocations per key.
+func TestPerfFSTBuilderReuseAllocations(t *testing.T) {
 	keys := fstBuilderReuseKeys()
 	allocs := testing.AllocsPerRun(3, func() {
 		if err := buildReuseFST(io.Discard, keys, nil); err != nil {

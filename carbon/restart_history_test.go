@@ -122,7 +122,8 @@ func TestRestartCPUAllowanceLogging(t *testing.T) {
 	}
 }
 
-func TestMetadataCheckpointLoadsAlongsideWriteout(t *testing.T) {
+// A 1-metric saved metadata checkpoint loads while writeout, prefetch or the measured writeout floor is under pressure.
+func TestPerfMetadataCheckpointLoadsAlongsideWriteout(t *testing.T) {
 	if isolatedTestProcess(t) {
 		return
 	}
@@ -227,7 +228,8 @@ func TestMetadataPrewarmCompletesRestartBudget(t *testing.T) {
 	})
 }
 
-func TestRestartHistoryState(t *testing.T) {
+// With a 100-point cache limit, restart CPU sampling accepts 2 ordinary buffered points after restore but rejects a 77-point backlog.
+func TestPerfRestartHistoryState(t *testing.T) {
 	core := cache.New()
 	defer core.Stop()
 	core.SetMaxSize(100)

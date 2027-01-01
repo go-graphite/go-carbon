@@ -9,7 +9,8 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestRealtimeIndexRetriesAfterOverflow(t *testing.T) {
+// A full 1-slot realtime channel never blocks point admission and retries the notification once space returns.
+func TestPerfRealtimeIndexRetriesAfterOverflow(t *testing.T) {
 	c := New()
 	c.SetBloomSize(100)
 	ch := make(chan string, 1)
