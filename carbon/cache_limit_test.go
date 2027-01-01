@@ -91,7 +91,8 @@ func TestCacheMaxSizeAutoOnlyWhenUnset(t *testing.T) {
 	}
 }
 
-func TestAutoCacheLimitBounds(t *testing.T) {
+// With a 512 GiB memory budget input and no point-size override, automatic write-cache sizing allows 27,487,790,694 points.
+func TestPerfAutoCacheLimitBounds(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		total uint64

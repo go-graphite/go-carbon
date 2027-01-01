@@ -19,6 +19,25 @@ func equalBinaryPoints(a, b *Points) bool {
 	return true
 }
 
+// Writing a 64-point binary record to a warmed buffer makes at most 1 heap allocation.
+func TestPerfBinaryWriterScratch(t *testing.T) {
+	series := Points{Metric: "dump.metric", Data: make([]Point, 64)}
+	for index := range series.Data {
+		series.Data[index] = Point{Timestamp: int64(index + 1), Value: float64(index)}
+	}
+	var output bytes.Buffer
+	output.Grow(2048)
+	allocations := testing.AllocsPerRun(10, func() {
+		output.Reset()
+		if written, err := series.WriteBinaryTo(&output); err != nil || written != output.Len() || written == 0 {
+			t.Fatalf("binary write: recorded %d written bytes, buffer has %d: %v", written, output.Len(), err)
+		}
+	})
+	if allocations > 1 {
+		t.Fatalf("binary write made %g allocations, want at most 1", allocations)
+	}
+}
+
 func TestUnmarshalBinaryMatchesStream(t *testing.T) {
 	random := rand.New(rand.NewSource(11))
 	var encoded []byte
@@ -74,7 +93,8 @@ func TestUnmarshalBinaryRejectsIncompleteRecords(t *testing.T) {
 	}
 }
 
-func TestAppendBinaryPointsReusesDestination(t *testing.T) {
+// Replaying a binary record with 2 points into a destination with enough capacity uses the existing backing array.
+func TestPerfAppendBinaryPointsReusesDestination(t *testing.T) {
 	source := OnePoint("namespace.空间", math.Inf(-1), math.MinInt64).
 		Add(math.Float64frombits(0x7ff8000000000001), math.MaxInt64)
 	raw := source.AppendBinary(nil)

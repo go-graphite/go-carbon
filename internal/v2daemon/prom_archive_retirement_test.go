@@ -174,6 +174,20 @@ func TestPrometheusCheckpointCrashBoundaries(t *testing.T) {
 	}
 }
 
+// A recovered owner answers its first Select from 1 recent seal without reopening that seal directory.
+func TestPerfRecoveryWarmsSealBeforeReady(t *testing.T) {
+	config := checkpointTestConfig(t.TempDir())
+	owner := openJournalTestStore(t, config)
+	appendCheckpointTestWrite(t, owner, 1000)
+	require(t, owner.Close())
+	owner = openJournalTestStore(t, config)
+	seal := filepath.Join(owner.parts, promSequence("seal", 1))
+	moved := filepath.Join(t.TempDir(), "seal")
+	require(t, os.Rename(seal, moved))
+	defer func() { require(t, os.Rename(moved, seal)) }()
+	verifyCheckpointTestWrites(t, owner, 1000)
+}
+
 func TestPrometheusRecoveryWarmCrash(t *testing.T) {
 	const stageEnv = "GO_CARBON_TEST_RECOVERY_WARM_STAGE"
 	const rootEnv = "GO_CARBON_TEST_RECOVERY_WARM_ROOT"
@@ -317,7 +331,8 @@ func TestPrometheusCheckpointFreshRestoreAndCorruptSuffix(t *testing.T) {
 	}
 }
 
-func TestPrometheusCheckpointCompactionCrash(t *testing.T) {
+// Compaction of a retired owner checkpoint retains its digest and leaves 0 derived query index files.
+func TestPerfPrometheusCheckpointCompactionCrash(t *testing.T) {
 	const stageEnv = "GO_CARBON_TEST_COMPACT_STAGE"
 	const rootEnv = "GO_CARBON_TEST_COMPACT_ROOT"
 	if stage := os.Getenv(stageEnv); stage != "" {
@@ -370,7 +385,7 @@ func TestPrometheusCheckpointCompactionCrash(t *testing.T) {
 			}
 			marker := filepath.Join(filepath.Dir(dirs[0]), promJournalRetirementName)
 			before := readPromCheckpointTest(t, marker)
-			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPrometheusCheckpointCompactionCrash$")
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPerfPrometheusCheckpointCompactionCrash$")
 			cmd.Env = append(os.Environ(), stageEnv+"="+stage, rootEnv+"="+cfg.Path)
 			out, err := cmd.CombinedOutput()
 			var exited *exec.ExitError

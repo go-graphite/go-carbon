@@ -3,8 +3,10 @@ package v2read
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-graphite/go-carbon/internal/sealrollup"
 	"github.com/go-graphite/go-carbon/internal/v2core"
@@ -15,6 +17,37 @@ type faultSnapshot struct {
 	snapshot
 	source string
 	cause  error
+}
+
+type archiveScanCounter struct {
+	snapshot
+	partitions []int64
+}
+
+func (s *archiveScanCounter) ScanMetricArchive(_ context.Context, scope v2part.Scope, _ uint64, _ uint32, _ []v2part.SlotRange, _ func(v2core.ArchiveCell) error) error {
+	s.partitions = append(s.partitions, scope.Partition)
+	return nil
+}
+
+// A nonempty native archive scan spanning 3 monthly partitions skips the 1 partition older than the requested start.
+func TestPerfNativeArchivePartitionPruning(t *testing.T) {
+	month := func(month time.Month) int64 {
+		return time.Date(2026, month, 1, 0, 0, 0, 0, time.UTC).Unix()
+	}
+	count := &archiveScanCounter{}
+	reader := Reader{shards: map[uint16][]v2part.Scope{0: {
+		{Partition: v2part.MonthPartition(month(time.January))},
+		{Partition: v2part.MonthPartition(month(time.February))},
+		{Partition: v2part.MonthPartition(month(time.March))},
+	}}}
+	metric := Metric{ID: 1, Policy: sealrollup.Config{Archives: []sealrollup.Archive{{Step: 1, Count: 10}}}}
+	if _, _, err := reader.archiveWinners(t.Context(), count, "series", metric, 0, month(time.February), 1, month(time.March)); err != nil {
+		t.Fatal(err)
+	}
+	want := []int64{v2part.MonthPartition(month(time.February)), v2part.MonthPartition(month(time.March))}
+	if !slices.Equal(count.partitions, want) {
+		t.Fatalf("visited partitions %v, want %v", count.partitions, want)
+	}
 }
 
 func (s faultSnapshot) failure(source string) error {

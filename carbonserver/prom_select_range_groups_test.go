@@ -14,7 +14,8 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-func TestPromSelectRangeGroupsWire(t *testing.T) {
+// An in-process grouped range response carries 0 signatures while its wire counterpart is signed.
+func TestPerfInProcessRangeSkipsSignature(t *testing.T) {
 	listener, scalar, _ := newSelectFixtureWithLimits(t, promwire.QueryLimits{})
 	caps := httptest.NewRecorder()
 	listener.InProcessHandler().ServeHTTP(caps, httptest.NewRequest(http.MethodGet, prom.SelectCapabilitiesPath, nil))
@@ -54,7 +55,7 @@ func TestPromSelectRangeGroupsWire(t *testing.T) {
 	wire := httptest.NewRecorder()
 	listener.InProcessHandler().ServeHTTP(wire, windowSelectRequest(t.Context(), req, headers))
 	if wire.Code != http.StatusOK || wire.Header().Get(prom.SelectAggregateHeader) != prom.SelectRangePushdownMode ||
-		wire.Header().Get(prom.SelectAggregateCountsHeader) != "1 3" {
+		wire.Header().Get(prom.SelectAggregateCountsHeader) != "1 3" || wire.Header().Get(prom.SelectRangeSignatureHeader) == "" {
 		t.Fatalf("grouped wire response %d %v", wire.Code, wire.Header())
 	}
 	payload := wire.Body.Bytes()

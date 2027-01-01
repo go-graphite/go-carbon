@@ -242,7 +242,8 @@ func TestAddPointBatchConcurrentLifecycle(t *testing.T) {
 	}
 }
 
-func TestAddPointBatchWarmLongNamesDoNotAllocate(t *testing.T) {
+// A warm point batch for resident long metric names makes 0 heap allocations.
+func TestPerfAddPointBatchWarmLongNamesDoNotAllocate(t *testing.T) {
 	c := New()
 	c.SetMaxSize(0)
 	names := [][]byte{[]byte(strings.Repeat("namespace.", 30) + "one"), []byte(strings.Repeat("namespace.", 30) + "two")}

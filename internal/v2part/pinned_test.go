@@ -10,7 +10,8 @@ import (
 	"github.com/go-graphite/go-carbon/internal/partsformat"
 )
 
-func TestPinnedMetricCachePreservesArchiveRows(t *testing.T) {
+func pinnedMetricFixture(t *testing.T) (func(string, uint64) (*PinnedPart, []Row), func(*PinnedPart, []Row), func(string, string) error) {
+	t.Helper()
 	ctx := t.Context()
 	root := openTestRoot(t, t.TempDir())
 	scope := Scope{Group: "example", VShard: 7, Part: PartID{1}}
@@ -67,10 +68,19 @@ func TestPinnedMetricCachePreservesArchiveRows(t *testing.T) {
 		}
 	}
 
+	return makePart, scan, root.Rename
+}
+
+// Repeated scans of a pinned metric reuse cached blocks within a shared 1 MiB cache.
+func TestPerfPinnedMetricCachePreservesArchiveRows(t *testing.T) {
+	makePart, scan, rename := pinnedMetricFixture(t)
 	const path = "rollup.sst"
 	old, oldRows := makePart(path, 0x7ff8000000000042)
 	scan(old, oldRows)
 	cache := metricTableCache()
+	if got := cache.MaxSize(); got != 1<<20 {
+		t.Fatalf("metric table cache target: got %d bytes, want 1 MiB", got)
+	}
 	before := cache.Metrics().Hits
 	scan(old, oldRows)
 	if cache.Metrics().Hits <= before {
@@ -78,11 +88,26 @@ func TestPinnedMetricCachePreservesArchiveRows(t *testing.T) {
 	}
 
 	// The old pin remains valid while the name points at a different SST.
-	if err := root.Rename(path, "retired.sst"); err != nil {
+	if err := rename(path, "retired.sst"); err != nil {
 		t.Fatal(err)
 	}
 	current, currentRows := makePart(path, 0x7ff8000000000081)
 	scan(current, currentRows)
 	scan(old, oldRows)
 	scan(current, currentRows)
+}
+
+// Two scans of the same pinned metric use 1 table reader.
+func TestPerfPinnedMetricReaderReuse(t *testing.T) {
+	makePart, scan, _ := pinnedMetricFixture(t)
+	pin, rows := makePart("rollup.sst", 0x7ff8000000000042)
+	scan(pin, rows)
+	opened := pin.metricTable
+	if opened == nil {
+		t.Fatal("first scan did not retain its table reader")
+	}
+	scan(pin, rows)
+	if pin.metricTable != opened {
+		t.Fatal("second scan replaced the table reader")
+	}
 }

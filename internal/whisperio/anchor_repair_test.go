@@ -167,7 +167,8 @@ func (c anchorHeaderOnlyCodec) PlanArchiveAnchors(ctx context.Context, kv store.
 	return c.ContinuationCodec.PlanArchiveAnchors(ctx, anchorHeaderOnlyIO{kv})
 }
 
-func TestAnchorCensusSkipsCompressedHistory(t *testing.T) {
+// Anchor census performs 0 whole-history scans when the main-file descriptor needs no repair.
+func TestPerfAnchorCensusSkipsCompressedHistory(t *testing.T) {
 	ctx := context.Background()
 	codec := anchorHeaderOnlyCodec{&ContinuationCodec{}}
 	db, err := openMemoryTestStore(t, t.TempDir(), coldOptions(codec))

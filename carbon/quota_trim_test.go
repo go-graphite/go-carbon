@@ -44,7 +44,8 @@ func trimTestNames(t *testing.T, db *store.Store, want ...string) {
 	}
 }
 
-func TestQuotaTrimNewestFirstLimitAndReceipts(t *testing.T) {
+// A quota trim pass with a 2-delete budget removes at most 2 of 3 excess metrics.
+func TestPerfQuotaTrimNewestFirstLimitAndReceipts(t *testing.T) {
 	now := time.Unix(100000, 0)
 	db := expirationTestDB(t, &now)
 	// Allocation order deliberately differs from name order; hot old names stay.

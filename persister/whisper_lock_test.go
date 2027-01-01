@@ -13,7 +13,8 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestStoreMutexDistributionWithinCacheShard(t *testing.T) {
+// A sample of 256 metric names in one cache shard uses at least 128 persister locks.
+func TestPerfStoreMutexDistributionWithinCacheShard(t *testing.T) {
 	c := cache.New()
 	shard := c.GetShard("test.store.lock_distribution")
 	const samples = 256

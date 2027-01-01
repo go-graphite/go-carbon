@@ -10,7 +10,8 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-func TestContinuationSingleGroupRead(t *testing.T) {
+// A continuation block that fits in 1 point group opens 0 group iterators.
+func TestPerfContinuationSingleGroupRead(t *testing.T) {
 	for _, buckets := range []bool{false, true} {
 		for _, count := range []int{1, 35, 127, 128, 129, 240} {
 			t.Run(fmt.Sprintf("buckets=%v/points=%d", buckets, count), func(t *testing.T) {
@@ -28,9 +29,13 @@ func TestContinuationSingleGroupRead(t *testing.T) {
 					t.Fatal(err)
 				}
 				kv.data[string(desc.groupKey(1, 0, 0, (count+127)/128))] = []byte("stale")
+				before := kv.visits
 				got, err := f.ReadStorageBlockInto(block, make([]whisper.TimeSeriesPoint, 0, count))
 				if err != nil || !reflect.DeepEqual(got, want) {
 					t.Fatalf("read: %v, %v", got, err)
+				}
+				if count <= desc.groupSize() && kv.visits != before {
+					t.Fatalf("single-group block opened %d iterators", kv.visits-before)
 				}
 				got[0].Value = 99
 				again, err := f.ReadStorageBlock(block)

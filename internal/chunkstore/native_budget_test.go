@@ -10,7 +10,8 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-func TestNativeImportConcurrencyBudgetAndCancellation(t *testing.T) {
+// Concurrent native imports share the store memory budget and receive 1 GiB of scratch per worker in the 8 GiB fixture.
+func TestPerfNativeImportConcurrencyBudgetAndCancellation(t *testing.T) {
 	for _, tc := range []struct {
 		imports, workers int
 		memory           int64

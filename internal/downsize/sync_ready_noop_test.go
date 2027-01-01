@@ -66,6 +66,26 @@ func TestReadyNoopPreservesFinishedVerdict(t *testing.T) {
 	}
 }
 
+// Two reruns of a finished READY attestation make 0 backend data calls.
+func TestPerfFinishedReadyNoDataReplay(t *testing.T) {
+	t.Parallel()
+	fake, options, ready := redoReadyFixture(t)
+	ctx := t.Context()
+	if err := runSyncReady(ctx, &options, ready, fake, func() error { return runSync(ctx, options, fake) }); err != nil {
+		t.Fatal(err)
+	}
+	before := fake.snapshot()
+	replays := 0
+	for range 2 {
+		if err := runSyncReady(ctx, &options, ready, fake, func() error { replays++; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after := fake.snapshot(); replays != 0 || !reflect.DeepEqual(before, after) {
+		t.Fatalf("READY rerun repeated data work: %d replay callbacks; before=%v after=%v", replays, before, after)
+	}
+}
+
 func TestReadyCompletedVerifyResumesAtReady(t *testing.T) {
 	t.Parallel()
 	f, o, r := redoReadyFixture(t)

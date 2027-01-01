@@ -51,7 +51,8 @@ func TestSyncWindowFatalRangeStillCancels(t *testing.T) {
 	}
 }
 
-func TestSyncExpirationEvidenceBoundedParallel(t *testing.T) {
+// Sync expiration evidence for 34 batches uses at most 24 requests concurrently and at most 128 names per request.
+func TestPerfSyncExpirationEvidenceBoundedParallel(t *testing.T) {
 	t.Parallel()
 	entered := make(chan struct{}, 64)
 	release := make(chan struct{})

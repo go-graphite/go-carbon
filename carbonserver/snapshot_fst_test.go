@@ -284,7 +284,8 @@ func TestIndexSnapshotRejectsUnvalidatedGeneration(t *testing.T) {
 	}
 }
 
-func TestIndexSnapshotContainsMetricMatchesLookup(t *testing.T) {
+// Checking whether a metric exists in a mapped index snapshot makes 0 heap allocations.
+func TestPerfIndexSnapshotContainsMetricMatchesLookup(t *testing.T) {
 	cache, root, entries := readOnlySnapshotFixture(t)
 	s, err := openIndexSnapshot(cache, root)
 	if err != nil {

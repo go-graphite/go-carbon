@@ -230,7 +230,9 @@ func (b *windowSubsetSync) Fetch(ctx context.Context, store string, names []stri
 	}
 	return b.fakeSync.Fetch(ctx, store, names, from, until)
 }
-func TestSyncWindowSubsetReads(t *testing.T) {
+
+// Window verification reads target points for only 1 of 2 names when just that name has a mismatch.
+func TestPerfSyncWindowSubsetReads(t *testing.T) {
 	t.Parallel()
 	f, o, holes := threeSources(t)
 	for _, store := range f.stores {
@@ -283,7 +285,8 @@ func (b windowWireSync) Digest(ctx context.Context, store string, names []string
 	return out, nil
 }
 
-func TestSyncWindowLegacyReads(t *testing.T) {
+// Sync windows with matching legacy digests make 0 target point reads.
+func TestPerfSyncWindowLegacyReads(t *testing.T) {
 	t.Parallel()
 	for _, empty := range []bool{false, true} {
 		f, o, holes := threeSources(t)

@@ -17,7 +17,17 @@ import (
 	assert "github.com/stretchr/testify/require"
 )
 
-func TestPrometheusCompactChildRetirement(t *testing.T) {
+// A verified compact replacement retires all 4 objects of an unheld child while preserving its held sibling.
+func TestPerfPrometheusCompactChildRetirement(t *testing.T) {
+	testPrometheusCompactChildRetirement(t, false)
+}
+
+func TestPrometheusCompactChildRetirementCrashCuts(t *testing.T) {
+	testPrometheusCompactChildRetirement(t, true)
+}
+
+func testPrometheusCompactChildRetirement(t *testing.T, crashCuts bool) {
+	t.Helper()
 	ctx := t.Context()
 	source, mirror, cfg := compactReclaimMirrorFixture(t, 21)
 	cfg.CompactCascade = true
@@ -63,7 +73,10 @@ func TestPrometheusCompactChildRetirement(t *testing.T) {
 	require(t, p.Close())
 	advance(2 * time.Second)
 	p = openJournalTestStore(t, cfg)
-	want := retirementReplies(t, p.Reader())
+	var want []sealRetirementReply
+	if crashCuts {
+		want = retirementReplies(t, p.Reader())
+	}
 	require(t, p.publishCompactCatalog(ctx))
 	assert.NotEqual(t, before.Catalog, p.journalLease.CheckpointFrontier().Base.Catalog)
 	proofs(func(raw []byte) bool { return !bytes.Contains(raw, []byte(`"Committed":`)) })
@@ -80,6 +93,25 @@ func TestPrometheusCompactChildRetirement(t *testing.T) {
 	}
 	require(t, p.blockPublication.publisher.SetCatalogRetentionHold(ctx, compactTestPrefix,
 		"static", prompart.CatalogHoldStatic, []string{siblingKey}))
+	if !crashCuts {
+		targetKeys := slices.Sorted(maps.Keys(target))
+		for range 16 {
+			sweepN(1)
+			advance(reclaimTestGrace)
+			current := source.snapshot()
+			if !slices.ContainsFunc(targetKeys, func(key string) bool {
+				_, exists := current[key]
+				return exists
+			}) {
+				break
+			}
+		}
+		assertTarget(0)
+		for siblingKey := range sibling {
+			assert.Equal(t, original[siblingKey].etag, source.snapshot()[siblingKey].etag, siblingKey)
+		}
+		return
+	}
 	cut := func(stage, key string, match func([]byte) bool, persist bool, count int) {
 		t.Helper()
 		runCompactChildCut(t, source, sweep, key, match, persist)
@@ -124,7 +156,6 @@ func TestPrometheusCompactChildRetirement(t *testing.T) {
 		cut("cursor advance", key+"/cursor", cursor(end, 0), true, len(target)-end)
 		from = end
 	}
-
 }
 
 func compactChildPlanMatches(raw []byte, id prompart.CompactArchiveIdentity) bool {

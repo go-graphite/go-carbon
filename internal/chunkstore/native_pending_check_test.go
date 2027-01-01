@@ -9,7 +9,8 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-func TestNativePendingCheckDifferentialAndFlushRace(t *testing.T) {
+// A native pin checks 0 pending names until export, then checks each of 4 requested names once per export.
+func TestPerfNativePendingCheckDifferentialAndFlushRace(t *testing.T) {
 	ctx := context.Background()
 	source, now := openTestStore(t, "/source", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, source)
@@ -51,11 +52,15 @@ func TestNativePendingCheckDifferentialAndFlushRace(t *testing.T) {
 		if err := old.WriteWindow(ctx, names, &a, window); err != nil {
 			t.Fatal(err)
 		}
+		checks = 0
 		if err := current.WriteWindow(ctx, names, &b, window); err != nil {
 			t.Fatal(err)
 		}
 		if !bytes.Equal(a.Bytes(), b.Bytes()) {
 			t.Fatal("stable-cache export differs bit for bit")
+		}
+		if checks != 4 {
+			t.Fatalf("export checked %d names, want 4", checks)
 		}
 	}
 	// A pending write may commit and be confirmed between pin and the cache

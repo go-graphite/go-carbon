@@ -31,6 +31,34 @@ func denseReadModes() []ReadMode {
 	return modes
 }
 
+// Two full 4096-slot dense archive decodes reuse 1 scratch buffer.
+func TestPerfDenseDecodeScratchReuse(t *testing.T) {
+	const slots = 4096
+	records := make([]denseRecord, slots)
+	for index := range records {
+		records[index] = denseRecord{Slot: int64(index), Time: 3600 + int64(index)*60, Order: 1}
+	}
+	key := Key{Group: "example", VShard: 7, Part: PartID{1}, ByID: true, Local: 42, Archive: 1}
+	encoded, err := partsformat.Encode(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := Row{Key: encoded, Value: appendDenseRun(nil, records, nil)}
+	var scratch []denseRecord
+	var backing *denseRecord
+	for range 2 {
+		visited := 0
+		decode := denseVisitorWithScratch(t.Context(), func(ArchiveRow) error { visited++; return nil }, &scratch)
+		if err := decode(key, row); err != nil || visited != slots || len(scratch) != slots {
+			t.Fatalf("decoded %d slots in scratch of length %d: %v", visited, len(scratch), err)
+		}
+		if backing != nil && backing != &scratch[0] {
+			t.Fatal("second decode replaced the scratch buffer")
+		}
+		backing = &scratch[0]
+	}
+}
+
 func TestDenseGoldenExpandedDigest(t *testing.T) {
 	// All four SSTs contain the same 36 invented samples and two metadata
 	// envelopes. Both zstd builds and both envelope layouts must agree.

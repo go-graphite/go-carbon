@@ -64,6 +64,43 @@ func prewarmNames(prefix string, n int) iter.Seq[string] {
 	}
 }
 
+// Warming a batch of 8 stored catalog names and their revisions makes 0 SST Bloom filter probes.
+func TestPerfPrewarmUsesOrderedSeeks(t *testing.T) {
+	const count = 8
+	ctx := context.Background()
+	options := Options{fs: vfs.NewMem(), MetadataCacheSize: 4 << 20, CacheSize: 1 << 20, BloomFilterBits: 10}
+	db, _ := openTestStore(t, "/store", options)
+	defer closeTestStore(t, db)
+	names := slices.Collect(prewarmNames("perf.ordered", count))
+	for _, name := range names {
+		createTestMetric(t, db, name)
+	}
+	if err := db.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	db.ForgetMetadataCacheForTest()
+	probes := func() int64 {
+		metrics := db.db.Metrics().Filter
+		return metrics.Hits + metrics.Misses
+	}
+	before := probes()
+	stats, err := db.PrewarmMetadata(ctx, slices.Values(names), PrewarmOptions{Workers: 1, Batch: count})
+	if err != nil || stats.Prewarmed != count {
+		t.Fatalf("prewarm: %+v, %v", stats, err)
+	}
+	if got := probes() - before; got != 0 {
+		t.Fatalf("ordered prewarm made %d Bloom filter probes, want 0", got)
+	}
+	iterator, err := db.db.NewIter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer iterator.Close()
+	if !iterator.SeekPrefixGE(catalogKey(names[0])) || probes() == before {
+		t.Fatal("fixture did not count the control prefix lookup")
+	}
+}
+
 func TestPrewarmMetadataLoadsCatalog(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

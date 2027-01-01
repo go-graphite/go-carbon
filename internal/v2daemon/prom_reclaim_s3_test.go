@@ -62,9 +62,9 @@ func reclaimTestJournal(n uint64) string {
 	return "prom-journal-v1/stream/" + promSequence("request", n)
 }
 
-func reclaimTestConfig(t *testing.T, count int) (*journalObjectTestServer, PrometheusConfig, map[string]struct{}) {
+func reclaimTestConfig(t *testing.T, count int, inProcess ...bool) (*journalObjectTestServer, PrometheusConfig, map[string]struct{}) {
 	t.Helper()
-	objects, cfg := checkpointStoreTest(t)
+	objects, cfg := checkpointStoreTest(t, inProcess...)
 	objects.mu.Lock()
 	objects.serverTime = time.Unix(1_800_000_000, 0).UTC()
 	objects.mu.Unlock()

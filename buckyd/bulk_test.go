@@ -118,7 +118,8 @@ func TestBulkRequiresExplicitRootWildcard(t *testing.T) {
 	}
 }
 
-func TestTransferDebtLimit(t *testing.T) {
+// Transfer admission defaults to a 0-byte compaction-debt threshold, which disables debt-only pauses.
+func TestPerfTransferDebtLimit(t *testing.T) {
 	s, _ := testService(t)
 	if s.TransferMaxCompactionDebt() != 0 {
 		t.Fatalf("default debt limit %d, want 0 (no debt check)", s.TransferMaxCompactionDebt())

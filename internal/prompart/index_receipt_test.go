@@ -154,7 +154,8 @@ func TestVerifyImportedIndexesReadOnly(t *testing.T) {
 	}
 }
 
-func TestImportBatchResumesVerifiedImages(t *testing.T) {
+// A resumed 3-part Prometheus import reuses its 1 verified part without rebuilding the index image.
+func TestPerfImportBatchResumesVerifiedImages(t *testing.T) {
 	src := importFixture(t)
 	options := BatchImportOptions{
 		Source: src, Root: t.TempDir(), Tenant: testTenant, BatchSeries: 1,

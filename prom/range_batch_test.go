@@ -135,6 +135,24 @@ func TestRangeBatchDeclinesWithoutPartialRows(t *testing.T) {
 	}
 }
 
+// Evaluating 32 Prometheus sum ranges in one group takes at most 32 heap allocations.
+func TestPerfGroupedRangeAllocations(t *testing.T) {
+	req := SelectRequest{Start: 0, End: 32, Mode: SelectWindow, EvalStart: 1, EvalEnd: 32,
+		Range: 1, Step: 1, Func: "sum_over_time", Aggregate: AggregateRequest{Op: AggregateSum, Start: 1, End: 32, Step: 1}}
+	row := SelectSeries{Labels: labels.FromStrings("__name__", "metric")}
+	for index := range 32 {
+		row.Samples = append(row.Samples, SelectSample{Timestamp: int64(index + 1), Value: 2})
+	}
+	raw := []SelectSeries{row}
+	out, _, err := EvaluateSelectRangeInProcess(t.Context(), req, raw)
+	if err != nil || len(out) != 1 || len(out[0].Samples) != 32 {
+		t.Fatalf("grouped range = %+v, error %v", out, err)
+	}
+	if allocs := testing.AllocsPerRun(30, func() { _, _, _ = EvaluateSelectRangeInProcess(t.Context(), req, raw) }); allocs > 32 {
+		t.Fatalf("grouped ranges took %.0f allocations, want at most 32", allocs)
+	}
+}
+
 func TestRangeBatchFloatOperations(t *testing.T) {
 	negativeZero := math.Copysign(0, -1)
 	nanA := math.Float64frombits(0x7ff800000000003a)

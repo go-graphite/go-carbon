@@ -36,11 +36,8 @@ func (f *mixedDigestHarness) SumDigest(ctx context.Context, store string, names 
 	return got, err
 }
 
-// Stale names (no point in the last day) take the absence probe, which digests
-// every archive's serving window until it finds a point. Full-history
-// verification then needs the same legacy digest from the target (because one
-// holder is legacy) and from the legacy holder. Those reads must happen once.
-func TestSyncVerifyReusesAbsenceProbeDigests(t *testing.T) {
+// Within a verification batch an absence-probe digest is requested at most 1 time per store, name and range.
+func TestPerfSyncReusesAbsenceProbeDigests(t *testing.T) {
 	t.Parallel()
 	f, o := newRedoHarness(t, unsyncedStateDir(t))
 	o.from = []string{syncD1, syncD2, syncP}

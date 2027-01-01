@@ -7,6 +7,24 @@ import (
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
 )
 
+// Reloading an unchanged 120-second phase CPU sampling interval keeps the existing sampler.
+func TestPerfPhaseCPUReloadKeepsSampler(t *testing.T) {
+	app := New("")
+	app.PromRegisterer = app.PromRegistry
+	app.Config.Common.PhaseCPUProfileInterval = &Duration{2 * time.Minute}
+	if err := app.reloadPhaseCPU(); err != nil {
+		t.Fatal(err)
+	}
+	defer app.stopPhaseCPU()
+	original := app.phaseProfiler
+	if original == nil || app.phaseInterval != 2*time.Minute {
+		t.Fatal("reload did not apply the sampling interval")
+	}
+	if err := app.reloadPhaseCPU(); err != nil || app.phaseProfiler != original {
+		t.Fatalf("unchanged reload replaced the sampler: %v", err)
+	}
+}
+
 func TestPhaseCPUConfigAndLifecycle(t *testing.T) {
 	if isolatedTestProcess(t) {
 		return

@@ -19,7 +19,8 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prom"
 )
 
-func TestS3IntakeSealCacheParityAndRepair(t *testing.T) {
+// A Prometheus Select over 2 cached intake seals makes 0 range GETs.
+func TestPerfS3IntakeSealCacheParityAndRepair(t *testing.T) {
 	cfg := publishTestSeals(t, 2)
 	var ranges atomic.Int64
 	cfg = countSealGETs(cfg, nil, &ranges)

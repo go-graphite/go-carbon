@@ -19,6 +19,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 	publicprom "github.com/go-graphite/go-carbon/prom"
 	"github.com/prometheus/prometheus/model/histogram"
+	"github.com/prometheus/prometheus/model/labels"
 	"github.com/prometheus/prometheus/storage"
 	"github.com/stretchr/testify/require"
 )
@@ -173,7 +174,42 @@ func TestPublishedFloatSealHeadKeepsEncodedIdentity(t *testing.T) {
 	}
 }
 
-func TestArchiveSealReusesRepeatedScalarRows(t *testing.T) {
+// Sealing 1 published writable head reuses its label-key array instead of building a second array from the batch.
+func TestPerfSealReusesPublishedHeadKeys(t *testing.T) {
+	const tenant = "one"
+	batch := map[string][]prom.WriteSeries{tenant: {{
+		Name: "one.metric.zone:west", Data: []points.Point{{Timestamp: 10, Value: 1}},
+	}}}
+	head, _, err := PrepareFloatHead(batch)
+	require.NoError(t, err)
+	reader := NewFloatReader(ReaderOptions{})
+	t.Cleanup(func() { require.NoError(t, reader.Close()) })
+	reader.AppendFloatHead(head)
+	seal, err := reader.PrepareFloatSealHead(1, batch, false)
+	require.NoError(t, err)
+	require.Len(t, seal.blocks, 1)
+	got, want := seal.blocks[0].part.keys, head.blocks[0].part.keys
+	if len(got) != 1 || &got[0] != &want[0] {
+		t.Fatal("sealing rebuilt the published head's label keys")
+	}
+}
+
+// Building 1 float head row from validated labels performs 0 canonical label decodes.
+func TestPerfFloatHeadSkipsCanonicalLabelDecode(t *testing.T) {
+	const tenant = "one"
+	batch := map[string][]prom.WriteSeries{tenant: {{
+		Name: "placeholder", Data: []points.Point{{Timestamp: 10, Value: 1}},
+		HeadLabels: prom.NewWriteLabels(labels.FromStrings("__name__", "metric", "zone", "west"), 2),
+	}}}
+	head, _, err := PrepareFloatHead(batch)
+	require.NoError(t, err)
+	require.Len(t, head.blocks, 1)
+	require.Len(t, head.blocks[0].part.keys, 1)
+	require.Equal(t, "west", head.blocks[0].part.keys[0].Get("zone"))
+}
+
+// Prometheus sealing combines 3 published batches of the same scalar series through the archive head merge path.
+func TestPerfArchiveSealReusesRepeatedScalarRows(t *testing.T) {
 	const tenant = "tenant"
 	const name = "tenant.metric.label:%2F"
 	batches := [][]points.Point{
@@ -211,7 +247,8 @@ func TestArchiveSealReusesRepeatedScalarRows(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestAppendFloatHeadWhileSelectPinned(t *testing.T) {
+// One pinned Prometheus Select does not block publication of the next writable head or see its new sample.
+func TestPerfAppendFloatHeadWhileSelectPinned(t *testing.T) {
 	ctx := t.Context()
 	reader := NewFloatReader(ReaderOptions{})
 	t.Cleanup(func() { require.NoError(t, reader.Close()) })

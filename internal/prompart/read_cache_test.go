@@ -15,7 +15,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-func TestVerifiedFrameCacheSharesMiss(t *testing.T) {
+// Concurrent readers of the same verified Prometheus frame share 1 cache fill.
+func TestPerfVerifiedFrameCacheSharesMiss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := blockKey{frame: 1}
 		caches := newReader(ReaderOptions{BlocksCacheBytes: 32 << 20}).caches
@@ -149,7 +150,8 @@ func TestSingleReadCachesMatchMaster(t *testing.T) {
 	}
 }
 
-func TestLocalReadCacheShardCounts(t *testing.T) {
+// A Prometheus reader requesting 7 cache shards with a 6 MiB frame budget uses 7 postings shards and 3 decoded-frame shards.
+func TestPerfLocalReadCacheShardCounts(t *testing.T) {
 	root, _ := importDiscoveryFixture(t)
 	for _, tc := range []struct {
 		requested, postingsCount, blocksCount int
@@ -456,7 +458,8 @@ func TestSelectIndexedLimitOrder(t *testing.T) {
 	}
 }
 
-func TestSealedMatcherCacheSelectParity(t *testing.T) {
+// The Prometheus sealed matcher cache serves at least 6 hits from 3 cached entries in the repeated-matcher workload.
+func TestPerfSealedMatcherCacheSelectParity(t *testing.T) {
 	root, _ := importDiscoveryFixture(t)
 	options := ReaderOptions{PostingsCacheBytes: 4 << 20}
 	control := openTestReader(t, root, options)
@@ -512,7 +515,8 @@ func TestSealedMatcherCacheSelectParity(t *testing.T) {
 	}
 }
 
-func TestLocalDecodedFrameCacheProtectsReusedFrames(t *testing.T) {
+// A 4-frame Prometheus decoded cache keeps 3 reused frames after a scan of 16 one-time frames.
+func TestPerfLocalDecodedFrameCacheProtectsReusedFrames(t *testing.T) {
 	const frameBytes = dataBlockSize + cacheEntryOverhead
 	cache := &decodedFrameCache{byteCache: byteCache[blockKey, []byte]{
 		budget: 4 * frameBytes, protectedBudget: 3 * frameBytes,
@@ -564,7 +568,8 @@ func TestLocalDecodedFrameCacheProtectsReusedFrames(t *testing.T) {
 	}
 }
 
-func TestLocalFrameCacheBoundsScanReplacement(t *testing.T) {
+// A Prometheus Select with room for 1 new decoded frame caches only 1 new frame across both shards.
+func TestPerfLocalFrameCacheBoundsScanReplacement(t *testing.T) {
 	const charge = dataBlockSize + cacheEntryOverhead
 	caches := [2]decodedFrameCache{}
 	admission := &frameAdmission{}

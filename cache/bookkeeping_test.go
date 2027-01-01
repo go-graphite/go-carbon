@@ -138,7 +138,8 @@ func TestBookkeepingGenerationOracle(t *testing.T) {
 	}
 }
 
-func TestBookkeepingLogDrainBackpressure(t *testing.T) {
+// Draining a full 131,072-point journal staging shard admits its 7 blocked points with 0 journal drops.
+func TestPerfBookkeepingLogDrainBackpressure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New()
 		c.SetMaxSize(0)
@@ -278,7 +279,8 @@ func TestBookkeepingConcurrentReadersAndDrainer(t *testing.T) {
 	}
 }
 
-func TestItemDeferredIdentityAccounting(t *testing.T) {
+// A newly queued ordinary metric retains 0 recovery identity objects before one is needed.
+func TestPerfItemDeferredIdentity(t *testing.T) {
 	c := New()
 	c.SetMaxSize(0)
 	c.AddPoint([]byte("optional.state"), 42, 1)
@@ -339,7 +341,8 @@ func TestStatefulThrottleHotPathDoesNotAllocate(t *testing.T) {
 	}
 }
 
-func TestBookkeepingDrainReleasesHighWater(t *testing.T) {
+// Draining a 200-metric write-cache burst leaves 0 item-map slots and at most 64 in-flight slots.
+func TestPerfBookkeepingDrainReleasesHighWater(t *testing.T) {
 	c := New()
 	c.SetMaxSize(0)
 	c.EnableInputLog()

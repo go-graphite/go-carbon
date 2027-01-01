@@ -66,9 +66,8 @@ func TestSetMaxTransfersLive(t *testing.T) {
 	}
 }
 
-// The default never throttles copies below 128 concurrent transfers and
-// grows with the CPU count past that.
-func TestMaxTransfersDefault(t *testing.T) {
+// Buckyd defaults to at least 128 concurrent transfers and grows to 1 transfer per CPU above that minimum.
+func TestPerfMaxTransfersDefault(t *testing.T) {
 	for cpus, want := range map[int]int{1: 128, 8: 128, 32: 128, 64: 128, 128: 128, 192: 192, 384: 384} {
 		if got := maxTransfersFor(cpus); got != want {
 			t.Errorf("maxTransfersFor(%d) = %d, want %d", cpus, got, want)

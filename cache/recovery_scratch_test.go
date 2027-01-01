@@ -10,7 +10,8 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestPendingRecoveryEncoderScratchOwnership(t *testing.T) {
+// Pending restore keeps at most 64 KiB of encoder scratch per cache shard after claiming a large metric.
+func TestPerfPendingRecoveryEncoderScratch(t *testing.T) {
 	t.Parallel()
 	for _, count := range []int{257, 10000} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
@@ -40,7 +41,7 @@ func TestPendingRecoveryEncoderScratchOwnership(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, shard := range c.data {
-				if cap(shard.claimEncoded) > maxClaimEncodeScratch {
+				if cap(shard.claimEncoded) > 64<<10 {
 					t.Fatal("retained oversized encoder scratch")
 				}
 				// Simulate reusing scratch for unrelated saved history. Published

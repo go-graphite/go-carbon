@@ -35,7 +35,8 @@ func TestQuotaHandlerWithoutTrieIndex(t *testing.T) {
 	}
 }
 
-func TestInitialFileListCachePublishesNotificationsAndQuotas(t *testing.T) {
+// Publishing the initial saved index with 1 pending quota tick leaves 0 ticks for a duplicate traversal.
+func TestPerfInitialQuotaTick(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	flcPath := filepath.Join(dir, "file-list-cache")

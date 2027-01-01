@@ -141,8 +141,12 @@ func restartFixtureTake(t *testing.T, c *Cache) *points.Points {
 	return p
 }
 
-func TestRestartRichDispatchCheckpointPrefix(t *testing.T) {
+// Restart writeout reserves 1 attempt in 4 for batches of at least 384 points and averages at least 249 points per update in the mixed-load fixture.
+func TestPerfRestartRichDispatchCheckpointPrefix(t *testing.T) {
 	t.Parallel()
+	if restartRichMinPoints != 384 || restartRichEvery != 4 {
+		t.Fatalf("rich lane reserves 1 in %d attempts for %d points", restartRichEvery, restartRichMinPoints)
+	}
 	const thin, full, updates = 2048, 512, 512
 	c := restartFixture(t, thin, 0, false)
 	q := c.WriteoutQueue()

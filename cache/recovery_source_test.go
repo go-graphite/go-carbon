@@ -6,13 +6,14 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-func TestRecoverySourceTracksMergedAndInFlightBatches(t *testing.T) {
+// Two recovered points from the same stream reuse 1 queued source hint for the earliest record until writeout.
+func TestPerfRecoverySourceTracksMergedAndInFlightBatches(t *testing.T) {
 	c := New()
 	var stream RecoveryStream
 	a, b := stream.Next(), stream.Next()
 	c.AddRecoveredFrom(points.OnePoint("metric", 1, 1), a)
 	c.AddRecoveredFrom(points.OnePoint("metric", 2, 1), b)
-	if a.Pending() != 1 || b.Pending() != 0 {
+	if cachedItem(c, "metric").source != a || a.Pending() != 1 || b.Pending() != 0 {
 		t.Fatal(a.Pending(), b.Pending())
 	}
 	p, _ := c.PopNotConfirmed("metric")

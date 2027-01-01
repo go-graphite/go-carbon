@@ -473,7 +473,8 @@ func TestMoverRetireAndRefreshLateSourceDelta(t *testing.T) {
 	}
 }
 
-func TestMoverBatchesSparseDeltasAndResumesLostRetirement(t *testing.T) {
+// Sparse downsizing reconciliation transfers 100 changed names in at most 3 pulls after a lost retirement response.
+func TestPerfMoverBatchesSparseDeltasAndResumesLostRetirement(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	source, target := localStore(t), localStore(t)

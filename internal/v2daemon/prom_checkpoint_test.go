@@ -17,7 +17,17 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-func TestPrometheusSealCheckpointReplay(t *testing.T) {
+// Recovery after 3 sealed writes and 1 unsealed write reuses the valid sealed checkpoint without rewriting its prefix.
+func TestPerfPrometheusSealCheckpointReplay(t *testing.T) {
+	testPrometheusSealCheckpointReplay(t, true)
+}
+
+func TestPrometheusSealCheckpointFallback(t *testing.T) {
+	testPrometheusSealCheckpointReplay(t, false)
+}
+
+func testPrometheusSealCheckpointReplay(t *testing.T, verifiedOnly bool) {
+	t.Helper()
 	for _, test := range []struct {
 		name      string
 		mutate    func(t *testing.T, latest, prior string)
@@ -58,7 +68,10 @@ func TestPrometheusSealCheckpointReplay(t *testing.T) {
 			writePromCheckpointTest(t, latest+".tmp", []byte(promCheckpointMagic))
 		}},
 	} {
-		t.Run(test.name, func(t *testing.T) {
+		if test.wantReuse != verifiedOnly {
+			continue
+		}
+		check := func(t *testing.T) {
 			cfg := PrometheusConfig{
 				Path: t.TempDir(), SealInterval: time.Hour,
 				OutOfOrderWindow: time.Minute, Reader: prompart.ReaderOptions{BlocksCacheBytes: 1 << 20},
@@ -194,7 +207,12 @@ func TestPrometheusSealCheckpointReplay(t *testing.T) {
 			if rejected == nil || !strings.Contains(rejected.Error(), "sample-timestamp-too-old") {
 				t.Fatalf("tenant high water was not restored: %v", rejected)
 			}
-		})
+		}
+		if verifiedOnly {
+			check(t)
+		} else {
+			t.Run(test.name, check)
+		}
 	}
 }
 

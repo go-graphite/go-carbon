@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/go-graphite/go-carbon/internal/prom"
 	"github.com/go-graphite/go-carbon/internal/prompart"
@@ -299,19 +300,31 @@ func (s *journalObjectTestServer) copyObject(w http.ResponseWriter, r *http.Requ
 	fmt.Fprintf(w, "<CopyObjectResult><ETag>%s</ETag><ChecksumSHA256>%s</ChecksumSHA256></CopyObjectResult>", object.etag, object.checksum)
 }
 
-func journalStoreTest(t *testing.T) (*journalObjectTestServer, PrometheusConfig) {
+func journalStoreTest(t *testing.T, inProcess ...bool) (*journalObjectTestServer, PrometheusConfig) {
 	t.Helper()
 	objects := &journalObjectTestServer{objects: make(map[string]journalObject)}
+	if len(inProcess) > 0 && inProcess[0] {
+		return objects, journalStoreTestConfig(t, "http://archive.invalid", compactReclaimHTTPClient(objects))
+	}
 	server := httptest.NewServer(objects)
 	t.Cleanup(server.Close)
-	return objects, PrometheusConfig{
+	return objects, journalStoreTestConfig(t, server.URL, nil)
+}
+
+func journalStoreTestConfig(t *testing.T, endpoint string, client aws.HTTPClient) PrometheusConfig {
+	t.Helper()
+	config := PrometheusConfig{
 		Path: t.TempDir(), SealInterval: time.Hour, RetireJournal: true,
 		JournalS3: &prompart.IntakeJournalConfig{
 			Bucket: "archive", Prefix: "stream", Timeout: 500 * time.Millisecond,
-			Client: s3store.Config{Region: "us-east-1", Endpoint: server.URL, PathStyle: true,
+			Client: s3store.Config{Region: "us-east-1", Endpoint: endpoint, PathStyle: true,
 				Credentials: credentials.NewStaticCredentialsProvider("access", "secret", "")},
 		},
 	}
+	if client != nil {
+		config.JournalS3.Client.HTTPClient = client
+	}
+	return config
 }
 
 func openJournalTestStore(t *testing.T, cfg PrometheusConfig) *PrometheusStore {

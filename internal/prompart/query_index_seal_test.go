@@ -142,7 +142,8 @@ func TestSizedSealQueryIndex(t *testing.T) {
 	}
 }
 
-func TestSizedSealIndexAllocations(t *testing.T) {
+// Building and compacting an 8,192-row Prometheus seal index takes at most 1,024 heap allocations.
+func TestPerfSizedSealIndexAllocations(t *testing.T) {
 	keys := sealIndexKeys(8192)
 	context := t.Context()
 	allocs := testing.AllocsPerRun(3, func() {

@@ -35,7 +35,8 @@ func groupedImageSource(t *testing.T) string {
 	return writeSourceBlockID(t, ulid.ULID{15: 42}, blockBounds{0, 20}, rows, nil)
 }
 
-func TestGroupedImageSelectParity(t *testing.T) {
+// The grouped Prometheus sealed index represents a shared 68-row label tuple without per-row columns.
+func TestPerfGroupedImageSelectParity(t *testing.T) {
 	// The dense fixture was written from legacy source records, which fix its index digest.
 	report, err := ImportBatch(t.Context(), BatchImportOptions{
 		Source: groupedImageSource(t), Root: t.TempDir(), Tenant: testTenant,

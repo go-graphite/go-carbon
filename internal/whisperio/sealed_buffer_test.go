@@ -98,7 +98,8 @@ func TestSealedReadBufferOwnership(t *testing.T) {
 	}
 }
 
-func TestSealedPointBufferPoolBound(t *testing.T) {
+// The sealed-point decoder retains at most 8 idle scratch buffers.
+func TestPerfSealedPointBufferPoolBound(t *testing.T) {
 	// No parallel tests mutate this package-global pool. Hold more buffers than
 	// its idle bound: acquisition must not block or hand out one owner twice.
 	held := make([]*store.SealedPointBuffer, maxIdleSealedPointBuffers+9)
@@ -113,7 +114,7 @@ func TestSealedPointBufferPoolBound(t *testing.T) {
 	for _, s := range held {
 		putSealedPointBuffer(s)
 	}
-	if len(sealedPointBuffers) != maxIdleSealedPointBuffers {
+	if len(sealedPointBuffers) != 8 {
 		t.Fatal(fmt.Sprintf("idle buffers: %d", len(sealedPointBuffers)))
 	}
 }

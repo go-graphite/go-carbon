@@ -28,7 +28,8 @@ func testJournalCollector(t *testing.T, window time.Duration, budget int) *Prome
 	}
 }
 
-func TestPrometheusJournalGroupWindow(t *testing.T) {
+// A 400 ms journal collection window groups 21 requests that arrive in order before it expires.
+func TestPerfPrometheusJournalGroupWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const window = 400 * time.Millisecond
 		p := testJournalCollector(t, window, 32<<20)

@@ -8,7 +8,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-func TestCompactFloatIndex(t *testing.T) {
+// A writable index of 4 series with two label layouts stores 2 shared layouts and one value ID per label.
+func TestPerfCompactFloatIndex(t *testing.T) {
 	dense := newQueryIndexBuilder()
 	for _, key := range []labels.Labels{
 		labels.FromStrings("__name__", "a", "instance", "first", "zone", "east"),

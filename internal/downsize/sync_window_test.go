@@ -21,7 +21,8 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-func TestSyncWindowMissingSelectionAndResume(t *testing.T) {
+// A window-only sync copies 0 points at the exclusive end of the window and creates 0 metrics with only out-of-window points.
+func TestPerfSyncCopiesOnlyWindowPoints(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
 	w := syncRange{Name: "gap", From: syncTestNow - 600, Until: syncTestNow - 120}
@@ -430,7 +431,8 @@ func TestSyncWindowSharedPinRevisionAndRotation(t *testing.T) {
 	}
 }
 
-func TestSyncCopyWindowsUnion(t *testing.T) {
+// Overlapping copy windows share 1 union interval without joining disjoint ranges.
+func TestPerfSyncCopyWindowsUnion(t *testing.T) {
 	t.Parallel()
 	s := &syncer{o: syncOptions{now: func() time.Time { return time.Unix(1000, 0) }, settle: 100 * time.Second,
 		windows: syncRanges{{Name: "nested", From: 200, Until: 300}, {Name: "gap", From: 700, Until: 1100}, {Name: "broad", From: 100, Until: 400}, {Name: "overlap", From: 350, Until: 500}, {Name: "adjacent", From: 500, Until: 600}, {Name: "future", From: 950, Until: 1000}}}}

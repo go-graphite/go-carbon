@@ -860,7 +860,8 @@ func TestStateChunkSize(t *testing.T) {
 	checkStateCacheInvariants(t, c)
 }
 
-func TestStateCacheTruncatedHashCollisions(t *testing.T) {
+// A metadata state cache slot occupies 32 bytes even when fingerprints collide.
+func TestPerfStateCacheTruncatedHashCollisions(t *testing.T) {
 	c := newStateCache(1<<30, nil)
 	// All keys have identical fingerprints and homes, but different high bits.
 	// Grow, replace, remove from the middle of the probe chain, then reuse slots.

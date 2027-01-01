@@ -133,11 +133,12 @@ func TestS3SparseHeaderRestartAndRecovery(t *testing.T) {
 	}
 }
 
-func TestS3ConfigHeaderBudgetAboveOneGiB(t *testing.T) {
-	cfg := S3Config{Bucket: "examples", Prefix: "archive/team", CacheDir: t.TempDir(), HeaderCacheBytes: 4 << 30}
+// The Mimir S3 sparse header cache accepts configured budgets up to 1 TiB.
+func TestPerfS3ConfigHeaderBudgetAboveOneGiB(t *testing.T) {
+	cfg := S3Config{Bucket: "examples", Prefix: "archive/team", CacheDir: t.TempDir(), HeaderCacheBytes: 1 << 40}
 	cfg.Client.Region = "us-east-1"
 	if err := cfg.Validate(); err != nil {
-		t.Fatalf("4 GiB header budget rejected: %v", err)
+		t.Fatalf("1 TiB header budget rejected: %v", err)
 	}
 	cfg.HeaderCacheBytes = 1<<40 + 1
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "header-cache-bytes") {
@@ -206,7 +207,8 @@ func TestS3RangeAndCacheLimits(t *testing.T) {
 	}
 }
 
-func TestS3SegmentOpenPinsHeaderRange(t *testing.T) {
+// A Mimir S3 chunk segment opens with 1 eight-byte range GET and no HEAD.
+func TestPerfS3SegmentOpenPinsHeaderRange(t *testing.T) {
 	root := t.TempDir()
 	key := "block/chunks/000001"
 	name := filepath.Join(root, "bucket", "tenant", key)

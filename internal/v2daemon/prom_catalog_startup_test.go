@@ -134,7 +134,8 @@ func TestPrometheusCatalogFenceStartup(t *testing.T) {
 	}
 }
 
-func TestPrometheusCatalogFenceTimer(t *testing.T) {
+// A 41-second startup wait for the catalog fence expires exactly at its deadline.
+func TestPerfCatalogFenceTimer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const delay = 41 * time.Second
 		start := time.Now()

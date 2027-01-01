@@ -3,11 +3,63 @@ package cache
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"sync"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/points"
 )
+
+// With 1 captured point for a name refused by creation quota, shutdown writes 0 records for that name to the WAL.
+func TestPerfCapturedQuotaSkipsWAL(t *testing.T) {
+	core := New()
+	defer core.Stop()
+	const denied = "perf.capture.denied"
+	core.SetCreationThrottle(func(batch *points.Points, _ bool) bool { return batch.Metric == denied })
+	writes := 0
+	core.DivertToPointWriter(func(batch *points.Points) error {
+		writes++
+		if batch.Metric == denied {
+			t.Errorf("over-quota metric %q reached the WAL", batch.Metric)
+		}
+		return nil
+	})
+	var stream RecoveryStream
+	source := stream.NextCaptured()
+	core.AddCapturedFrom(points.OnePoint(denied, 1, 1), source)
+	core.AddCapturedFrom(points.OnePoint("perf.capture.allowed", 1, 1), source)
+	if stats := core.AdmissionStats(); writes != 1 || stats.Throttled != 1 {
+		t.Fatalf("captured WAL writes=%d, rejected points=%d", writes, stats.Throttled)
+	}
+}
+
+// A diverted shutdown WAL writes a 64-point record in 1 write with 0 heap allocations after warmup.
+func TestPerfBinaryShutdownWAL(t *testing.T) {
+	core := New()
+	defer core.Stop()
+	record := points.OnePoint("perf.wal", 1, 1)
+	for index := 2; index <= 64; index++ {
+		record.Add(float64(index), int64(index))
+	}
+	var observed bytes.Buffer
+	var writes int
+	core.DivertToBinaryXlog(perfDumpWriter(func(raw []byte) (int, error) {
+		writes++
+		return observed.Write(raw)
+	}))
+	core.Add(record)
+	if writes != 1 {
+		t.Fatalf("shutdown WAL made %d writes, want 1", writes)
+	}
+	var count int
+	if err := points.ReadBinary(&observed, func(decoded *points.Points) { count += len(decoded.Data) }); err != nil || count != 64 {
+		t.Fatalf("shutdown WAL decoded %d points: %v", count, err)
+	}
+	core.DivertToBinaryXlog(io.Discard)
+	if allocations := testing.AllocsPerRun(100, func() { core.Add(record) }); allocations != 0 {
+		t.Fatalf("warm shutdown WAL allocated %g times", allocations)
+	}
+}
 
 func TestBinaryXlogConcurrentRecords(t *testing.T) {
 	c := New()

@@ -186,7 +186,8 @@ func TestArrivalReplayAcrossSegmentVersions(t *testing.T) {
 	checkArrivalRecords(t, got, slices.Concat(slices.Concat(want, want[:2])...))
 }
 
-func TestCompactArrivalRollback(t *testing.T) {
+// The input log writes version 1 by default and version 2 only when compact arrivals are enabled.
+func TestPerfCompactArrivalRollback(t *testing.T) {
 	dir := t.TempDir()
 	src := newFakeSource()
 	compact, err := Open(dir, withTestDefaults(Options{CompactArrival: true}))
@@ -388,7 +389,8 @@ func TestUnsupportedSegmentVersion(t *testing.T) {
 	}
 }
 
-func TestArrivalFrameReusesScratch(t *testing.T) {
+// Decoding 2 capture arrival offsets reuses 1 caller-provided scratch buffer.
+func TestPerfArrivalFrameReusesScratch(t *testing.T) {
 	scratch := make([]int64, 4)
 	ages := appendArrivalFrame(nil, []byte{2, 4})
 	got, err := arrivalFrame(ages, scratch)
@@ -400,5 +402,23 @@ func TestArrivalFrameReusesScratch(t *testing.T) {
 		if err != nil || absent != nil {
 			t.Fatalf("frame without ages returned %v, %v", absent, err)
 		}
+	}
+}
+
+// A compact input log frame with 2 unchanged arrival timestamps uses 4 bytes for its arrival column.
+func TestPerfCompactArrivalColumnSize(t *testing.T) {
+	first, second := NewStreamRef("first"), NewStreamRef("second")
+	first.Arrival.Store(1_790_000_000_812_345_678)
+	second.Arrival.Store(1_790_000_000_812_345_701)
+	encoder := streamEncoder{compactArrival: true}
+	frames := encodeStream(&encoder, 1,
+		[]Entry{first.Entry(1, 100), second.Entry(2, 100)},
+		[]Entry{first.Entry(3, 101), second.Entry(4, 101)},
+	)
+	if len(frames) != 2 {
+		t.Fatalf("encoded %d frames, want 2", len(frames))
+	}
+	if got := len(appendArrivalDeltas(nil, encoder.frameAges)); got != 4 {
+		t.Fatalf("arrival column with unchanged timestamps: got %d bytes, want 4", got)
 	}
 }

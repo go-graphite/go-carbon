@@ -47,7 +47,8 @@ func parallelOptions(fs vfs.FS, codec *parallelCursorCodec, workers int) Options
 	return o
 }
 
-func TestColdPackParallelWatermarkAndJoin(t *testing.T) {
+// Cold-pack uses 8 distinct metric workers when configured for 8 without advancing the cursor before they finish.
+func TestPerfColdPackParallelWatermarkAndJoin(t *testing.T) {
 	pebbleSynctest(t, func(t *testing.T) {
 		codec := &parallelCursorCodec{}
 		o := parallelOptions(vfs.NewMem(), codec, 1)

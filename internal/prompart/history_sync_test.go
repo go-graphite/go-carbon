@@ -88,6 +88,36 @@ func requireHistoryMetrics(t *testing.T, reader *HistoryReader, req prom.SelectR
 	}
 }
 
+// A history mount with a 1-second refresh interval publishes no changed inventory before the first tick and publishes it on that tick.
+func TestPerfHistoryRefreshInterval(t *testing.T) {
+	dir := t.TempDir()
+	first := createHistoryBlock(t, dir, 1, "first", 10)
+	second := createHistoryBlock(t, dir, 2, "second", 20)
+	synctest.Test(t, func(t *testing.T) {
+		publishHistoryIndex(t, dir, 1, time.Now(), []historyIndexBlock{first})
+		reader, err := OpenHistorySources(t.Context(), map[string]HistorySource{
+			testTenant: {FileBucket: dir, Sync: mimirblocks.SyncConfig{SyncInterval: time.Second}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := reader.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		synctest.Wait()
+		publishHistoryIndex(t, dir, 2, time.Now(), []historyIndexBlock{first, second})
+		time.Sleep(999 * time.Millisecond)
+		synctest.Wait()
+		request := prom.SelectRequest{Tenant: testTenant, Start: 0, End: 30}
+		requireHistoryMetrics(t, reader, request, "first")
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		requireHistoryMetrics(t, reader, request, "first", "second")
+	})
+}
+
 func TestHistorySyncTransitions(t *testing.T) {
 	dir := t.TempDir()
 	first := createHistoryBlock(t, dir, 1, "first", 10)

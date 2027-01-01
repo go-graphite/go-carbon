@@ -73,7 +73,10 @@ func TestPrometheusRecoveryFirstAnswerAcrossArchivesAndSeals(t *testing.T) {
 	closeArchiveTest(t, p)
 }
 
-func TestPromRecoveryPoolBoundsAndDispatch(t *testing.T) {
+// Recovery dispatches the first 4 jobs together with 4 execution threads even when all 4 jobs block.
+func TestPerfPromRecoveryPoolBoundsAndDispatch(t *testing.T) {
+	previous := runtime.GOMAXPROCS(4)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
 	synctest.Test(t, func(t *testing.T) {
 		pool := newPromRecoveryPool()
 		defer pool.close()
@@ -96,8 +99,7 @@ func TestPromRecoveryPoolBoundsAndDispatch(t *testing.T) {
 		close(release)
 		<-done
 		slices.Sort(started)
-		want := min(promRecoveryLanes, runtime.GOMAXPROCS(0))
-		testrequire.Len(t, started, want)
+		testrequire.Len(t, started, 4)
 		for i, actual := range started {
 			testrequire.Equal(t, i, actual)
 		}

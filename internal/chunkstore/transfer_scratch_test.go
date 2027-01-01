@@ -24,6 +24,28 @@ func referenceRetainSlots(points []Point, r Retention) []Point {
 	return points[start:]
 }
 
+// Deduplicating 32 transferred points for a 1,048,576-slot archive makes 0 heap allocations with warm scratch.
+func TestPerfSparseTransferSlotScratch(t *testing.T) {
+	if raceDetector {
+		t.Skip("the race detector changes heap allocation counts")
+	}
+	retention := Retention{Step: 1, Count: 1 << 20}
+	var input, work [32]Point
+	for index := range input {
+		input[index] = Point{Timestamp: 1_700_000_000 + int64(index), Value: float64(index)}
+	}
+	input[31].Timestamp = input[0].Timestamp + int64(retention.Count)
+	allocations := testing.AllocsPerRun(20, func() {
+		work = input
+		if got := retainTransferSlots(work[:], retention); len(got) != 31 || got[30] != input[31] {
+			t.Fatalf("deduplication did not retain the newer point: %v", got)
+		}
+	})
+	if allocations != 0 {
+		t.Fatalf("warm transfer slot scratch allocated %g objects, want 0", allocations)
+	}
+}
+
 func TestTransferScratchDifferential(t *testing.T) {
 	t.Parallel()
 	rng := rand.New(rand.NewPCG(732, 91))

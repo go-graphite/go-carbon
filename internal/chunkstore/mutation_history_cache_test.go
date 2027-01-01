@@ -36,7 +36,8 @@ func TestMutationHistoryCacheIdentityAndEviction(t *testing.T) {
 	}
 }
 
-func TestMutationHistoryCacheWatermarkAndGrowth(t *testing.T) {
+// A mutation-history miss cache funded for 2 slots per shard never grows a shard beyond 2 slots.
+func TestPerfMutationHistoryCacheWatermarkAndGrowth(t *testing.T) {
 	opts := Options{fs: vfs.NewMem()}
 	s, _ := openTestStore(t, "/store", opts)
 	const high = 300_000_000
@@ -74,7 +75,8 @@ func TestMutationHistoryCacheWatermarkAndGrowth(t *testing.T) {
 	}
 }
 
-func TestMutationHistoryCacheIndexedBatch(t *testing.T) {
+// Four indexed mutation-history lookups with a repeated committed miss make 3 Pebble reads and 1 cache hit.
+func TestPerfMutationHistoryCacheIndexedBatch(t *testing.T) {
 	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem()})
 	defer closeTestStore(t, s)
 	m := createTestMetric(t, s, "proof.indexed")

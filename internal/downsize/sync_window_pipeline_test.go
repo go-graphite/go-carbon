@@ -9,8 +9,34 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+// With 4 streams and 2 donors, native window copy overlaps 2 disjoint groups while their imports are blocked.
+func TestPerfNativeWindowGroupPipeline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		backend, options := newPipelineFixture(t, 4, compactPipelineNames, 5)
+		backend.arrived, backend.release = make(chan string, 64), make(chan struct{})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- runSync(ctx, options, backend) }()
+		synctest.Wait()
+		groups := map[string]bool{}
+		for len(backend.arrived) != 0 {
+			groups[<-backend.arrived] = true
+		}
+		if len(groups) != 2 || backend.peak.Load() != 2 {
+			t.Errorf("blocked groups=%v, peak=%d; want 2 groups", groups, backend.peak.Load())
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	})
+}
 
 type pipelineWindowBackend struct {
 	*fakeSync

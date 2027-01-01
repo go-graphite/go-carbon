@@ -46,13 +46,19 @@ func cloneCompactLooseMirror(src *journalObjectTestServer) *journalObjectTestSer
 func compactLooseMirror(t *testing.T, src *journalObjectTestServer, cfg *PrometheusConfig) (*journalObjectTestServer, prompart.S3ReadConfig) {
 	t.Helper()
 	mirror := cloneCompactLooseMirror(src)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Path = "/archive" + strings.TrimPrefix(r.URL.Path, "/mirror")
 		mirror.ServeHTTP(w, r)
-	}))
-	t.Cleanup(server.Close)
+	})
 	read := cfg.BlockS3.Read
-	read.Bucket, read.BlockUploadsPrefix, read.CatalogPrefix, read.Client.Endpoint = "mirror", "", "mirror-compact", server.URL
+	if _, inProcess := read.Client.HTTPClient.(compactReclaimTestClient); inProcess {
+		read.Client.HTTPClient = compactReclaimHTTPClient(handler)
+	} else {
+		server := httptest.NewServer(handler)
+		t.Cleanup(server.Close)
+		read.Client.Endpoint = server.URL
+	}
+	read.Bucket, read.BlockUploadsPrefix, read.CatalogPrefix = "mirror", "", "mirror-compact"
 	read.RequireManagedCompact = true
 	cfg.reclaim.destination = &read
 	return mirror, read
@@ -98,12 +104,25 @@ func compactProofDone(s *journalObjectTestServer) bool {
 	return bytes.Contains(s.snapshot()[compactLooseRegistry].data, []byte(`"ProofDone":true`))
 }
 
+// Retiring 2 compact-covered loose seals reissues only 1 unconfirmed slot delete and does not delete the loose suffix.
+func TestPerfPrometheusCompactLooseSlotFirstAndRecovery(t *testing.T) {
+	testPrometheusCompactLooseSlotFirstAndRecovery(t, false)
+}
+
 func TestPrometheusCompactLooseSlotFirstAndRecovery(t *testing.T) {
 	t.Parallel()
-	source, cfg, _ := compactReclaimFixture(t, 2, false)
+	testPrometheusCompactLooseSlotFirstAndRecovery(t, true)
+}
+
+func testPrometheusCompactLooseSlotFirstAndRecovery(t *testing.T, reopen bool) {
+	t.Helper()
+	source, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	mirror, mirrorRead := compactLooseMirror(t, source, &cfg)
-	stale := t.TempDir()
-	require(t, os.CopyFS(filepath.Join(stale, "prometheus"), os.DirFS(filepath.Join(cfg.Path, "prometheus"))))
+	var stale string
+	if reopen {
+		stale = t.TempDir()
+		require(t, os.CopyFS(filepath.Join(stale, "prometheus"), os.DirFS(filepath.Join(cfg.Path, "prometheus"))))
+	}
 	initial := source.snapshot()
 	p := openJournalTestStore(t, cfg)
 	owner := fmt.Sprintf("%x", p.id)
@@ -119,7 +138,10 @@ func TestPrometheusCompactLooseSlotFirstAndRecovery(t *testing.T) {
 	if len(covered) < 8 || len(tail) < 8 || covered[firstSlot] != "slot" {
 		t.Fatalf("fixture has incomplete canonical closures, covered=%v tail=%v", covered, tail)
 	}
-	fullReplies := retirementReplies(t, p.Reader())
+	var fullReplies []sealRetirementReply
+	if reopen {
+		fullReplies = retirementReplies(t, p.Reader())
+	}
 	advance := func(d time.Duration) {
 		source.advanceRetentionTime(d)
 		mirror.advanceRetentionTime(d)
@@ -232,6 +254,9 @@ func TestPrometheusCompactLooseSlotFirstAndRecovery(t *testing.T) {
 	requireLoosePresent(t, source, initial, tail)
 	if len(looseDeletes(mirror, all)) != 0 {
 		t.Fatal("source reclamation dispatched a destination DELETE")
+	}
+	if !reopen {
+		return
 	}
 	publisher := p.blockPublication.publisher
 	if err := publisher.SetCatalogRetentionHold(t.Context(), compactTestPrefix, "closed", prompart.CatalogHoldStatic, []string{firstSlot}); !errors.Is(err, prompart.ErrS3CatalogCoverage) {

@@ -174,9 +174,10 @@ func TestLegacyWhisperCompletionPreservesCacheOnlyReads(t *testing.T) {
 	}
 }
 
+// With 1 catalog reconciliation blocked, migration completion still releases the next native receipt.
 // Model migration completion holding its state mutex while retiring legacy I/O.
 // A catalog reconciliation must not delay either completion or native receipts.
-func TestSharedCatalogDoesNotBlockMigrationCompletion(t *testing.T) {
+func TestPerfSharedCatalogDoesNotBlockMigrationCompletion(t *testing.T) {
 	db, err := store.Open(t.TempDir(), store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	if err != nil {
 		t.Fatal(err)
@@ -209,7 +210,7 @@ func TestSharedCatalogDoesNotBlockMigrationCompletion(t *testing.T) {
 	blocked := false
 	select {
 	case <-receipt:
-	case <-time.After(time.Second):
+	case <-time.After(100 * time.Millisecond):
 		blocked = true
 	}
 	l.metricStoreRefreshMu.Unlock()

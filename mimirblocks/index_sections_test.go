@@ -24,7 +24,8 @@ import (
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
-func TestIndexSectionRuns(t *testing.T) {
+// Mimir history downloads index sections in ranges of up to 128 MiB.
+func TestPerfIndexSectionRuns(t *testing.T) {
 	const mib = 1 << 20
 	for _, tt := range []struct {
 		start, end int64
@@ -214,7 +215,8 @@ func sectionTestObject(t *testing.T, original *remoteObject, cfg S3Config, start
 	return &obj
 }
 
-func TestIndexSectionsCache(t *testing.T) {
+// Reopening Mimir history with 1 verified index-section sidecar makes 0 additional index GETs to look up the metric name.
+func TestPerfIndexSectionsCache(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
 	blockRoot := filepath.Join(root, "examples", "archive")

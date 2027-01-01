@@ -281,7 +281,8 @@ func TestRelayoutParallelSharesRate(t *testing.T) {
 	}
 }
 
-func TestRelayoutWorkerOptions(t *testing.T) {
+// Chunk relayout accepts an explicit ceiling of 32 workers and rejects 33.
+func TestPerfRelayoutWorkerOptions(t *testing.T) {
 	for _, workers := range []int{-1, 33} {
 		if s, err := Open("/store", Options{fs: vfs.NewMem(), RelayoutWorkers: workers}); err == nil {
 			s.Close()
@@ -298,13 +299,14 @@ func TestRelayoutWorkerOptions(t *testing.T) {
 	}
 }
 
+// Relayout keeps all 4 workers active when 16 of 128 metrics have a much larger copy cost.
 // The oldest eighth is heavy, concentrated entirely in the first static slice.
 // Hold K expensive plans at a barrier in each round, and do the same for
 // the last K chunks. Each round can progress
 // only if all workers are still claiming work; the static scheduler deadlocks
 // on its first heavy round because just one worker owns those IDs. This tests
 // liveness without wall-time utilisation thresholds or scheduler-speed flakes.
-func TestRelayoutStealsSkewedWork(t *testing.T) {
+func TestPerfRelayoutStealsSkewedWork(t *testing.T) {
 	t.Parallel()
 	const workers, metrics, heavy = 4, 128, 16
 	finalStart := metrics - workers*relayoutChunkSize(metrics, workers)

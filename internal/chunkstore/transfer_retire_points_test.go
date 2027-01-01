@@ -14,12 +14,13 @@ import (
 	"github.com/go-graphite/go-carbon/internal/whisperio"
 )
 
+// A merged continuation transfer for 8 metrics emits 0 continuation range tombstones.
 // A merged import retires the target's live generation. It must do so with
 // point deletes: every memtable range tombstone invalidates the fragment cache
 // all readers share, and the next iterator of any reader re-fragments every
 // tombstone while the others wait. The retired generation must still vanish
 // completely and the merged points stay exact (target wins equal timestamps).
-func TestTransferMergeRetiresWithPointDeletes(t *testing.T) {
+func TestPerfTransferMergeRetiresWithPointDeletes(t *testing.T) {
 	ctx := context.Background()
 	source := transferStore(t, true, true)
 	target := transferStore(t, true, true)

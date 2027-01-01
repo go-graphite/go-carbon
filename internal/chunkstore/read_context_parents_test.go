@@ -91,11 +91,19 @@ func TestReadContextParentsDifferential(t *testing.T) {
 	}
 }
 
-func TestReadContextParentsCancelEveryPartition(t *testing.T) {
+// Store shutdown cancels all 128 reads registered across 32 distinct cancellation parents.
+func TestPerfReadContextParentsCancelEveryPartition(t *testing.T) {
 	var s Store
 	s.initReadContexts()
 	defer s.readCancel()
-	contexts := make([]context.Context, 4*len(s.readParents))
+	parents := make(map[context.Context]bool)
+	for _, parent := range s.readParents {
+		parents[parent] = true
+	}
+	if len(parents) != 32 || parents[s.readCtx] {
+		t.Fatalf("got %d registration parents, want 32 distinct from shutdown", len(parents))
+	}
+	contexts := make([]context.Context, 128)
 	for i := range contexts {
 		ctx, release, err := s.readContext(context.Background())
 		if err != nil {

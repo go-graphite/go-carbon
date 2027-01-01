@@ -10,7 +10,8 @@ import (
 	"github.com/go-graphite/go-carbon/internal/contentiontest"
 )
 
-func TestDoesNotHoldSiblingWhileWaiting(t *testing.T) {
+// A batch waiting on 1 of 2 mutation stripes leaves the other stripe available to independent writers.
+func TestPerfNoPartialLockSetConvoy(t *testing.T) {
 	var mus [2]sync.Mutex
 	mus[1].Lock()
 	done := make(chan struct{})
@@ -18,7 +19,7 @@ func TestDoesNotHoldSiblingWhileWaiting(t *testing.T) {
 	// Give the contender time to reach the occupied stripe. Then repeatedly
 	// require the independent stripe, while that other stripe stays blocked.
 	time.Sleep(time.Millisecond)
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(400 * time.Millisecond)
 	for range 100 {
 		for !mus[0].TryLock() {
 			if time.Now().After(deadline) {

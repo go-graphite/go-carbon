@@ -20,6 +20,25 @@ import (
 	"github.com/golang/snappy"
 )
 
+// Buckyd defaults to a 160 MiB transfer body limit.
+func TestPerfBuckydTransferBodyLimit(t *testing.T) {
+	_, db := testService(t)
+	service, err := New(Config{TmpDir: t.TempDir()}, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := service.config.MaxBodyBytes; got != 160<<20 {
+		t.Fatalf("transfer body limit = %d bytes, want 160 MiB", got)
+	}
+}
+
+// Buckyd limits HTTP header reads to 10 seconds.
+func TestPerfBuckydReadHeaderTimeout(t *testing.T) {
+	if got := newHTTPServer("", http.NewServeMux()).ReadHeaderTimeout; got != 10*time.Second {
+		t.Fatalf("header read timeout = %s, want 10s", got)
+	}
+}
+
 func testService(t *testing.T) (*Service, *chunkstore.Store) {
 	t.Helper()
 	return testServiceWithSyncInterval(t, 0)

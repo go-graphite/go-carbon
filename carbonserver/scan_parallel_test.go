@@ -703,7 +703,8 @@ func scanLogField(t *testing.T, log *scanLog, field string) float64 {
 	return v
 }
 
-func TestParallelScanReplaysUnchangedDirectories(t *testing.T) {
+// In the unchanged-tree fixture, the 4-worker index scan lists at most 1 directory per work range.
+func TestPerfParallelScanReplaysUnchangedDirectories(t *testing.T) {
 	if testing.Short() {
 		t.Skip("requires multiple filesystem generations with real directory timestamps")
 	}

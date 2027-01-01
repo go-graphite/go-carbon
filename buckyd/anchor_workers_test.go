@@ -289,7 +289,8 @@ func TestArchiveAnchorWorkersMatchSerialOnFixture(t *testing.T) {
 	}
 }
 
-func TestAnchorRowsKeepRequestOrderAndBoundWorkers(t *testing.T) {
+// Archive anchor preparation uses exactly 8 workers when configured for 8 and returns rows in request order.
+func TestPerfAnchorRowsKeepRequestOrderAndBoundWorkers(t *testing.T) {
 	names := make([]string, maxAnchorNames)
 	for i := range names {
 		names[i] = fmt.Sprintf("n%02d", i)

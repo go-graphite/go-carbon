@@ -11,8 +11,9 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-func TestPrometheusCompactProofBacklog(t *testing.T) {
-	objects, cfg, _ := compactReclaimFixture(t, 2, false)
+// A full Prometheus compact proof registry packs 1 pair and stays at 64 entries after publication.
+func TestPerfCompactProofRegistryPacking(t *testing.T) {
+	objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	p := openJournalTestStore(t, cfg)
 	p.blockPublication.stop()
 	require(t, p.publishCompactCheckpoint(t.Context()))
@@ -58,5 +59,14 @@ func TestPrometheusCompactProofBacklog(t *testing.T) {
 	require(t, json.Unmarshal(objects.snapshot()[compactLooseRegistry].data, &state))
 	if got := len(state.Compact.Committed); got != 64 {
 		t.Fatalf("expected 64 committed registry entries, got %d", got)
+	}
+	var packed int
+	for _, object := range objects.snapshot() {
+		if bytes.HasPrefix(object.data, []byte(`{"Version":2,`)) && bytes.Contains(object.data, []byte(`"Children":[`)) {
+			packed++
+		}
+	}
+	if packed != 1 {
+		t.Fatalf("stored %d packed pairs, want 1", packed)
 	}
 }

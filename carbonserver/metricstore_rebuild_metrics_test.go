@@ -87,7 +87,8 @@ func TestMetricStoreRebuildMetricsExcludeIncrementalUpdates(t *testing.T) {
 	}
 }
 
-func TestMappedCatalogRebuildResetsScanInterval(t *testing.T) {
+// Publishing a rebuilt mapped catalog waits 1 full scan interval before the next scheduled scan.
+func TestPerfMappedCatalogRebuildResetsScanInterval(t *testing.T) {
 	root := t.TempDir()
 	db, err := store.Open(filepath.Join(root, "store"), store.Options{SyncInterval: time.Hour})
 	if err != nil {

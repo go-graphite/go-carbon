@@ -171,7 +171,8 @@ func TestQueueConcurrentRestoreLiveWriteout(t *testing.T) {
 	}
 }
 
-func TestQueueScanYieldEscape(t *testing.T) {
+// By default, scanning a writeout shard with 400 ready metrics yields between regions instead of scanning the shard in 1 pass.
+func TestPerfQueueScanYieldEscape(t *testing.T) {
 	c := New()
 	if !c.settings.Load().(*cacheSettings).writeoutScanYield {
 		t.Fatal("scan yielding must default on")

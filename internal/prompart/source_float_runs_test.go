@@ -38,7 +38,8 @@ func TestScalarSealRunMatchesMixedEncoder(t *testing.T) {
 	}
 }
 
-func TestSourceFloatRunMatchesSamples(t *testing.T) {
+// Decoding a compact Prometheus float run into reusable point storage makes 0 heap allocations.
+func TestPerfSourceFloatRunMatchesSamples(t *testing.T) {
 	chunkA := []sample{
 		{Timestamp: 4, Value: 12},
 		{Timestamp: 5, Value: math.Copysign(0, -1)},

@@ -108,3 +108,18 @@ func TestAggregateReuseDenseCells(t *testing.T) {
 		t.Fatalf("second output contains earlier scratch: %+v", second[0].Samples)
 	}
 }
+
+// Reusing a 256-cell dense aggregate grid takes 0 backing-array allocations after warmup.
+func TestPerfAggregateDenseGridAllocs(t *testing.T) {
+	class := aggregateCellBuffer(256)
+	for len(class) > 0 {
+		<-class
+	}
+	agg := Aggregator{groups: []*aggregateGroup{{}}}
+	if got := testing.AllocsPerRun(20, func() {
+		agg.groups[0].cells = newAggregateCells(256)
+		agg.Release()
+	}); got != 0 {
+		t.Fatalf("dense grid allocations = %g, want 0", got)
+	}
+}

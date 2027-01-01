@@ -50,6 +50,21 @@ func namesOnShard(prefix string, count int, shard uint64) []string {
 	return names
 }
 
+// A write-cache table with 1,024 slots does not grow until the 641st live item is admitted.
+func TestPerfItemMapLoadFactor(t *testing.T) {
+	table := newItemTable(1024)
+	for index := range 640 {
+		metric := fmt.Sprintf("load.%d", index)
+		if size := table.rehashSize(); size != 0 {
+			t.Fatalf("item %d requests %d slots, want no rebuild", index+1, size)
+		}
+		table.set(metric, newItem(metric, 0))
+	}
+	if size := table.rehashSize(); size != 2048 {
+		t.Fatalf("item 641 requests %d slots, want 2048", size)
+	}
+}
+
 func TestIncrementalRehashWriteoutOracle(t *testing.T) {
 	t.Parallel()
 	caches := [2]*Cache{New(), New()}
@@ -125,7 +140,8 @@ func TestIncrementalRehashWriteoutOracle(t *testing.T) {
 	}
 }
 
-func TestItemRehashBoundsAndMutations(t *testing.T) {
+// A write-cache insert that starts incremental rehashing scans 64 slots.
+func TestPerfItemRehashBoundsAndMutations(t *testing.T) {
 	m := newItemTable(4096)
 	for i := range 2560 {
 		name := fmt.Sprintf("bounded.%d", i)
@@ -133,7 +149,7 @@ func TestItemRehashBoundsAndMutations(t *testing.T) {
 	}
 	original := &m.slots[0]
 	m.set("trigger", newItem("trigger", 0))
-	if m.rebuilding == nil || m.rehashCursor != rehashSlots || &m.slots[0] != original {
+	if m.rebuilding == nil || m.rehashCursor != 64 || &m.slots[0] != original {
 		t.Fatal("rehash was not bounded to one step")
 	}
 	// Mutations to copied and uncopied slots must both reach the replacement.
@@ -207,7 +223,8 @@ func TestHourlyFullShardRehash(t *testing.T) {
 	}
 }
 
-func TestPreparedRehashAccountsRejectedAdmission(t *testing.T) {
+// A rejected insert into a 4,096-slot table charges the extra prepared rehash storage before accepting any points.
+func TestPerfPreparedRehashAccountsRejectedAdmission(t *testing.T) {
 	c := New()
 	sh := c.data[0]
 	sh.items = *newItemTable(4096)

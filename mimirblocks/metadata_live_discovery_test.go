@@ -43,7 +43,8 @@ func TestLiveScanDropsMissingMetadata(t *testing.T) {
 	}
 }
 
-func TestMetadataConcurrencyBound(t *testing.T) {
+// Mimir discovery fetches metadata for 3 blocks at once when scanning 7 blocks with a 3-worker limit.
+func TestPerfMetadataConcurrencyBound(t *testing.T) {
 	for _, concurrency := range []int{1, 3} {
 		t.Run(fmt.Sprint(concurrency), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

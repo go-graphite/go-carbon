@@ -10,11 +10,12 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
+// Publishing 8 contended transfer names uses 3 preparation calls instead of the former 10 for single-name publication.
 // A contended group publishes its free, unchanged names in one commit and
 // prepares again only the names whose targets changed. The committed bytes
 // must equal the single-name publication it replaces, with the same live
 // writes landing between preparation and commit.
-func TestTransferPartitionedSplitMatchesSingles(t *testing.T) {
+func TestPerfTransferPartitionedSplitMatchesSingles(t *testing.T) {
 	ctx := context.Background()
 	run := func(singles bool) ([][2][]byte, TransferApplyStats, int) {
 		source, now := openTestStore(t, t.TempDir(), Options{fs: vfs.NewMem(), ExactBlocks: true, SyncInterval: time.Hour})

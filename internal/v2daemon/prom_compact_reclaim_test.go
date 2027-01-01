@@ -40,18 +40,7 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 	if opts.wrap != nil {
 		wraps = append(wraps, opts.wrap)
 	}
-	var handler http.Handler
-	if opts.inProcess {
-		wraps = append(wraps, func(next http.Handler) http.Handler {
-			handler = next
-			return next
-		})
-	}
-	objects, cfg := compactCheckpointTestConfig(t, wraps...)
-	if opts.inProcess {
-		client := compactReclaimHTTPClient(handler)
-		cfg.JournalS3.Client.HTTPClient, cfg.BlockS3.Read.Client.HTTPClient = client, client
-	}
+	objects, cfg := compactCheckpointFixture(t, opts.inProcess, wraps...)
 	if opts.configure != nil {
 		opts.configure(&cfg)
 	}
@@ -146,9 +135,15 @@ func compactReclaimFixture(t *testing.T, covered uint64, sharded bool, options .
 	return objects, cfg, prior
 }
 
+type compactReclaimTestClient func(*http.Request) (*http.Response, error)
+
+func (client compactReclaimTestClient) Do(r *http.Request) (*http.Response, error) {
+	return client(r)
+}
+
 // Keep the signed SDK requests and the object handlers for fixture state
 // transitions that do not depend on network timing.
-func compactReclaimHTTPClient(handler http.Handler) retirementListTestClient {
+func compactReclaimHTTPClient(handler http.Handler) compactReclaimTestClient {
 	return func(r *http.Request) (*http.Response, error) {
 		if r.Body != nil {
 			defer r.Body.Close()
@@ -254,7 +249,8 @@ func drainCompactReclaim(t *testing.T, objects *journalObjectTestServer, p *Prom
 	t.Fatal("proof cohort did not drain")
 }
 
-func TestPrometheusCompactProofSweepBatch(t *testing.T) {
+// One ready proof sweep deletes all 8 eligible journal and checkpoint objects after hold release and grace.
+func TestPerfPrometheusCompactProofSweepBatch(t *testing.T) {
 	objects, mirror, cfg := compactReclaimMirrorFixture(t, 0)
 	advance := func() {
 		objects.advanceRetentionTime(reclaimTestGrace)

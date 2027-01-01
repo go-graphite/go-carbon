@@ -42,7 +42,7 @@ type compactExpiryFixture struct {
 
 func makeCompactExpiryFixture(t *testing.T, looseTail bool, class types.StorageClass, awsLists, coverage bool) compactExpiryFixture {
 	t.Helper()
-	source, cfg := compactCheckpointTestConfig(t)
+	source, cfg := compactCheckpointFixture(t, !awsLists)
 	if awsLists {
 		client := retirementListTestEndpoint(t, cfg.JournalS3.Client, nil)
 		cfg.JournalS3.Client, cfg.BlockS3.Read.Client = client, client
@@ -291,7 +291,8 @@ func compactExpiryReplies(t *testing.T, r *prompart.Reader, tail bool) []sealRet
 	return out
 }
 
-func TestPrometheusManagedCompactExpiryUsesCoverage(t *testing.T) {
+// Managed compact expiry discovery reads 0 archive body bytes from the primary and mirror for an already verified generation.
+func TestPerfPrometheusManagedCompactExpiryUsesCoverage(t *testing.T) {
 	x := makeCompactExpiryFixture(t, true, "", true, true)
 	before := compactExpiryReplies(t, x.p.Reader(), true)
 	endpoints := [2]*journalObjectTestServer{x.source, x.mirror}
@@ -623,8 +624,18 @@ func TestPrometheusManagedCompactExpiryQuarantinesChangedGeneration(t *testing.T
 	t.Fatal("identity drift was not recorded durably")
 }
 
-func TestPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T) {
+// Managed compact expiry replaces the compact root without absorbing 1 live checkpoint and 1 journal group.
+func TestPerfPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T) {
+	testPrometheusManagedCompactExpiryPreservesLiveSuffix(t, false)
+}
+
+func TestPrometheusManagedCompactExpiryRecoversReanchoredSuffix(t *testing.T) {
 	t.Parallel()
+	testPrometheusManagedCompactExpiryPreservesLiveSuffix(t, true)
+}
+
+func testPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T, retry bool) {
+	t.Helper()
 	x := makeCompactExpiryFixture(t, true, "", false, false)
 	appendIncrementTestBatch(t, x.p, compactExpiryLiveMS+40, 0x4014000000000000)
 	require(t, x.p.Close())
@@ -638,20 +649,22 @@ func TestPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T) {
 		before.Increment.Through != 6 || before.Journal != 7 {
 		t.Fatalf("fixture has no live checkpoint and journal suffix: %+v", before)
 	}
-	x.stage(t)
-	var refused atomic.Bool
-	setCheckpointTestHook(x.source, func(w http.ResponseWriter, r *http.Request, body []byte, persist func()) {
-		if strings.HasSuffix(r.URL.Path, "/"+compactLooseRegistry) && bytes.Contains(body, []byte(`"Predecessor"`)) && refused.CompareAndSwap(false, true) {
-			journalObjectError(w, http.StatusForbidden, "AccessDenied")
-			return
+	if retry {
+		x.stage(t)
+		var refused atomic.Bool
+		setCheckpointTestHook(x.source, func(w http.ResponseWriter, r *http.Request, body []byte, persist func()) {
+			if strings.HasSuffix(r.URL.Path, "/"+compactLooseRegistry) && bytes.Contains(body, []byte(`"Predecessor"`)) && refused.CompareAndSwap(false, true) {
+				journalObjectError(w, http.StatusForbidden, "AccessDenied")
+				return
+			}
+			persist()
+		})
+		if err := x.p.publishCompactCheckpoint(t.Context()); err == nil || !refused.Load() {
+			t.Fatalf("fixture did not cut the registry receipt after the owner reanchor: %v", err)
 		}
-		persist()
-	})
-	if err := x.p.publishCompactCheckpoint(t.Context()); err == nil || !refused.Load() {
-		t.Fatalf("fixture did not cut the registry receipt after the owner reanchor: %v", err)
+		setCheckpointTestHook(x.source, nil)
+		_ = x.p.expireManagedCompact(t.Context()) // This visit reports the conflict and reconciles the owner receipt.
 	}
-	setCheckpointTestHook(x.source, nil)
-	_ = x.p.expireManagedCompact(t.Context()) // This visit reports the conflict and reconciles the owner receipt.
 	require(t, x.p.expireManagedCompact(t.Context()))
 	state := x.source.snapshot()[compactLooseRegistry].data
 	if !bytes.Contains(state, []byte(`"Committed"`)) || bytes.Contains(state, []byte(`"Pending"`)) {
@@ -663,8 +676,10 @@ func TestPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T) {
 		after.Checkpoint != before.Checkpoint || after.Increment != before.Increment || after.Journal != before.Journal {
 		t.Fatalf("expiry changed the live suffix: before %+v after %+v", before, after)
 	}
-	require(t, x.p.publishCompactCheckpoint(t.Context()))
-	if got := x.p.journalLease.CheckpointFrontier(); got != after {
-		t.Fatalf("expiry retry absorbed the live suffix: %+v", got)
+	if retry {
+		require(t, x.p.publishCompactCheckpoint(t.Context()))
+		if got := x.p.journalLease.CheckpointFrontier(); got != after {
+			t.Fatalf("expiry retry absorbed the live suffix: %+v", got)
+		}
 	}
 }

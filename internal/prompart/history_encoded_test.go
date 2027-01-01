@@ -19,7 +19,8 @@ import (
 	"github.com/prometheus/prometheus/tsdb/chunks"
 )
 
-func TestEncodedHistoryMatchesEager(t *testing.T) {
+// An encoded Prometheus history Select across 3 overlapping blocks returns 0 eagerly materialized sample slices.
+func TestPerfEncodedHistoryMatchesEager(t *testing.T) {
 	bucket := t.TempDir()
 	alpha := []prom.Label{{Name: prom.NameLabel, Value: "alpha"}, {Name: "optional", Value: ""}}
 	hist := []prom.Label{{Name: prom.NameLabel, Value: "hist"}}

@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cockroachdb/pebble/vfs"
@@ -108,7 +110,8 @@ func TestFetchWorkersMatchSerial(t *testing.T) {
 	}
 }
 
-func TestFetchWorkersBoundConcurrency(t *testing.T) {
+// A render for 12 metrics makes 1 fetch per metric with at most 3 concurrent fetches when configured for 3 workers.
+func TestPerfFetchWorkersBoundConcurrency(t *testing.T) {
 	t.Parallel()
 	l, files, leafs := fetchWorkersFixtureOnFS(t, 12, "/store", vfs.NewMem())
 	l.maxFetchDataGoroutines = 3
@@ -156,6 +159,31 @@ func TestFetchWorkersBoundConcurrency(t *testing.T) {
 	case <-timer.C:
 		t.Fatal("fetch workers did not finish")
 	}
+}
+
+// A render without a worker override allows 2 fetch workers per execution thread.
+func TestPerfFetchWorkersDefault(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	listener, files, leaves := fetchWorkersFixtureOnFS(t, 6, "/store", vfs.NewMem())
+	synctest.Test(t, func(t *testing.T) {
+		entered, release, done := make(chan struct{}, 6), make(chan struct{}), make(chan int, 1)
+		listener.cacheGet = func(string) []points.Point {
+			entered <- struct{}{}
+			<-release
+			return nil
+		}
+		go func() {
+			responses, _ := listener.fetchData(t.Context(), "fetch.*", "", files, leaves, nil, 1789999872, 1790000000)
+			done <- len(responses)
+		}()
+		synctest.Wait()
+		calls := len(entered)
+		close(release)
+		if responses := <-done; responses != len(files) || calls != 2 {
+			t.Fatalf("got %d responses and %d concurrent calls, want %d and 2", responses, calls, len(files))
+		}
+	})
 }
 
 func BenchmarkFetchWorkers(b *testing.B) {

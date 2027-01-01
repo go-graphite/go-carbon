@@ -84,7 +84,8 @@ func TestRelayoutGuardSharedPauseResume(t *testing.T) {
 	}
 }
 
-func TestRelayoutGuardSharesSamplesOutsideMutex(t *testing.T) {
+// Concurrent relayout workers share 1 pressure sample while the sample remains fresh.
+func TestPerfRelayoutGuardSharesSamplesOutsideMutex(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &Store{}
 		_ = s.SetRelayoutLimits(100, 200)

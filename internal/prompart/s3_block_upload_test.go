@@ -9,9 +9,6 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
-	"github.com/go-graphite/go-carbon/internal/prommetrics"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,9 +25,12 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/go-graphite/go-carbon/internal/prom"
+	"github.com/go-graphite/go-carbon/internal/prommetrics"
 	"github.com/go-graphite/go-carbon/internal/s3store"
 	"github.com/go-graphite/go-carbon/internal/v2part"
 	"github.com/go-graphite/go-carbon/points"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 type publicationS3 struct {
@@ -51,16 +51,30 @@ type publicationList struct {
 	prefix, delimiter, after string
 }
 
-func (s *publicationS3) endpoint(t testing.TB) S3ReadConfig {
+func (s *publicationS3) endpoint(t testing.TB, inProcess ...bool) S3ReadConfig {
 	t.Helper()
 	s.objects = make(map[string][]byte)
-	srv := httptest.NewServer(http.HandlerFunc(s.serve))
-	t.Cleanup(srv.Close)
-	return S3ReadConfig{
+	config := S3ReadConfig{
 		Bucket: testS3Bucket, BlockUploadsPrefix: "upload-test", RefreshInterval: time.Hour,
-		Client: s3store.Config{Region: "us-east-1", Endpoint: srv.URL, PathStyle: true, HTTPClient: srv.Client(),
+		Client: s3store.Config{Region: "us-east-1", Endpoint: "http://archive.invalid", PathStyle: true,
 			Credentials: credentials.NewStaticCredentialsProvider("upload", "fixture", "")},
 	}
+	if len(inProcess) > 0 && inProcess[0] {
+		config.Client.HTTPClient = sealTestHTTP(func(request *http.Request) (*http.Response, error) {
+			if request.Body != nil {
+				defer request.Body.Close()
+			}
+			response := httptest.NewRecorder()
+			response.Header().Set("Date", time.Now().UTC().Format(http.TimeFormat))
+			s.serve(response, request)
+			return response.Result(), request.Context().Err()
+		})
+	} else {
+		srv := httptest.NewServer(http.HandlerFunc(s.serve))
+		t.Cleanup(srv.Close)
+		config.Client.Endpoint, config.Client.HTTPClient = srv.URL, srv.Client()
+	}
+	return config
 }
 
 func (s *publicationS3) serve(w http.ResponseWriter, r *http.Request) {
@@ -549,7 +563,8 @@ func TestS3BlockPublicationSharedSlots(t *testing.T) {
 	}
 }
 
-func TestS3WriterChecksumReceipts(t *testing.T) {
+// Prometheus S3 publication reads back 0 bodies when a matching full-object checksum receipt is available.
+func TestPerfS3WriterChecksumReceipts(t *testing.T) {
 	payload := []byte("verified payload")
 	pin := sha256.Sum256(payload)
 	checksum := base64.StdEncoding.EncodeToString(pin[:])

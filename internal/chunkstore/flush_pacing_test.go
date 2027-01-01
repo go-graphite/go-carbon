@@ -19,7 +19,8 @@ func sampleFlushRates(c *compactionController, dt time.Duration, ingress uint64,
 	c.sample(time.Now(), s)
 }
 
-func TestFlushPacingControllerAuto(t *testing.T) {
+// Automatic flush pacing targets approximately 8 MiB/s after learning 2 MiB/s of ingress.
+func TestPerfFlushPacingControllerAuto(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newPacingController(newCompactionPacer(0), newCompactionPacer(0), 0, -1, time.Now())
 		if st := c.stats().flush; st.rate != 0 || st.bypass != "warmup" || st.target != flushPacingFloor || !st.auto {

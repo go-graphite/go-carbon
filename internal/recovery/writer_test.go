@@ -313,9 +313,10 @@ func TestWriteSegmentsMatchesSerial(t *testing.T) {
 	}
 }
 
+// A recovery dump with 4 workers starts only 8 segments while the first append is blocked.
 // A failing segment stops the bounded workers without deadlock; no worker may
 // run more than the window ahead of the ordered append.
-func TestWriteSegmentsFailureAndWindow(t *testing.T) {
+func TestPerfWriteSegmentsFailureAndWindow(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "d.bin")
 	synctest.Test(t, func(t *testing.T) {
 		const workers, failAt, segments = 4, 32, 64

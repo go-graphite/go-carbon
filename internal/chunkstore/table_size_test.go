@@ -11,7 +11,8 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-func TestTableSizeDefaultsAndOverrides(t *testing.T) {
+// An exact chunk store with a 2 GiB memtable targets 16 MiB SSTs at levels 0 and 1 by default.
+func TestPerfTableSizeDefaultsAndOverrides(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		options    Options

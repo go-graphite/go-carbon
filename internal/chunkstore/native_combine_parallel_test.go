@@ -45,7 +45,8 @@ func (c *parallelCombineCodec) CombineNative(ctx context.Context, a, b store.Con
 	return c.ContinuationCodec.CombineNative(ctx, a, b, m, clock)
 }
 
-func TestNativeCombinePreparesIndependentNamesConcurrently(t *testing.T) {
+// A native combine of 8 independent names prepares all 8 concurrently when configured for 8 workers.
+func TestPerfNativeCombinePreparesIndependentNamesConcurrently(t *testing.T) {
 	// Keep the runtime cap above the eight pending names so the configured
 	// worker count or the number of pending names determines admission.
 	oldProcs := runtime.GOMAXPROCS(9)

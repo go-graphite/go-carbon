@@ -17,7 +17,17 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
+// An empty managed compact expiry tick needs 3 listings and 0 archive HEADs or body reads across both endpoints.
+func TestPerfPrometheusManagedCompactOrphanInventory(t *testing.T) {
+	testPrometheusManagedCompactOrphanInventory(t, true)
+}
+
+func TestPrometheusManagedCompactOrphanInventoryFaults(t *testing.T) {
+	testPrometheusManagedCompactOrphanInventory(t, false)
+}
+
+func testPrometheusManagedCompactOrphanInventory(t *testing.T, emptyOnly bool) {
+	t.Helper()
 	x := makeCompactExpiryFixture(t, false, "", false, false)
 	p := x.p
 	sweep := func() error {
@@ -44,7 +54,7 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 	older := root.Owners[0].Generations[0].Manifest
 	newer := root.Owners[0].Generations[1].Manifest
 
-	t.Run("expiry planning", func(t *testing.T) {
+	checkExpiryPlanning := func(t *testing.T) {
 		for _, tc := range []struct {
 			name, manifest string
 			wantGET        bool
@@ -88,7 +98,10 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 				t.Fatal("mirror generation has no index")
 			})
 		}
-	})
+	}
+	if !emptyOnly {
+		t.Run("expiry planning", checkExpiryPlanning)
+	}
 
 	require(t, sweep()) // Stage and mark a strict predecessor.
 	var plan struct {
@@ -111,6 +124,9 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 	}
 	x.advance(reclaimTestGrace)
 	for _, e := range endpoints {
+		if emptyOnly {
+			break
+		}
 		t.Run(e.name, func(t *testing.T) {
 			var key string
 			for candidate, kind := range expiryGenerationKeys(e.server.snapshot(), e.prefix, fmt.Sprintf("%x", p.id), older) {
@@ -225,19 +241,16 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 			}
 		}
 	}
-	for _, visit := range []struct {
-		name string
-		run  func() error
-	}{
-		{"empty orphan tick", sweep},
-		{"empty draft tick", func() error { return p.catalogExpiry.Sweep(t.Context(), p.verifyRemoteRecoveryBase) }},
-	} {
-		t.Run(visit.name, func(t *testing.T) {
+	if emptyOnly {
+		for _, visit := range []func() error{
+			sweep,
+			func() error { return p.catalogExpiry.Sweep(t.Context(), p.verifyRemoteRecoveryBase) },
+		} {
 			resetReads()
 			primary, mirror := x.source.snapshot(), x.mirror.snapshot()
 			sourceDeletes, mirrorDeletes := x.source.catalogTestDeleteCalls(), x.mirror.catalogTestDeleteCalls()
 			frontier := p.journalLease.CheckpointFrontier()
-			require(t, visit.run())
+			require(t, visit())
 			checkArchiveReads(t, false)
 			for i, e := range endpoints {
 				e.server.mu.Lock()
@@ -254,7 +267,8 @@ func TestPrometheusManagedCompactOrphanInventory(t *testing.T) {
 			if p.journalLease.CheckpointFrontier() != frontier {
 				t.Fatal("empty inventory advanced the owner frontier")
 			}
-		})
+		}
+		return
 	}
 
 	for _, fault := range []struct {

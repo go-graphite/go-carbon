@@ -13,7 +13,17 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-func TestPrometheusCompactFinalMirror(t *testing.T) {
+// An unfinished two-seal compact archive makes 0 changes to the mirror inventory before its replacement is finalized.
+func TestPerfPrometheusCompactFinalMirror(t *testing.T) {
+	testPrometheusCompactFinalMirror(t, false)
+}
+
+func TestPrometheusCompactFinalMirrorRecovery(t *testing.T) {
+	testPrometheusCompactFinalMirror(t, true)
+}
+
+func testPrometheusCompactFinalMirror(t *testing.T, recoverMirror bool) {
+	t.Helper()
 	ctx := t.Context()
 	source, mirror, cfg := compactReclaimMirrorFixture(t, 21)
 	cfg.CompactCascade = true
@@ -22,8 +32,17 @@ func TestPrometheusCompactFinalMirror(t *testing.T) {
 	publishCompactReclaimArchive(t, p, 3, 4)
 	old := mirror.snapshot()
 	require(t, p.reclaim.SyncCompactCatalog(ctx))
-	if len(mirror.snapshot()) != len(old) || mirror.snapshot()[compactMirrorCurrent].etag != old[compactMirrorCurrent].etag {
+	current := mirror.snapshot()
+	if len(current) != len(old) {
 		t.Fatal("unfinished archive advanced the mirror")
+	}
+	for key, object := range old {
+		if got, ok := current[key]; !ok || got.etag != object.etag {
+			t.Fatalf("unfinished archive changed mirror object %q", key)
+		}
+	}
+	if !recoverMirror {
+		return
 	}
 	require(t, p.publishCompactCheckpoint(ctx))
 	for range 10 {

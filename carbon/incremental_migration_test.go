@@ -340,6 +340,33 @@ func TestIncrementalPendingCleanupRunsWithZeroWorkersAndNoAdmissionSpace(t *test
 	}
 }
 
+// Incremental migration reuses 1 free-space probe for admissions within 100 milliseconds.
+func TestPerfIncrementalDiskProbeInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		probes := 0
+		migration := incrementalStoreMigration{diskFree: func(string) (uint64, error) {
+			probes++
+			return 1024, nil
+		}}
+		admit := func(wantProbes int) {
+			t.Helper()
+			release, err := migration.waitDisk(t.Context(), "", 1, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release()
+			if probes != wantProbes {
+				t.Fatalf("disk probes: got %d, want %d", probes, wantProbes)
+			}
+		}
+		admit(1)
+		time.Sleep(100*time.Millisecond - time.Nanosecond)
+		admit(1)
+		time.Sleep(time.Nanosecond)
+		admit(2)
+	})
+}
+
 func TestIncrementalDiskReservationsDoNotOvercommitOrDeadlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const reservation = 600

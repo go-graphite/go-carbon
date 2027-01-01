@@ -18,7 +18,8 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-func TestMetricStoreExpirationPreservesCacheUntilTTL(t *testing.T) {
+// Expiring 1 metric without requesting cache invalidation preserves hits for the other metric until TTL.
+func TestPerfMetricStoreExpirationPreservesCacheUntilTTL(t *testing.T) {
 	t.Parallel()
 	for _, trie := range []bool{false, true} {
 		for _, clear := range []bool{false, true} {

@@ -1138,7 +1138,9 @@ func TestTrieCreateThrottleOff(t *testing.T) {
 	t.Parallel()
 
 }
-func TestTrieCreateThrottle(t *testing.T) {
+
+// A trie limited to 15 creations per second rejects 15 further new metrics in the first second but does not throttle existing metrics.
+func TestPerfTrieCreateThrottle(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		// create index

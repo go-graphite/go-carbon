@@ -10,7 +10,8 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-func TestMappedLabelRowsReuseOwnedLabels(t *testing.T) {
+// A mapped Prometheus part retains 1 decoded label entry when readers repeatedly select the same row.
+func TestPerfMappedLabelRowsReuseOwnedLabels(t *testing.T) {
 	report, err := ImportBatch(t.Context(), BatchImportOptions{
 		Source: importFixture(t), Tenant: testTenant, Root: t.TempDir(), BatchSeries: 8,
 		PartBytes: DefaultPartBytes, PrepareIndexImages: true,
@@ -86,8 +87,10 @@ func TestMappedLabelRowsReuseOwnedLabels(t *testing.T) {
 	}
 }
 
-func TestMappedLabelRowBudget(t *testing.T) {
+// A wide mapped Prometheus part reserves up to 2,048 decoded-label slots, or 256 with limited shared headroom.
+func TestPerfMappedLabelRowBudget(t *testing.T) {
 	const slotBytes = mappedLabelRowSlotBytes
+	const wideSlots, sharedSlots = 2048, 256
 	for _, test := range []struct {
 		name        string
 		rows        int
@@ -95,9 +98,9 @@ func TestMappedLabelRowBudget(t *testing.T) {
 		budgetSlots int
 	}{
 		{name: "small part", rows: 7, slots: 7, budgetSlots: 7},
-		{name: "wide part", rows: 1 << 20, slots: mappedLabelRowSlots, budgetSlots: mappedLabelRowSlots},
-		{name: "shared budget", rows: 1 << 20, slots: smallMappedLabelRowSlots, budgetSlots: smallMappedLabelRowSlots},
-		{name: "no headroom", rows: 1 << 20, budgetSlots: smallMappedLabelRowSlots - 1},
+		{name: "wide part", rows: 1 << 20, slots: wideSlots, budgetSlots: wideSlots},
+		{name: "shared budget", rows: 1 << 20, slots: sharedSlots, budgetSlots: sharedSlots},
+		{name: "no headroom", rows: 1 << 20, budgetSlots: sharedSlots - 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			residency := labelResidency{budget: int64(test.budgetSlots) * slotBytes}

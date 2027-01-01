@@ -10,7 +10,8 @@ import (
 	"github.com/prometheus/prometheus/tsdb/fileutil"
 )
 
-func TestPostingsPagesPreserveRanges(t *testing.T) {
+// The Mimir postings sidecar stores the mixed-entropy fixture in fewer bytes than 1 raw copy of its postings table.
+func TestPerfPostingsPagesPreserveRanges(t *testing.T) {
 	raw := make([]byte, 3*postingsPageBytes+7)
 	rng := rand.New(rand.NewSource(42))
 	_, _ = rng.Read(raw[postingsPageBytes : 2*postingsPageBytes])

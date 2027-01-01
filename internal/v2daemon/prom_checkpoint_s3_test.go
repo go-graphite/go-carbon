@@ -18,9 +18,13 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-func checkpointStoreTest(t *testing.T) (*journalObjectTestServer, PrometheusConfig) {
+func checkpointStoreTest(t *testing.T, inProcess ...bool) (*journalObjectTestServer, PrometheusConfig) {
 	t.Helper()
-	objects, cfg := journalStoreTest(t)
+	objects, cfg := journalStoreTest(t, inProcess...)
+	return objects, checkpointStoreTestConfig(cfg)
+}
+
+func checkpointStoreTestConfig(cfg PrometheusConfig) PrometheusConfig {
 	cfg.RetireJournal = false
 	cfg.IntakeCheckpointPrefix = "checkpoints"
 	cfg.BlockS3 = &prompart.S3BlockUploadConfig{
@@ -29,7 +33,7 @@ func checkpointStoreTest(t *testing.T) (*journalObjectTestServer, PrometheusConf
 			StartupTimeout: 2 * time.Second, RequestTimeout: cfg.JournalS3.Timeout,
 		},
 	}
-	return objects, cfg
+	return cfg
 }
 
 func setCheckpointTestHook(objects *journalObjectTestServer, hook func(http.ResponseWriter, *http.Request, []byte, func())) {

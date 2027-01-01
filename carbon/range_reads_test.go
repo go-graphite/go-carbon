@@ -6,7 +6,8 @@ import (
 	"testing"
 )
 
-func TestStoreRangeReadsConfig(t *testing.T) {
+// Native sealed-group range pruning is off by default and can be enabled with 1 setting.
+func TestPerfStoreRangeReadsConfig(t *testing.T) {
 	cfg := NewConfig()
 	if cfg.Whisper.StoreRangeReads {
 		t.Fatal("range reads must default off")

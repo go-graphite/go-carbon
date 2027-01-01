@@ -99,48 +99,52 @@ func TestExpirationPointDeletesMatchAdministrativeDelete(t *testing.T) {
 	}
 }
 
-func TestMetadataDoesNotWaitForMutationStripe(t *testing.T) {
+// A stored metric's metadata remains readable while 1 mutation stripe is held.
+func TestPerfMetadataDuringMutation(t *testing.T) {
 	for _, cached := range []bool{false, true} {
-		t.Run(fmt.Sprint(cached), func(t *testing.T) {
-			opts := Options{fs: vfs.NewMem()}
-			if cached {
-				opts.MetadataCacheSize = 4 << 20
-			}
-			s, _ := openTestStore(t, "/store", opts)
-			defer closeTestStore(t, s)
-			m := createTestMetric(t, s, "hot")
-			if _, err := s.Metadata(context.Background(), m.Name); err != nil {
-				t.Fatal(err)
-			}
-			// An in-flight mutation hides cached state. Metadata must read the
-			// committed view without waiting for that mutation to finish.
-			unlock := s.lockMetricMutation(m.Name)
-			done := make(chan error, 1)
-			go func() {
-				got, err := s.Metadata(context.Background(), m.Name)
-				if err == nil && !reflect.DeepEqual(got, m) {
-					err = fmt.Errorf("metadata changed: %+v", got)
-				}
-				done <- err
-			}()
-			select {
-			case err := <-done:
-				unlock()
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(time.Second):
-				unlock()
-				<-done
-				t.Fatal("metadata waited for a writer stripe")
-			}
-			if err := s.Delete(context.Background(), m.Name); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.Metadata(context.Background(), m.Name); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("metadata survived deletion: %v", err)
-			}
-		})
+		testMetadataDuringMutation(t, cached)
+	}
+}
+
+func testMetadataDuringMutation(t *testing.T, cached bool) {
+	t.Helper()
+	opts := Options{fs: vfs.NewMem()}
+	if cached {
+		opts.MetadataCacheSize = 4 << 20
+	}
+	s, _ := openTestStore(t, "/store", opts)
+	defer closeTestStore(t, s)
+	m := createTestMetric(t, s, "hot")
+	if _, err := s.Metadata(context.Background(), m.Name); err != nil {
+		t.Fatal(err)
+	}
+	// An in-flight mutation hides cached state. Metadata must read the
+	// committed view without waiting for that mutation to finish.
+	unlock := s.lockMetricMutation(m.Name)
+	done := make(chan error, 1)
+	go func() {
+		got, err := s.Metadata(context.Background(), m.Name)
+		if err == nil && !reflect.DeepEqual(got, m) {
+			err = fmt.Errorf("metadata changed: %+v", got)
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(400 * time.Millisecond):
+		unlock()
+		<-done
+		t.Fatal("metadata waited for a writer stripe")
+	}
+	if err := s.Delete(context.Background(), m.Name); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Metadata(context.Background(), m.Name); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("metadata survived deletion: %v", err)
 	}
 }
 

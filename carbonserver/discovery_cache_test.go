@@ -13,6 +13,26 @@ import (
 	"go.uber.org/zap"
 )
 
+// Repeating the same discovery request for 1 metric gives 1 cache miss and 1 hit for both find results and render globs.
+func TestPerfDiscoveryCacheHits(t *testing.T) {
+	listener := newDiscoveryCacheTestListener(t)
+	if listener.insertRealtimeMetric(listener.CurrentFileIndex().trieIdx, "perf.discovery.first") == nil {
+		t.Fatal("could not seed the discovery index")
+	}
+	ctx, logger := context.Background(), zap.NewNop()
+	query := []string{"perf.discovery.*"}
+	for attempt := range 2 {
+		result, hit, err := listener.getExpandedGlobsWithCache(ctx, logger, "render", query)
+		if err != nil || hit != (attempt == 1) || len(result) != 1 || len(result[0].Files) != 1 {
+			t.Fatalf("glob attempt %d: result=%v hit=%v err=%v", attempt, result, hit, err)
+		}
+		found, hit, err := listener.findResponse(ctx, logger, time.Now(), jsonFormat, "json", query)
+		if err != nil || hit != (attempt == 1) || found == nil || found.files != 1 {
+			t.Fatalf("find attempt %d: result=%v hit=%v err=%v", attempt, found, hit, err)
+		}
+	}
+}
+
 func TestDiscoveryCacheTTL(t *testing.T) {
 	t.Parallel()
 	listener := NewCarbonserverListener(nil)

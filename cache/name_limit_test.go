@@ -7,11 +7,10 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Names over points.MaxMetricNameBytes are refused at intake on every add
-// path and counted; a name at the limit is cached.
-func TestCacheRefusesNamesOverLimit(t *testing.T) {
+// The write cache admits a 4,096-byte metric name and retains 0 points for a 4,097-byte name.
+func TestPerfCacheMetricNameLimit(t *testing.T) {
 	c := New()
-	fits := strings.Repeat("a", points.MaxMetricNameBytes)
+	fits := strings.Repeat("a", 4096)
 	over := fits + "a"
 	c.Add(points.OnePoint(over, 1, 10))
 	c.AddPoint([]byte(over), 2, 11)

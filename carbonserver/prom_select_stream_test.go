@@ -248,14 +248,19 @@ func TestPromHistoryStreamSpoolUnavailable(t *testing.T) {
 	}
 }
 
-func TestSelectSpoolRowAndByteBatches(t *testing.T) {
-	for _, size := range []int{1, selectBatchBytes + 1} {
+// Prometheus history Select spills staged rows at 128 rows or 64 KiB.
+func TestPerfSelectSpoolRowAndByteBatches(t *testing.T) {
+	const batchRows, batchBytes = 128, 64 << 10
+	if selectBatchRows != batchRows || selectBatchBytes != batchBytes {
+		t.Fatalf("Select spool allows %d rows and %d bytes, want %d rows and %d bytes", selectBatchRows, selectBatchBytes, batchRows, batchBytes)
+	}
+	for _, size := range []int{1, batchBytes + 1} {
 		var expected bytes.Buffer
 		spool := &selectSpool{batch: make([]byte, 0, selectBatchBytes)}
 		t.Cleanup(spool.close)
 		count := 1
 		if size == 1 {
-			count = selectBatchRows
+			count = batchRows
 		}
 		for i := range count {
 			frame := bytes.Repeat([]byte{byte(i)}, size)

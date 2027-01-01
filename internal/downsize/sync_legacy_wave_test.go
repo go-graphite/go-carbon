@@ -254,9 +254,8 @@ func TestLegacyWaveCapturedFixtures(t *testing.T) {
 	t.Logf("authenticated %d captured legacy waves and retained every child receipt", tested)
 }
 
-// Compare with the original string-set scheduling oracle: reservations are
-// exact even for overlapping, stale, duplicate or unsorted historical inputs.
-func TestMissingWaveReservations(t *testing.T) {
+// Membership of resumed legacy waves uses 1 bit per candidate, rounded to a 64-bit word.
+func TestPerfMissingWaveReservations(t *testing.T) {
 	t.Parallel()
 	for _, size := range []int{0, 1, 63, 64, 65, 10000} {
 		names := make([]string, size)

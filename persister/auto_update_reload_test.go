@@ -497,10 +497,12 @@ func TestAutoUpdateCacheReloadThroughRestartEnd(t *testing.T) {
 	}
 }
 
+// Automatic restart CPU admission reserves 3 times the larger of the sampled and saved writeout rates without a second token limiter.
+//
 // The restart observer may still be waiting for startup gates when automatic
 // demand changes. Sampling must update CPU reservations without that observer,
 // and a stopped persister must not republish its ceiling on the shared budget.
-func TestAutoUpdateRestartReservationFollowsSampler(t *testing.T) {
+func TestPerfAutoUpdateRestartReservationFollowsSampler(t *testing.T) {
 	for _, saved := range []float64{0, 1, 1000} {
 		t.Run(strconv.FormatFloat(saved, 'f', 0, 64), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
