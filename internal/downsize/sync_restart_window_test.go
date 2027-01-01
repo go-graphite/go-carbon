@@ -27,7 +27,8 @@ func (b *restartWindowWatch) Digest(ctx context.Context, host string, names []st
 }
 func (b *restartWindowWatch) Fetch(ctx context.Context, host string, names []string, from, until int64) (map[string]syncSeries, error) {
 	b.mu.Lock()
-	if from < b.window.From || until > b.window.Until {
+	// Render's start is exclusive, so its request starts one second earlier.
+	if from < b.window.From-1 || until > b.window.Until {
 		b.outside++
 	}
 	b.fetched = append(b.fetched, names...)

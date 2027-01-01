@@ -504,6 +504,10 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 		}
 		c.detail = detail
 	}
+	// Render starts at the first archive timestamp strictly after its lower
+	// bound. Match the digest's inclusive From while keeping the comparison
+	// and copy scoped to the original window.
+	renderFrom := w.From - 1
 	// Older sources cannot digest remotely. Read them first, then use the
 	// same finite-point wire digest to avoid materializing matching target
 	// series. Keep mismatches on the original point-by-point comparison path.
@@ -517,7 +521,7 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 			defer legacy.Done()
 			c.preloaded = true
 			s.prog.reads.Add(int64(len(c.detail)))
-			c.points, c.fetchErr = s.fetch(ctx, c.source, c.detail, w.From, w.Until)
+			c.points, c.fetchErr = s.fetch(ctx, c.source, c.detail, renderFrom, w.Until)
 			if c.fetchErr != nil {
 				return
 			}
@@ -552,7 +556,7 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 	reads.Add(1)
 	go func() {
 		defer reads.Done()
-		targetPoints, targetFetchErr = s.fetch(ctx, s.o.to, targetDetail, w.From, w.Until)
+		targetPoints, targetFetchErr = s.fetch(ctx, s.o.to, targetDetail, renderFrom, w.Until)
 	}()
 	for _, c := range checks {
 		if len(c.detail) == 0 || c.preloaded {
@@ -562,7 +566,7 @@ func (s *syncer) checkWindow(ctx context.Context, row *syncRow, names []string, 
 		reads.Add(1)
 		go func() {
 			defer reads.Done()
-			c.points, c.fetchErr = s.fetch(ctx, c.source, c.detail, w.From, w.Until)
+			c.points, c.fetchErr = s.fetch(ctx, c.source, c.detail, renderFrom, w.Until)
 		}()
 	}
 	reads.Wait()
