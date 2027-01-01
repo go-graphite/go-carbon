@@ -526,6 +526,8 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - After 1 successful realtime notification, a popped and reinserted name generates 0 duplicate notifications in the filtered channel.
 - A realtime Bloom filter sized for 10,000 names admits at most 10 false positives across 10,000 distinct nonmembers in the filter fixture.
 - Eight known names preseeded in the realtime filter make 0 catalogue lookups and 0 index notifications on admission.
+- The realtime Bloom filter uses the insert's routing hash for both membership checks and insertion.
+- Popping a queued metric probes the authoritative shard table once, with or without confirmation.
 - Popping 1 queued metric removes all its point-buffer bytes from published queued storage before confirmation.
 - An accepted point diverted to the text recovery log makes 1 sink write without acquiring its cache shard lock.
 - A full 1-slot realtime channel never blocks point admission and retries the notification once space returns.

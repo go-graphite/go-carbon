@@ -85,14 +85,6 @@ func TestPerfCarbonserverScanAndGlobLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exceptions := map[string]struct {
-		component string
-		matches   int
-		reason    string
-	}{
-		"compiled": {"classic find", 101, "The brace expansion loop admits one extra alternative before truncating."},
-		"example":  {"classic find", 101, "The brace expansion loop admits one extra alternative before truncating."},
-	}
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		settings := cfg.Carbonserver
 		if settings.ScanFrequency.Value() < time.Hour/12 || settings.MaxGlobs <= 0 {
@@ -111,15 +103,8 @@ func TestPerfCarbonserverScanAndGlobLimits(t *testing.T) {
 		if matches == 0 {
 			t.Fatal("brace-expansion fixture matched no files")
 		}
-		environment := filepath.Base(t.Name())
-		exception, listed := exceptions[environment]
-		switch {
-		case matches <= budget && listed:
-			t.Errorf("%s/%s now matches %d alternatives within the %d-alternative budget; remove its exception", exception.component, environment, matches, budget)
-		case matches > budget && (!listed || matches != exception.matches):
-			t.Errorf("classic find/%s matched %d brace alternatives, want at most %d or the documented %d", environment, matches, budget, exception.matches)
-		case listed:
-			t.Logf("%s/%s matched %d brace alternatives: %s", exception.component, environment, matches, exception.reason)
+		if matches > budget {
+			t.Errorf("classic find/%s matched %d brace alternatives, want at most %d", filepath.Base(t.Name()), matches, budget)
 		}
 	})
 }
