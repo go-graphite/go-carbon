@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -86,6 +88,7 @@ func (b *syncLiveBackend) Policies(ctx context.Context, store string, names []st
 	for _, name := range names {
 		if _, ok := known[name]; ok {
 			present = append(present, name)
+			delete(known, name)
 		}
 	}
 	limit := 128
@@ -96,43 +99,90 @@ func (b *syncLiveBackend) Policies(ctx context.Context, store string, names []st
 	}
 	for cursor := 0; cursor < len(present); cursor += limit {
 		subset := present[cursor:min(cursor+limit, len(present))]
-		body, e := (&protov3.MultiGlobRequest{Metrics: subset}).MarshalVT()
-		if e != nil {
-			return nil, e
+		missing, err := b.readPolicies(ctx, store, base, subset, out)
+		if err != nil {
+			return nil, err
 		}
-		var data []byte
-		e = b.wait(ctx, "ready policy", store, func() error { var e error; data, e = b.postInfo(ctx, base, body); return e })
-		if e != nil {
-			return nil, e
+		if len(missing) == 0 {
+			continue
 		}
-		var response protov3.MultiMetricsInfoResponse
-		if e = response.UnmarshalVT(data); e != nil {
-			return nil, e
+		// Expiration can remove a name after Info observed it. Retry only
+		// omissions that are still present on this store.
+		known, err := b.Info(ctx, store, missing)
+		if err != nil {
+			return nil, err
 		}
-		if len(response.Metrics) != len(subset) {
-			return nil, fmt.Errorf("incomplete policy response from %s", store)
+		missing = slices.DeleteFunc(missing, func(name string) bool {
+			_, present := known[name]
+			return !present
+		})
+		if len(missing) == 0 {
+			continue
 		}
-		expected := map[string]bool{}
-		for _, name := range subset {
-			expected[name] = true
+		missing, err = b.readPolicies(ctx, store, base, missing, out)
+		if err != nil {
+			return nil, err
 		}
-		for _, m := range response.Metrics {
-			if !expected[m.Name] {
-				return nil, fmt.Errorf("unexpected policy name %s", m.Name)
-			}
-			delete(expected, m.Name)
-			p := readyPolicy{Aggregation: m.ConsolidationFunc, XFilesFactor: m.XFilesFactor}
-			if p.Aggregation == "" || math.IsNaN(float64(p.XFilesFactor)) || p.XFilesFactor < 0 || p.XFilesFactor > 1 {
-				return nil, fmt.Errorf("invalid policy for %s", m.Name)
-			}
-			for _, r := range m.Retentions {
-				p.Archives = append(p.Archives, syncArchive{r.SecondsPerPoint, r.NumberOfPoints})
-			}
-			out[m.Name] = p
+		if len(missing) > 0 {
+			return nil, fmt.Errorf("incomplete policy response from %s: missing %q", store, missing[:min(3, len(missing))])
 		}
 	}
 	return out, nil
 }
+
+func (b *syncLiveBackend) readPolicies(ctx context.Context, store, base string, names []string, out map[string]readyPolicy) ([]string, error) {
+	body, err := (&protov3.MultiGlobRequest{Metrics: names}).MarshalVT()
+	if err != nil {
+		return nil, err
+	}
+	var data []byte
+	err = b.wait(ctx, "ready policy", store, func() error {
+		var err error
+		data, err = b.postInfo(ctx, base, body)
+		return err
+	})
+	var httpErr *syncHTTPError
+	if errors.As(err, &httpErr) && httpErr.status == http.StatusNotFound {
+		// Older servers return a batch 404 when any requested name is absent.
+		return slices.Clone(names), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var response protov3.MultiMetricsInfoResponse
+	if err := response.UnmarshalVT(data); err != nil {
+		return nil, err
+	}
+	expected := make(map[string]bool, len(names))
+	for _, name := range names {
+		expected[name] = true
+	}
+	for _, m := range response.Metrics {
+		if !expected[m.Name] {
+			return nil, fmt.Errorf("unexpected policy name %s", m.Name)
+		}
+		delete(expected, m.Name)
+		p := readyPolicy{Aggregation: m.ConsolidationFunc, XFilesFactor: m.XFilesFactor}
+		if p.Aggregation == "" || math.IsNaN(float64(p.XFilesFactor)) || p.XFilesFactor < 0 || p.XFilesFactor > 1 {
+			return nil, fmt.Errorf("invalid policy for %s", m.Name)
+		}
+		for _, r := range m.Retentions {
+			p.Archives = append(p.Archives, syncArchive{r.SecondsPerPoint, r.NumberOfPoints})
+		}
+		out[m.Name] = p
+	}
+	var missing []string
+	if len(expected) > 0 {
+		missing = make([]string, 0, len(expected))
+		for _, name := range names {
+			if expected[name] {
+				missing = append(missing, name)
+			}
+		}
+	}
+	return missing, nil
+}
+
 func (b *syncLiveBackend) Readback(ctx context.Context, base, name string, from, until int64) (out syncSeries, err error) {
 	err = b.wait(ctx, "ready readback", base, func() error {
 		var e error

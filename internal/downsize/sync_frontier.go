@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -168,16 +169,20 @@ func (s *syncer) proofStampsVersion(ctx context.Context, names []string, donorOu
 	if len(donorOut) > 0 {
 		donors = donorOut[0]
 	}
-	return s.proofStampsMetadata(ctx, names, donors, nil)
+	return s.proofStampsMetadata(ctx, names, donors, nil, nil)
 }
 
-func (s *syncer) proofStampsMetadata(ctx context.Context, names []string, donorOut *[]syncProof, targetInfo *map[string][]syncArchive) ([]syncProof, bool, error) {
+func (s *syncer) proofStampsMetadata(ctx context.Context, names []string, donorOut *[]syncProof, targetInfo *map[string][]syncArchive, absenceOut *[][]bool) ([]syncProof, bool, error) {
 	stores := append([]string{s.o.to}, s.o.from...)
 	tokens := make([][]string, len(stores))
 	errs := make([]error, len(stores))
 	infos := make([]map[string][]syncArchive, len(stores))
 	infoErrs := make([]error, len(stores))
 	bounded := make([]bool, len(stores))
+	var absence [][]bool
+	if absenceOut != nil {
+		absence = make([][]bool, len(stores))
+	}
 	var wg sync.WaitGroup
 	for i, store := range stores {
 		if _, ok := s.b.(syncWindowPresenceBackend); ok {
@@ -186,6 +191,9 @@ func (s *syncer) proofStampsMetadata(ctx context.Context, names []string, donorO
 				defer wg.Done()
 				var absent []bool
 				tokens[i], bounded[i], errs[i] = s.windowProofsVersion(ctx, store, names, &absent)
+				if absence != nil {
+					absence[i] = absent
+				}
 				if errs[i] != nil && !errors.Is(errs[i], errSyncNoProof) {
 					return
 				}
@@ -281,6 +289,9 @@ func (s *syncer) proofStampsMetadata(ctx context.Context, names []string, donorO
 	if targetInfo != nil {
 		*targetInfo = infos[0]
 	}
+	if absenceOut != nil {
+		*absenceOut = absence
+	}
 	v2 := true
 	for _, b := range bounded {
 		v2 = v2 && b
@@ -320,7 +331,7 @@ func observationProof(names []string, ids []int64, stamps []syncProof) string {
 func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []string, ids []int64, prior syncRow) (syncRow, error) {
 	var donorBefore []syncProof
 	var targetInfo map[string][]syncArchive
-	before, v2, err := s.proofStampsMetadata(ctx, names, &donorBefore, &targetInfo)
+	before, v2, err := s.proofStampsMetadata(ctx, names, &donorBefore, &targetInfo, nil)
 	if !v2 {
 		donorBefore = nil
 	}
@@ -429,7 +440,8 @@ func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []str
 			return row, err
 		}
 		row.MutationObserved = true
-		after, afterV2, err := s.proofStampsVersion(ctx, selected)
+		var absence [][]bool
+		after, afterV2, err := s.proofStampsMetadata(ctx, selected, nil, nil, &absence)
 		if err != nil {
 			return row, err
 		}
@@ -459,10 +471,18 @@ func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []str
 			dirty[n] = true
 			excluded[n] = true
 		}
+		var expired []string
 		for j, i := range positions {
 			stamp := syncProof{}
 			if before[i] != (syncProof{}) && before[i] != after[j] {
-				row.Skipped = append(row.Skipped, syncSkip{names[i], "store changed during verification"})
+				allAbsent := after[j] != (syncProof{}) && !slices.ContainsFunc(absence, func(missing []bool) bool {
+					return len(missing) != len(selected) || !missing[j]
+				})
+				if allAbsent {
+					expired = append(expired, names[i])
+				} else {
+					row.Skipped = append(row.Skipped, syncSkip{names[i], "store changed during verification"})
+				}
 				dirty[names[i]] = true
 				excluded[names[i]] = true
 			}
@@ -490,6 +510,22 @@ func (s *syncer) verifyFrontierBatch(ctx context.Context, round int, names []str
 				copy(block[(ids[i]-ids[0])*32:], record[:])
 			} else if _, err = s.frontier.file.WriteAt(record[:], ids[i]*32); err != nil {
 				return row, err
+			}
+		}
+		if len(expired) > 0 {
+			// A later all-store absence supersedes observations from the
+			// verification read. The changed fence remains unsealed.
+			expiredNames := make(map[string]bool, len(expired))
+			for _, n := range expired {
+				expiredNames[n] = true
+			}
+			row.Holes = slices.DeleteFunc(row.Holes, func(h syncHole) bool { return expiredNames[h.Name] })
+			row.Skipped = slices.DeleteFunc(row.Skipped, func(k syncSkip) bool { return expiredNames[k.Name] })
+			row.Unindexed = slices.DeleteFunc(row.Unindexed, func(n string) bool { return expiredNames[n] })
+			row.Short = slices.DeleteFunc(row.Short, func(n string) bool { return expiredNames[n] })
+			row.Resolved = slices.DeleteFunc(row.Resolved, func(k syncSkip) bool { return expiredNames[k.Name] })
+			for _, n := range expired {
+				row.Resolved = append(row.Resolved, syncSkip{n, "absent_all_sources"})
 			}
 		}
 		if block != nil {
