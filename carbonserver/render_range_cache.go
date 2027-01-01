@@ -35,15 +35,27 @@ type renderRangeEntry struct {
 	retryAfter int64 // revision-changing series bypass admission briefly
 }
 
-// SetQueryRangeCache configures the optional per-series historical-prefix cache.
-// Reconfiguration drops the old namespace; in-flight readers may finish using it.
-func (listener *CarbonserverListener) SetQueryRangeCache(enabled bool, sizeMB int, mutable time.Duration) error {
+// ValidateQueryRangeCache validates query range cache configuration without
+// mutating listener state.
+func ValidateQueryRangeCache(enabled bool, sizeMB int, mutable time.Duration) error {
 	if !enabled {
-		listener.queryRangeCache.Store(nil)
 		return nil
 	}
 	if sizeMB <= 0 || int64(sizeMB) > math.MaxInt64/(1<<20) || mutable < time.Second {
 		return fmt.Errorf("query range cache requires a positive size and mutable window >= 1s")
+	}
+	return nil
+}
+
+// SetQueryRangeCache configures the optional per-series historical-prefix cache.
+// Reconfiguration drops the old namespace; in-flight readers may finish using it.
+func (listener *CarbonserverListener) SetQueryRangeCache(enabled bool, sizeMB int, mutable time.Duration) error {
+	if err := ValidateQueryRangeCache(enabled, sizeMB, mutable); err != nil {
+		return err
+	}
+	if !enabled {
+		listener.queryRangeCache.Store(nil)
+		return nil
 	}
 	listener.queryRangeCache.Store(&renderRangeCache{
 		entries: make(map[string]*list.Element), limit: int64(sizeMB) * (1 << 20), mutable: mutable, now: time.Now,

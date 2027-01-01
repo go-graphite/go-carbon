@@ -264,14 +264,25 @@ func (app *App) configure() error {
 		app.quotaReloader.mu.Lock()
 		defer app.quotaReloader.mu.Unlock()
 	}
+	var nextQuotas []*carbonserver.Quota
+	var updateQueryRangeCache bool
 	if app.Carbonserver != nil {
 		if cfg.Carbonserver.QuotaUsageReportFrequency.Value() != app.Config.Carbonserver.QuotaUsageReportFrequency.Value() {
 			return errors.New("changing quota-usage-report-frequency requires a restart")
 		}
-		if err := app.Carbonserver.ReloadQuotas(cfg.getCarbonserverQuotas(cfg.Carbonserver.QuotaUsageReportFrequency.Value())); err != nil {
+		nextQuotas = cfg.getCarbonserverQuotas(cfg.Carbonserver.QuotaUsageReportFrequency.Value())
+		if err := app.Carbonserver.ValidateQuotas(nextQuotas); err != nil {
 			return err
 		}
-		app.quotaEstimateConfig.Store(cfg)
+		before, after := app.Config.Carbonserver, cfg.Carbonserver
+		updateQueryRangeCache = before.QueryRangeCacheEnabled != after.QueryRangeCacheEnabled ||
+			before.QueryRangeCacheSizeMB != after.QueryRangeCacheSizeMB ||
+			before.QueryRangeCacheMutable.Value() != after.QueryRangeCacheMutable.Value()
+		if updateQueryRangeCache {
+			if err := carbonserver.ValidateQueryRangeCache(after.QueryRangeCacheEnabled, after.QueryRangeCacheSizeMB, after.QueryRangeCacheMutable.Value()); err != nil {
+				return err
+			}
+		}
 	}
 	if app.MetricStore != nil {
 		if err := app.MetricStore.ConfigureColdPack(coldPackOptions(cfg)); err != nil {
@@ -279,12 +290,14 @@ func (app *App) configure() error {
 		}
 	}
 	if app.Carbonserver != nil {
-		before, after := app.Config.Carbonserver, cfg.Carbonserver
+		if err := app.Carbonserver.ReloadQuotas(nextQuotas); err != nil {
+			return err
+		}
+		app.quotaEstimateConfig.Store(cfg)
+		after := cfg.Carbonserver
 		// Preserve warmed prefixes on unrelated reloads. In-flight requests may
 		// finish in the old namespace when the policy changes.
-		if before.QueryRangeCacheEnabled != after.QueryRangeCacheEnabled ||
-			before.QueryRangeCacheSizeMB != after.QueryRangeCacheSizeMB ||
-			before.QueryRangeCacheMutable.Value() != after.QueryRangeCacheMutable.Value() {
+		if updateQueryRangeCache {
 			if err := app.Carbonserver.SetQueryRangeCache(after.QueryRangeCacheEnabled, after.QueryRangeCacheSizeMB, after.QueryRangeCacheMutable.Value()); err != nil {
 				return err
 			}

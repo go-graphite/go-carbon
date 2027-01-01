@@ -15,7 +15,9 @@ func (listener *CarbonserverListener) getQuotas() []*Quota {
 // ReloadQuotas schedules new rules on the index updater, which owns trie
 // mutation. Queries and receivers keep using the live index throughout reload.
 // Quota support must already be enabled at startup, including its size estimator.
-func (listener *CarbonserverListener) ReloadQuotas(quotas []*Quota) error {
+// ValidateQuotas verifies that quotas can be applied to the listener without
+// mutating any live state.
+func (listener *CarbonserverListener) ValidateQuotas(quotas []*Quota) error {
 	if !listener.isQuotaEnabled() {
 		if len(quotas) == 0 {
 			return nil
@@ -35,6 +37,16 @@ func (listener *CarbonserverListener) ReloadQuotas(quotas []*Quota) error {
 				return fmt.Errorf("invalid quota pattern %q: %w", quota.Pattern, err)
 			}
 		}
+	}
+	return nil
+}
+
+func (listener *CarbonserverListener) ReloadQuotas(quotas []*Quota) error {
+	if err := listener.ValidateQuotas(quotas); err != nil {
+		return err
+	}
+	if !listener.isQuotaEnabled() {
+		return nil
 	}
 	// Keep an enabled, empty snapshot when every rule is removed. A nil snapshot
 	// means quota support was never initialized and skips refresh work entirely.
