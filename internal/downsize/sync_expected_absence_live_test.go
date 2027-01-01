@@ -24,15 +24,24 @@ type expiryStores struct {
 	peak    atomic.Int64
 	overlap atomic.Int64 // requests that started while another donor was busy
 	busy    []atomic.Int64
+	// meet makes each donor's first request wait up to 5s for the other
+	// donors' first requests, so a concurrent ask shows as overlap however late
+	// the scheduler starts it. A waiting request holds one stream slot, so it
+	// needs a budget of at least one slot per donor.
+	meet    bool
+	first   []atomic.Bool
+	started []chan struct{}
 }
 
 func newExpiryStores(t testing.TB, donors int, now time.Time, delay time.Duration) *expiryStores {
-	s := &expiryStores{busy: make([]atomic.Int64, donors)}
+	s := &expiryStores{busy: make([]atomic.Int64, donors), first: make([]atomic.Bool, donors), started: make([]chan struct{}, donors)}
+	for i := range s.started {
+		s.started[i] = make(chan struct{})
+	}
 	ttl := int64(4 * 86400)
 	serve := func(donor int) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			n := s.active.Add(1)
-			defer s.active.Add(-1)
 			for old := s.peak.Load(); n > old; old = s.peak.Load() {
 				if s.peak.CompareAndSwap(old, n) {
 					break
@@ -40,12 +49,25 @@ func newExpiryStores(t testing.TB, donors int, now time.Time, delay time.Duratio
 			}
 			if donor >= 0 {
 				s.busy[donor].Add(1)
-				defer s.busy[donor].Add(-1)
 				for i := range s.busy {
 					if i != donor && s.busy[i].Load() > 0 {
 						s.overlap.Add(1)
 						break
 					}
+				}
+				if s.first[donor].CompareAndSwap(false, true) {
+					close(s.started[donor])
+					if s.meet {
+						s.waitOthers(donor)
+					}
+				}
+			}
+			// The client frees its stream slot once it has decoded the reply,
+			// which can be before this handler returns, so stop counting first.
+			leave := func() {
+				s.active.Add(-1)
+				if donor >= 0 {
+					s.busy[donor].Add(-1)
 				}
 			}
 			s.calls.Add(1)
@@ -54,6 +76,7 @@ func newExpiryStores(t testing.TB, donors int, now time.Time, delay time.Duratio
 				ReceiptsOnly bool
 			}
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Names) > 128 {
+				leave()
 				http.Error(w, "bad request", 400)
 				return
 			}
@@ -66,6 +89,7 @@ func newExpiryStores(t testing.TB, donors int, now time.Time, delay time.Duratio
 					out[name] = buckyd.ExpirationEvidence{Latest: now.Unix() - 6*86400}
 				}
 			}
+			leave()
 			_ = json.NewEncoder(w).Encode(out)
 		}
 	}
@@ -77,6 +101,20 @@ func newExpiryStores(t testing.TB, donors int, now time.Time, delay time.Duratio
 		s.donors = append(s.donors, d)
 	}
 	return s
+}
+
+func (s *expiryStores) waitOthers(donor int) {
+	timeout := time.After(5 * time.Second)
+	for i, started := range s.started {
+		if i == donor {
+			continue
+		}
+		select {
+		case <-started:
+		case <-timeout:
+			return
+		}
+	}
 }
 
 func (s *expiryStores) options(now time.Time) syncOptions {
@@ -92,6 +130,7 @@ func TestExpectedAbsentDonorsShareStreamBudget(t *testing.T) {
 	t.Parallel()
 	now := time.Unix(syncTestNow, 0)
 	stores := newExpiryStores(t, 2, now, 5*time.Millisecond)
+	stores.meet = true
 	b := newSyncLiveBackend(syncLiveOptions{copyStreams: 8})
 	names := copyNames("expired.", 128*16)
 	got, err := expectedAbsent(context.Background(), b, stores.options(now), names)
