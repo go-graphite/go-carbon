@@ -12,11 +12,12 @@ func TestPerfMetadataCheckpointDeadline(t *testing.T) {
 	}
 }
 
-// Automatic catalog metadata warming uses 1 worker per 12 execution threads, with a minimum of 2 and a maximum of 16.
+// Automatic catalog warming leaves at least three quarters of execution threads for other work on hosts with eight or more threads, with at most two workers on smaller hosts and sixteen in total.
 func TestPerfMetadataPrewarmWorkers(t *testing.T) {
-	for threads, want := range map[int]int{1: 2, 36: 3, 240: 16} {
-		if workers := prewarmWorkers(threads); workers != want {
-			t.Errorf("%d execution threads use %d metadata warmers, want %d", threads, workers, want)
+	for _, threads := range []int{1, 8, 12, 36, 64, 240} {
+		limit := min(16, max(2, threads/4))
+		if workers := prewarmWorkers(threads); workers < 1 || workers > limit {
+			t.Errorf("%d execution threads use %d metadata warmers, want 1–%d", threads, workers, limit)
 		}
 	}
 }

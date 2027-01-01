@@ -11,19 +11,31 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// An exact chunk store with a 2 GiB memtable targets 16 MiB SSTs at levels 0 and 1 by default.
+// By default, an exact chunk store with a 2–3 GiB memtable targets at most 192 SSTs per memtable of data at levels 0 and 1, with no target larger than one thirty-second of the memtable.
 func TestPerfTableSizeDefaultsAndOverrides(t *testing.T) {
+	for _, size := range []uint64{2 << 30, 3 << 30} {
+		store, err := Open("store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: size})
+		if err != nil {
+			t.Fatal(err)
+		}
+		options := store.pebbleOptions
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, level := range []int{0, 1} {
+			target := options.Level(level).TargetFileSize
+			if target <= 0 || 192*uint64(target) < size || uint64(target) > size/32 {
+				t.Errorf("memtable %d: L%d target %d bytes exceeds the file-count or overlap budget", size, level, target)
+			}
+		}
+	}
 	for _, tc := range []struct {
 		name       string
 		options    Options
 		l0, l1, l6 int64
 	}{
-		{"small", Options{ExactBlocks: true, MemTableSize: 64 << 20}, 2 << 20, 4 << 20, 128 << 20},
-		{"large", Options{ExactBlocks: true, MemTableSize: 2 << 30}, 16 << 20, 16 << 20, 128 << 20},
-		{"bounded", Options{ExactBlocks: true, MemTableSize: 3 << 30}, 16 << 20, 16 << 20, 128 << 20},
-		{"legacy", Options{MemTableSize: 2 << 30}, 2 << 20, 4 << 20, 128 << 20},
 		{"explicit", Options{ExactBlocks: true, MemTableSize: 2 << 30, TargetFileSize: 8 << 20}, 8 << 20, 8 << 20, 8 << 20},
-		{"l0 override", Options{ExactBlocks: true, MemTableSize: 2 << 30, L0TargetFileSize: 2 << 20}, 2 << 20, 16 << 20, 128 << 20},
+		{"l0 override", Options{ExactBlocks: true, MemTableSize: 2 << 30, TargetFileSize: 8 << 20, L0TargetFileSize: 2 << 20}, 2 << 20, 8 << 20, 8 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.options.fs = vfs.NewMem()

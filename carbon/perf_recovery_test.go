@@ -225,12 +225,20 @@ func TestPerfStartupCapacityConversion(t *testing.T) {
 	}
 }
 
-// Startup capture uses at most 64 shards, 4 MiB per reader and 2 MiB per appender, and budgets one quarter each of available memory and free disk.
+// Startup capture leaves at least two thirds of available memory outside recovery and per-shard buffers, at least three quarters of free disk outside its spool, and bounds append and replay fanout to 64 partitions.
 func TestPerfStartupCaptureCapacity(t *testing.T) {
-	const memory, disk = 64 << 30, 128 << 30
-	policy := chooseStartupPolicy(128, memory, disk)
-	if policy.shards != 64 || policy.readBuffer != 4<<20 || policy.writeBuffer != 2<<20 || policy.recoveryBytes != memory/4 || policy.spoolBytes != disk/4 {
-		t.Fatalf("unexpected capture capacity: %+v", policy)
+	for _, host := range []struct {
+		threads      int
+		memory, disk int64
+	}{{4, 256 << 20, 4 << 30}, {32, 8 << 30, 64 << 30}, {128, 64 << 30, 128 << 30}} {
+		policy := chooseStartupPolicy(host.threads, host.memory, host.disk)
+		buffers := int64(policy.shards) * (int64(policy.readBuffer) + int64(policy.writeBuffer))
+		if buffers <= 0 || policy.recoveryBytes <= 0 || buffers+policy.recoveryBytes > host.memory/3 || policy.spoolBytes <= 0 || policy.spoolBytes > host.disk/4 {
+			t.Fatalf("%d threads: capture budgets %d recovery bytes plus %d buffer bytes of %d RAM and %d spool bytes of %d free disk", host.threads, policy.recoveryBytes, buffers, host.memory, policy.spoolBytes, host.disk)
+		}
+		if policy.shards > 64 {
+			t.Fatalf("%d threads: append and replay fan out to %d partitions, want at most 64", host.threads, policy.shards)
+		}
 	}
 }
 

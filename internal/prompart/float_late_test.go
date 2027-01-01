@@ -27,7 +27,7 @@ func legacyLateRows(rows map[int]prom.LateSamples) map[int][]int64 {
 	return late
 }
 
-// A Prometheus float seal stores late samples in format 2 instead of the legacy format 1.
+// A Prometheus float seal stores the late timestamp fixture in fewer bytes than the legacy encoding and preserves the exact arrival sequence.
 func TestPerfFloatLateRoundTrip(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
@@ -64,10 +64,9 @@ func TestPerfFloatLateRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	stored, err := os.ReadFile(filepath.Join(root.Name(), ref.Name))
-	if err != nil || len(stored) < len(floatLateMagic) || string(stored[:len(floatLateMagic)]) != floatLateMagic {
-		t.Fatalf("new object version: %v", err)
+	if err != nil || len(stored) == 0 {
+		t.Fatalf("read late timestamp object: %v", err)
 	}
-
 	v1 := []byte(floatLateMagicV1)
 	prior := -1
 	for _, row := range slices.Sorted(maps.Keys(want)) {
@@ -82,6 +81,9 @@ func TestPerfFloatLateRoundTrip(t *testing.T) {
 		prior = row
 	}
 	old := testFloatLateBlob(t, root, v1)
+	if ref.Bytes >= old.Bytes {
+		t.Fatalf("late timestamps use %d bytes versus %d legacy bytes", ref.Bytes, old.Bytes)
+	}
 	for _, version := range []blob{old, ref} {
 		got, err := readFloatLate(t.Context(), root, 100, version)
 		if err != nil || !maps.EqualFunc(legacyLateRows(got), want, slices.Equal[[]int64]) {

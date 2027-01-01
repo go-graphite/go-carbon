@@ -2,6 +2,7 @@ package tcp
 
 import (
 	"bytes"
+	"encoding/binary"
 	"testing"
 
 	"github.com/go-graphite/go-carbon/points"
@@ -105,18 +106,60 @@ func TestPerfCaptureAcknowledgementReuse(t *testing.T) {
 	}
 }
 
-// The framed receiver defaults to a maximum message size of 64 MiB.
+// A framed TCP message declaring more than 64 MiB is rejected before the receiver reads its body.
 func TestPerfFramedMessageBound(t *testing.T) {
-	if options := NewFramingOptions(); options.MaxMessageSize != 64<<20 {
-		t.Fatalf("default framed message limit: %d bytes", options.MaxMessageSize)
+	const budget = 64 << 20
+	options := NewFramingOptions()
+	if options.MaxMessageSize == 0 || options.MaxMessageSize > budget {
+		t.Fatalf("framed TCP admits %d bytes, want a positive limit within 64 MiB", options.MaxMessageSize)
+	}
+	calls := 0
+	receiver := &TCP{logger: zap.NewNop(), maxMessageSize: options.MaxMessageSize,
+		frameParser: func([]byte) ([]*points.Points, error) { calls++; return nil, nil }}
+	receiver.Start()
+	defer receiver.Stop()
+	for _, size := range []uint32{1, budget + 1} {
+		connection := &benchmarkReadConn{}
+		connection.Reader.Reset(append(binary.BigEndian.AppendUint32(nil, size), 'x'))
+		receiver.handleFraming(connection)
+		if size > budget && connection.Reader.Len() != 1 {
+			t.Fatal("oversized message body was read")
+		}
+	}
+	if calls != 1 {
+		t.Fatalf("parsed %d messages, want only the small one", calls)
 	}
 }
 
-// A stream receiver defaults to an 8 MiB frame, a 64 MiB per-connection dictionary and a 3 GiB aggregate dictionary budget.
+// TCP stream intake budgets at most 8 MiB of payload and 64 MiB of dictionary per connection, and stops admitting dictionaries at 3 GiB in aggregate.
 func TestPerfStreamReceiverLimits(t *testing.T) {
 	options := NewOptions()
-	if options.StreamMaxFrameSize != 8<<20 || options.StreamDictionaryBytes != 64<<20 || options.StreamDictionaryTotalBytes != 3<<30 {
-		t.Fatalf("unexpected stream limits: frame=%d dictionary=%d total=%d", options.StreamMaxFrameSize, options.StreamDictionaryBytes, options.StreamDictionaryTotalBytes)
+	receiver := &TCP{}
+	if err := receiver.configureStream(options); err != nil {
+		t.Fatal(err)
+	}
+	frame, dictionary := receiver.streamOptions.MaxFrameSize, receiver.streamOptions.DictionaryBytes
+	if frame == 0 {
+		frame = codec.DefaultMaxFrameSize
+	}
+	if dictionary == 0 {
+		dictionary = codec.DefaultDictionaryBytes
+	}
+	total := receiver.streamDictionaryBudget
+	if frame <= 0 || frame > 8<<20 || dictionary <= 0 || dictionary > 64<<20 || total > 3<<30 {
+		t.Fatalf("stream byte budgets: frame=%d dictionary=%d aggregate=%d", frame, dictionary, total)
+	}
+	wire := streamWire(t, 0)
+	for _, free := range []int64{int64(dictionary), int64(dictionary) - 1} {
+		points, stats, _ := runStream(t, wire, func(receiver *TCP) {
+			if err := receiver.configureStream(options); err != nil {
+				t.Fatal(err)
+			}
+			receiver.streamDictionaryReserved.Store(total - free)
+		})
+		if admitted := free >= int64(dictionary); (len(points) > 0) != admitted || (stats["streamDecodeErrors"] == 0) != admitted {
+			t.Fatalf("stream budget with %d bytes free for a %d-byte reservation: %d point batches, %v stats", free, dictionary, len(points), stats)
+		}
 	}
 }
 

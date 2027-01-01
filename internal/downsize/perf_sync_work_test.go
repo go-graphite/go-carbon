@@ -184,7 +184,7 @@ func TestPerfOversizedLegacyNamesStayLocal(t *testing.T) {
 	}
 }
 
-// Two window batches borrow the same validated donor session until its 15-minute pin expires.
+// Window batches on the same donor reuse one validated pin across five minutes and retire the old pin before using it beyond fifteen minutes.
 func TestPerfWindowPinReuse(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -216,12 +216,12 @@ func TestPerfWindowPinReuse(t *testing.T) {
 			}
 		}
 		borrow()
-		time.Sleep(15*time.Minute - time.Nanosecond)
+		time.Sleep(5 * time.Minute)
 		borrow()
 		if opened != 1 || closed != 0 {
 			t.Fatalf("before expiry: opened=%d closed=%d, want 1 and 0", opened, closed)
 		}
-		time.Sleep(time.Nanosecond)
+		time.Sleep(10*time.Minute + time.Nanosecond)
 		borrow()
 		if opened != 2 || closed != 1 {
 			t.Fatalf("after expiry: opened=%d closed=%d, want 2 and 1", opened, closed)

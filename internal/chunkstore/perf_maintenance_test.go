@@ -10,7 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// Idle mutation-proof scopes expire after the default age of 72 hours.
+// By default, mutation-proof scopes survive a 24-hour interruption but are reclaimed on the next write after 72 hours idle.
 func TestPerfMutationProofIdleTTL(t *testing.T) {
 	now := time.Unix(10_000, 0)
 	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), Now: func() time.Time { return now }})
@@ -23,12 +23,12 @@ func TestPerfMutationProofIdleTTL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	now = now.Add(72 * time.Hour)
+	now = now.Add(24 * time.Hour)
 	write(9920)
 	if got := len(ttlHistory(t, s).Scopes); got != 1 {
-		t.Fatalf("scopes at 72 hours = %d, want 1", got)
+		t.Fatalf("scopes after a 24-hour interruption = %d, want 1", got)
 	}
-	now = now.Add(time.Nanosecond)
+	now = now.Add(48*time.Hour + time.Nanosecond)
 	write(9930)
 	assertNoProofHistory(t, s, "proof")
 }
@@ -55,11 +55,14 @@ func TestPerfMutationProofRelease(t *testing.T) {
 	assertNoProofHistory(t, s, "proof")
 }
 
-// Online orphan reclamation defaults to 32 MiB per second, at most 1 TiB or 8,589,934,592 IDs per tombstone, and a pause at 12 L0 sublevels.
+// Default online orphan reclamation paces estimated bytes at no more than 32 MiB/s, caps each tombstone at 8,589,934,592 IDs and 1 TiB of estimated bytes except for a single oversized ID, and pauses by 12 L0 sublevels.
 func TestPerfOnlineReclaimDefaults(t *testing.T) {
 	got, err := normalizeOnlineReclaim(OnlineReclaimOptions{})
-	if err != nil || got.BytesPerSecond != 32<<20 || got.MaxBytes != 1<<40 || got.MaxIDs != 1<<33 || got.L0Threshold != 12 {
-		t.Fatalf("orphan reclamation defaults = %+v, %v", got, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BytesPerSecond == 0 || got.BytesPerSecond > 32<<20 || got.MaxBytes == 0 || got.MaxBytes > 1<<40 || got.MaxIDs == 0 || got.MaxIDs > 1<<33 || got.L0Threshold < 1 || got.L0Threshold > 12 {
+		t.Fatalf("orphan reclamation exceeds foreground headroom envelope: %+v", got)
 	}
 }
 

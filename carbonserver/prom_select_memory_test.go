@@ -213,7 +213,7 @@ func writeSelectMemoryBlock(t *testing.T, bucket, id string, seriesCount int, of
 	selectMust(t, cw.Close())
 }
 
-// A stalled Prometheus history Select retains 64 KiB of its shared memory budget until the response write finishes.
+// A stalled Prometheus history Select keeps its staged response charged against the shared budget until the write finishes, and competing requests cannot overcommit the budget.
 func TestPerfPromSelectMemoryHoldsBudgetThroughWrite(t *testing.T) {
 	block, _, _ := newSelectFixtureBlock(t)
 	history, err := prompart.OpenHistoryReader(t.Context(), map[string]string{selectFixtureTenant: filepath.Dir(block)})
@@ -248,8 +248,9 @@ func TestPerfPromSelectMemoryHoldsBudgetThroughWrite(t *testing.T) {
 			mux.ServeHTTP(canceled, windowSelectRequest(ctx, req, nil))
 		}()
 		synctest.Wait()
-		if s := budget.Stats(); s.Reserved != selectBatchBytes || s.Waiting != s.Limit/2 {
-			t.Errorf("while first write is stalled: %+v", s)
+		stalled := budget.Stats()
+		if stalled.Peak > stalled.Limit || stalled.Overflow != 0 || stalled.Waiting == 0 || stalled.Reserved+stalled.Waiting <= stalled.Limit {
+			t.Errorf("while first write is stalled: %+v", stalled)
 		}
 		cancel()
 		<-cancelDone
@@ -264,6 +265,9 @@ func TestPerfPromSelectMemoryHoldsBudgetThroughWrite(t *testing.T) {
 		}
 		close(writer.resume)
 		<-done
+		if sent := writer.Body.Len(); sent == 0 || stalled.Reserved < int64(sent) {
+			t.Errorf("stalled Select sent %d bytes after holding %d reserved bytes", sent, stalled.Reserved)
+		}
 		if s := budget.Stats(); s.Reserved != 0 || s.Waiting != 0 {
 			t.Fatalf("reservation leak: %+v", s)
 		}

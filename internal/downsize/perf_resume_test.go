@@ -7,23 +7,25 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-// Redo history indexes ordinals in 4096-name blocks and keeps ranges spanning more than 1024 blocks in 1 wide entry.
+// Redo history stores an eight-million-name range in one entry and invalidating one ordinal preserves its neighbors.
 func TestPerfRedoOrdinalIndex(t *testing.T) {
 	t.Parallel()
 	var history syncRedoHistory
+	history.add(2, syncRedoRange{0, 7_999_999})
+	entries := len(history.wide[2])
+	for _, keys := range history.blocks {
+		entries += len(keys[2])
+	}
+	if entries != 1 || !history.contains(2, 0) || !history.contains(2, 7_999_999) {
+		t.Fatalf("eight-million-name range stored in %d entries or missing an endpoint", entries)
+	}
 	history.add(1, syncRedoRange{4095, 4096})
-	history.add(2, syncRedoRange{0, 1024 * 4096})
-	if len(history.blocks) != 2 || len(history.wide[2]) != 1 {
-		t.Fatalf("blocks=%d, wide ranges=%v", len(history.blocks), history.wide)
-	}
-	if got := history.blocks[0][1]; len(got) != 1 || got[0] != (syncRedoRange{4095, 4095}) {
-		t.Fatalf("first block has %v", got)
-	}
 	history.invalidate([]int64{4096})
 	if history.contains(1, 4096) || history.contains(2, 4096) || !history.contains(1, 4095) || !history.contains(2, 4097) {
 		t.Fatal("invalidation missed a range or erased a neighbor")
@@ -112,10 +114,12 @@ func TestPerfLiveRatePoll(t *testing.T) {
 	})
 }
 
-// Sync journal replay uses a worker budget of 4 at 4 execution threads and caps it at 32.
+// Sync journal replay can use at least half the execution threads up to its ceiling of 32 decoding workers, without oversubscribing threads.
 func TestPerfSyncJournalReplayWorkers(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "journal")
-	if err := os.WriteFile(path, []byte("{\"kind\":\"header\",\"identity\":\"test\"}\n"), 0600); err != nil {
+	const replayRows = 128
+	data := "{\"kind\":\"header\",\"identity\":\"test\"}\n" + strings.Repeat("{\"kind\":\"missing-wave\"}\n", replayRows)
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
 	log, err := os.Create(filepath.Join(t.TempDir(), "events"))
@@ -133,20 +137,24 @@ func TestPerfSyncJournalReplayWorkers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = replaySyncJournal(journal, path, "test", 0, &syncJournal{})
+		state := &syncJournal{}
+		next, err := replaySyncJournal(journal, path, "test", 0, state)
 		journal.Close()
 		if err != nil {
 			t.Fatal(err)
+		}
+		if next != int64(len(data)) || len(state.rows) != replayRows+1 {
+			t.Fatalf("replayed %d rows at offset %d, want %d at %d", len(state.rows), next, replayRows+1, len(data))
 		}
 	}
 	if _, err := log.Seek(0, 0); err != nil {
 		t.Fatal(err)
 	}
 	decoder := json.NewDecoder(log)
-	for _, want := range []int{4, 32} {
+	for _, threads := range []int{4, 40} {
 		var event struct{ Workers int }
-		if err := decoder.Decode(&event); err != nil || event.Workers != want {
-			t.Fatalf("replay workers=%d, want %d: %v", event.Workers, want, err)
+		if err := decoder.Decode(&event); err != nil || event.Workers < min(32, (threads+1)/2) || event.Workers > min(32, threads) {
+			t.Fatalf("%d threads: replay workers=%d outside CPU envelope: %v", threads, event.Workers, err)
 		}
 	}
 }

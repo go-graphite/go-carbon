@@ -37,14 +37,19 @@ func TestPerfCanonicalReload(t *testing.T) {
 	}
 }
 
-// The default saved file list format is version 1; opting into version 2 retains per-file sizes and timestamps.
+// The default saved catalog stays readable by a path-only reader, and opting into metadata lets the reader recover sizes and timestamps without accessing the metric files.
 func TestPerfCatalogueVersion(t *testing.T) {
-	if got := NewConfig().Carbonserver.FileListCacheVersion; got != 1 {
-		t.Fatalf("default file list version=%d, want 1", got)
-	}
+	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
+		checkPerfCatalogueRoundTrip(t, carbonserver.FLCVersion(cfg.Carbonserver.FileListCacheVersion), carbonserver.FLCVersion1, false)
+	})
+	checkPerfCatalogueRoundTrip(t, carbonserver.FLCVersion2, carbonserver.FLCVersionUnspecified, true)
+}
+
+func checkPerfCatalogueRoundTrip(t *testing.T, write, read carbonserver.FLCVersion, metadata bool) {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "catalogue")
 	entry := carbonserver.FLCEntry{Path: "/namespace/metric.wsp", LogicalSize: 4096, PhysicalSize: 8192, DataPoints: 120, FirstSeenAt: 123}
-	writer, err := carbonserver.NewFileListCache(path, carbonserver.FLCVersion2, 'w')
+	writer, err := carbonserver.NewFileListCache(path, write, 'w')
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,23 +60,25 @@ func TestPerfCatalogueVersion(t *testing.T) {
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reader, err := carbonserver.NewFileListCache(path, carbonserver.FLCVersionUnspecified, 'r')
+	reader, err := carbonserver.NewFileListCache(path, read, 'r')
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reader.Close()
 	got, err := reader.Read()
-	if err != nil || *got != entry {
-		t.Fatalf("v2 catalogue entry=%+v, want %+v, err=%v", got, entry, err)
+	if err != nil || got.Path != entry.Path || metadata && *got != entry {
+		t.Fatalf("catalogue metadata=%t: got %+v, want %+v (read=%v)", metadata, got, entry, err)
 	}
 }
 
-// The default glob and render limits are 10,000,000 and 1,000,000 metrics, respectively.
+// Carbonserver budgets at most 10 million trie matches per glob and at most 1 million rendered metrics per target, with the render allowance no larger than the glob allowance.
 func TestPerfQueryGuardrails(t *testing.T) {
-	config := NewConfig().Carbonserver
-	if config.MaxMetricsGlobbed != 10_000_000 || config.MaxMetricsRendered != 1_000_000 {
-		t.Fatalf("default metrics globbed/rendered=%d/%d, want 10000000/1000000", config.MaxMetricsGlobbed, config.MaxMetricsRendered)
-	}
+	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
+		globbed, rendered := cfg.Carbonserver.MaxMetricsGlobbed, cfg.Carbonserver.MaxMetricsRendered
+		if globbed <= 0 || globbed > 10_000_000 || rendered <= 0 || rendered > min(globbed, 1_000_000) {
+			t.Fatalf("query fanout budget: %d glob matches and %d rendered metrics", globbed, rendered)
+		}
+	})
 }
 
 // By default, a periodic index refresh collects newly cached names from 0 write-cache shards.

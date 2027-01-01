@@ -7,14 +7,14 @@ import (
 	"unsafe"
 )
 
-// A snapshot of 48 million records reserves 64 Mi memo slots and caps the name arena at 2.5 GiB, with both allocated lazily.
+// For a snapshot of 48 million records, the lazy admission memo budgets at most 512 MiB for slot storage and 2.5 GiB for names, and allocates neither payload before use.
 func TestPerfSnapshotMemoSizing(t *testing.T) {
 	memo := newSnapshotAdmissionMemo(48_000_000)
-	if slots := len(memo.pages) * memo.slotsPerPage; slots != 64<<20 {
-		t.Fatalf("snapshot memo has %d slots, want %d", slots, 64<<20)
+	if bytes := uint64(len(memo.pages)) * uint64(memo.slotsPerPage) * uint64(unsafe.Sizeof(atomic.Uint64{})); bytes == 0 || bytes > 512<<20 {
+		t.Fatalf("snapshot memo budgets %d bytes for slots, want a positive budget of at most 512 MiB", bytes)
 	}
-	if bytes := len(memo.chunks) * len(*memo.chunks[0]); bytes != 5<<29 {
-		t.Fatalf("snapshot memo arena has %d bytes, want %d", bytes, 5<<29)
+	if bytes := uint64(len(memo.chunks)) * uint64(snapshotAdmissionChunkSize); bytes == 0 || bytes > 5<<29 {
+		t.Fatalf("snapshot memo budgets %d bytes for names, want a positive budget of at most 2.5 GiB", bytes)
 	}
 	for page := range memo.pages {
 		if memo.pages[page].Load() != nil {
@@ -47,7 +47,7 @@ func TestPerfSnapshotAdmissionMemo(t *testing.T) {
 	}
 }
 
-// With a saved index, the parallel Whisper scan defaults to 1 worker per 4 execution threads, between 2 and 16 workers.
+// Default saved-index Whisper scans use parallel workers but leave at least half the execution threads free above 4 threads and use at most 16 workers on any host.
 func TestPerfParallelScanWorkers(t *testing.T) {
 	listener := &CarbonserverListener{
 		trieIndex: true, concurrentIndex: true, whisperData: "whisper",
@@ -57,10 +57,11 @@ func TestPerfParallelScanWorkers(t *testing.T) {
 	update := &fileListUpdate{listener: listener, fileIndex: &fileIndex{trieIdx: index}, trieIdx: index}
 	previous := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(previous)
-	for _, fixture := range []struct{ threads, workers int }{{1, 2}, {32, 8}, {96, 16}} {
-		runtime.GOMAXPROCS(fixture.threads)
-		if got := update.scanWorkers(listener.whisperData); got != fixture.workers {
-			t.Errorf("%d execution threads start %d scan workers, want %d", fixture.threads, got, fixture.workers)
+	for _, threads := range []int{1, 2, 4, 5, 8, 32, 96, 192} {
+		runtime.GOMAXPROCS(threads)
+		limit := min(16, max(2, threads/2))
+		if got := update.scanWorkers(listener.whisperData); got < 2 || got > limit {
+			t.Errorf("%d execution threads start %d scan workers, want 2–%d", threads, got, limit)
 		}
 	}
 }

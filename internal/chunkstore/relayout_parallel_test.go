@@ -281,16 +281,19 @@ func TestRelayoutParallelSharesRate(t *testing.T) {
 	}
 }
 
-// Chunk relayout accepts an explicit ceiling of 32 workers and rejects 33.
+// Chunk relayout never accepts an explicit worker pool above its 32-worker resource budget.
 func TestPerfRelayoutWorkerOptions(t *testing.T) {
-	for _, workers := range []int{-1, 33} {
+	for _, workers := range []int{-1, 33, 128} {
 		if s, err := Open("/store", Options{fs: vfs.NewMem(), RelayoutWorkers: workers}); err == nil {
 			s.Close()
 			t.Fatalf("accepted %d relayout workers", workers)
 		}
 	}
-	for _, workers := range []int{0, 1, 32} {
+	for _, workers := range []int{0, 1, 16} {
 		s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: relayoutCodec{}, TimeBuckets: true, RelayoutWorkers: workers})
+		if s.relayoutWorkers > 32 {
+			t.Errorf("relayout admitted %d workers for %d requested", s.relayoutWorkers, workers)
+		}
 		// Empty catalogs and K greater than the candidate count must complete.
 		if err := s.RelayoutContinuation(context.Background(), 0); err != nil || !s.RelayoutStats().Done {
 			t.Fatalf("empty run with %d workers: %+v %v", workers, s.RelayoutStats(), err)

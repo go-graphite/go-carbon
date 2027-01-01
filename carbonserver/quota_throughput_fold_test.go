@@ -25,33 +25,41 @@ func TestThroughputFoldBounds(t *testing.T) {
 	}
 }
 
-// A namespace limited to 159 million points folds 1,024 points at a time into its shared throughput counter.
+// For a 159-million-point quota, single-point traffic to one stripe updates shared usage at most once per 256 points on average, and unfolded usage across all stripes stays within 1% of the quota.
 func TestPerfLimitedThroughputFoldsInBatches(t *testing.T) {
 	t.Parallel()
-	const quota, batch = 159_000_000, 1_024
+	const quota, sample = 159_000_000, 8192
 	q := newThroughputUsagePerNamespace(0, &Quota{Throughput: quota}, &QuotaUsage{})
 	r := q.dpRecorder()
-	for range batch - 1 {
+	var previous, firstFold int64
+	folds := 0
+	for count := int64(1); count <= sample; count++ {
 		q.increase(1, 3)
+		if shared := atomic.LoadInt64(&r.dataPoints); shared != previous {
+			if firstFold == 0 {
+				firstFold = count
+			}
+			folds++
+			previous = shared
+		}
 	}
-	if got := atomic.LoadInt64(&r.dataPoints); got != 0 {
-		t.Fatalf("folded %d points before the stripe filled", got)
+	if folds == 0 || folds > sample/256 {
+		t.Fatalf("%d single-point admissions changed shared usage %d times, want 1–%d", sample, folds, sample/256)
 	}
-	if got := r.total(); got != batch-1 {
-		t.Fatalf("total = %d, want %d", got, batch-1)
+	if got := r.total(); got != sample {
+		t.Fatalf("accounted %d points, want %d", got, sample)
 	}
-	q.increase(1, 3)
-	if got := atomic.LoadInt64(&r.dataPoints); got != batch {
-		t.Fatalf("enforced usage = %d after a full stripe, want %d", got, batch)
+
+	q = newThroughputUsagePerNamespace(0, &Quota{Throughput: quota}, &QuotaUsage{})
+	r = q.dpRecorder()
+	for stripe := range r.stripes {
+		q.increase(firstFold-1, uint64(stripe))
 	}
-	if got := r.stripes[3].n.Load(); got != 0 {
-		t.Fatalf("stripe kept %d points after folding", got)
+	if lag := r.total() - atomic.LoadInt64(&r.dataPoints); lag > quota/100 {
+		t.Fatalf("shared usage misses %d points, want at most %d (1%% of quota)", lag, quota/100)
 	}
-	// Enforcement still sees usage: fill the quota through many stripes.
-	for i := uint64(0); atomic.LoadInt64(&r.dataPoints) < quota; i++ {
-		q.increase(batch, i)
-	}
-	if q.withinQuota(1, time.Hour) {
+	q.increase(quota, 0)
+	if atomic.LoadInt64(&r.dataPoints) < quota || q.withinQuota(1, time.Hour) {
 		t.Fatal("quota not enforced once folded usage reached it")
 	}
 }

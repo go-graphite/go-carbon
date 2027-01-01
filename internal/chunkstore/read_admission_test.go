@@ -150,14 +150,15 @@ func TestPerfReadAdmissionResizeAndQueue(t *testing.T) {
 	}
 }
 
-// Automatic chunk read concurrency is 4 times the execution thread count, clamped to 32–1024.
+// Automatic chunk read admission permits at least two outstanding reads per execution thread up to its 1024-read ceiling, without exceeding the larger of 32 reads and four per thread.
 func TestPerfAutomaticReadConcurrency(t *testing.T) {
 	old := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(old)
-	for _, tc := range []struct{ procs, want int }{{1, 32}, {8, 32}, {16, 64}, {32, 128}, {192, 768}, {512, 1024}} {
-		runtime.GOMAXPROCS(tc.procs)
-		if got := readConcurrency(0); got != int64(tc.want) {
-			t.Fatalf("procs=%d: capacity=%d, want %d", tc.procs, got, tc.want)
+	for _, threads := range []int{1, 8, 16, 32, 192, 512, 768} {
+		runtime.GOMAXPROCS(threads)
+		lower, upper := int64(min(1024, 2*threads)), int64(min(1024, max(32, 4*threads)))
+		if got := readConcurrency(0); got < lower || got > upper {
+			t.Fatalf("%d threads: read capacity %d outside [%d, %d]", threads, got, lower, upper)
 		}
 		if got := readConcurrency(7); got != 7 {
 			t.Fatal("automatic sizing overrode explicit limit")

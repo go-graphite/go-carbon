@@ -2,13 +2,19 @@ package carbonserver
 
 import (
 	"bytes"
+	"encoding/hex"
 	"go/ast"
-	"go/constant"
-	"go/format"
 	"go/parser"
 	"go/token"
-	"go/types"
+	"io"
+	"net"
+	"runtime"
+	"runtime/metrics"
 	"testing"
+	"time"
+
+	"github.com/blevesearch/vellum"
+	"golang.org/x/net/http2"
 )
 
 func perfMethod(t *testing.T, path, name string) *ast.FuncDecl {
@@ -52,79 +58,98 @@ func TestPerfMappedFileValidation(t *testing.T) {
 	}
 }
 
-func perfConstant(expression ast.Expr) int64 {
-	var source bytes.Buffer
-	if err := format.Node(&source, token.NewFileSet(), expression); err != nil {
-		return -1
-	}
-	value, err := types.Eval(token.NewFileSet(), nil, token.NoPos, source.String())
-	if err != nil || value.Value == nil {
-		return -1
-	}
-	result, ok := constant.Int64Val(value.Value)
-	if !ok {
-		return -1
-	}
-	return result
-}
-
-// The gRPC stream and connection initial flow-control windows are both 4 MiB.
-//
-// Check server option expressions without starting a listener or negotiating a connection.
+// A gRPC client can send the first 4 MiB of DATA on a fresh stream without waiting for the server to replenish flow-control credit.
 func TestPerfGRPCWindows(t *testing.T) {
-	options := map[string]int64{"InitialWindowSize": 0, "InitialConnWindowSize": 0}
-	ast.Inspect(perfMethod(t, "carbonserver.go", "ListenGRPC").Body, func(node ast.Node) bool {
-		call, ok := node.(*ast.CallExpr)
-		if !ok || len(call.Args) != 1 {
-			return true
+	listener := NewCarbonserverListener(nil)
+	if err := listener.ListenGRPC("127.0.0.1:0"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Stop() })
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	conn, err := dialer.DialContext(t.Context(), "tcp", listener.grpcListener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(conn, http2.ClientPreface); err != nil {
+		t.Fatal(err)
+	}
+	framer := http2.NewFramer(conn, conn)
+	if err := framer.WriteSettings(); err != nil {
+		t.Fatal(err)
+	}
+	if err := framer.WritePing(false, [8]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	var stream, connection uint32 = 65535, 65535
+	for acknowledged := false; !acknowledged; {
+		frame, err := framer.ReadFrame()
+		if err != nil {
+			t.Fatal(err)
 		}
-		if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
-			if pkg, ok := selector.X.(*ast.Ident); ok && pkg.Name == "grpc" {
-				if _, wanted := options[selector.Sel.Name]; wanted {
-					options[selector.Sel.Name] = perfConstant(call.Args[0])
-				}
+		switch frame := frame.(type) {
+		case *http2.SettingsFrame:
+			if initial, ok := frame.Value(http2.SettingInitialWindowSize); ok {
+				stream = initial
 			}
+		case *http2.WindowUpdateFrame:
+			if frame.StreamID == 0 {
+				connection += frame.Increment
+			}
+		case *http2.PingFrame:
+			acknowledged = frame.Flags.Has(http2.FlagPingAck)
 		}
-		return true
-	})
-	for name, size := range options {
-		if size != 4<<20 {
-			t.Errorf("gRPC %s=%d, want 4 MiB", name, size)
-		}
+	}
+	if credit := min(stream, connection); credit < 4<<20 {
+		t.Fatalf("initial gRPC DATA credit = %d bytes (stream=%d, connection=%d), want at least 4 MiB", credit, stream, connection)
 	}
 }
 
-// Mapped listings with at least 1,000,000 rows use at most 4 listing workers, capped by execution threads.
-//
-// Pin the dispatch cutoff without constructing a million-row input in a unit test.
+// Listing a million mapped metrics runs in parallel with at most 4 listing workers and never more workers than execution threads.
 func TestPerfParallelMetricListing(t *testing.T) {
-	var cutoff, workers int64
-	var capsAtThreads, parallel bool
-	ast.Inspect(perfMethod(t, "snapshot_index.go", "appendMetricNames").Body, func(node ast.Node) bool {
-		switch expr := node.(type) {
-		case *ast.BinaryExpr:
-			if expr.Op == token.LSS {
-				cutoff = perfConstant(expr.Y)
-			}
-		case *ast.CallExpr:
-			switch called := expr.Fun.(type) {
-			case *ast.Ident:
-				if called.Name == "min" && len(expr.Args) == 2 {
-					workers = perfConstant(expr.Args[0])
-					if threads, ok := expr.Args[1].(*ast.CallExpr); ok && len(threads.Args) == 1 {
-						if selector, ok := threads.Fun.(*ast.SelectorExpr); ok {
-							capsAtThreads = selector.Sel.Name == "GOMAXPROCS" && perfConstant(threads.Args[0]) == 0
-						}
-					}
-				}
-			case *ast.SelectorExpr:
-				parallel = parallel || called.Sel.Name == "appendMetricNamesParallel"
-			}
+	const rows, prefix = 1_000_000, "\x00metric\x00"
+	var data bytes.Buffer
+	builder, err := vellum.New(&data, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowKey := []byte(prefix + "000000.wsp")
+	for row := range rows {
+		digits := [3]byte{byte(row >> 16), byte(row >> 8), byte(row)}
+		hex.Encode(rowKey[len(prefix):], digits[:])
+		if err := builder.Insert(rowKey, uint64(row)); err != nil {
+			t.Fatal(err)
 		}
-		return true
-	})
-	if cutoff != 1_000_000 || workers != 4 || !capsAtThreads || !parallel {
-		t.Fatalf("listing cutoff=%d, workers=%d, caps at execution threads=%t, parallel dispatch=%t", cutoff, workers, capsAtThreads, parallel)
+	}
+	if err := builder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	index, err := vellum.Load(data.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = index.Close() })
+	snapshot := &indexSnapshot{index: index}
+	destination := make([]string, 0, rows)
+	previous := runtime.GOMAXPROCS(0)
+	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
+	samples := []metrics.Sample{{Name: "/sched/goroutines-created:goroutines"}}
+	for _, threads := range []int{2, 8} {
+		runtime.GOMAXPROCS(threads)
+		runtime.GC()
+		metrics.Read(samples)
+		before := samples[0].Value.Uint64()
+		listed := snapshot.appendMetricNames(destination, '.')
+		metrics.Read(samples)
+		if workers, limit := samples[0].Value.Uint64()-before, uint64(min(threads, 4)); workers < 2 || workers > limit {
+			t.Errorf("%d execution threads: listing started %d workers, want 2–%d", threads, workers, limit)
+		}
+		if len(listed) != rows || listed[0] != "metric.000000" || listed[rows-1] != "metric.0f423f" {
+			t.Fatalf("listing returned %d rows or returned names out of order", len(listed))
+		}
 	}
 }
 

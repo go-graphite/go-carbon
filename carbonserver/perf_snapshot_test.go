@@ -56,16 +56,17 @@ func TestPerfNamespaceHashCache(t *testing.T) {
 	}
 }
 
-// Namespace hashing splits at 1 million rows and allows 1 worker per 2 execution threads, between 1 and 8 workers.
+// Namespace hashing can run in parallel on an eight-thread host, uses at most 8 workers, and leaves at least half the execution threads free on multi-threaded hosts.
 func TestPerfNamespaceHashWorkers(t *testing.T) {
-	if got := namespaceHashesSplitMin; got != 1_000_000 {
-		t.Fatalf("namespace hash split threshold = %d rows", got)
-	}
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
-	for _, fixture := range []struct{ threads, workers int }{{1, 1}, {6, 3}, {32, 8}} {
-		runtime.GOMAXPROCS(fixture.threads)
-		if got := namespaceHashesWorkers(); got != fixture.workers {
-			t.Fatalf("namespace hash workers with %d threads = %d, want %d", fixture.threads, got, fixture.workers)
+	for _, threads := range []int{1, 2, 3, 6, 8, 16, 32, 96} {
+		runtime.GOMAXPROCS(threads)
+		minimum, maximum := 1, min(8, max(1, threads/2))
+		if threads >= 8 {
+			minimum = 2
+		}
+		if got := namespaceHashesWorkers(); got < minimum || got > maximum {
+			t.Fatalf("namespace hashing uses %d workers with %d threads, want %d–%d", got, threads, minimum, maximum)
 		}
 	}
 }

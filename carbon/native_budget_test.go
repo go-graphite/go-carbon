@@ -9,8 +9,18 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-// Native combine defaults to 2 workers and 2 GiB of scratch memory when memory detection is unavailable.
+// Without a memory sample, concurrent native imports share at most 2 GiB of combine scratch and fund at least 1 GiB for every admitted combine worker.
 func TestPerfNativeCombineBudget(t *testing.T) {
+	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
+		settings := cfg.Whisper
+		workers := int64(settings.StoreNativeImportConcurrency) * int64(settings.StoreNativeCombineWorkers)
+		if workers < 1 || settings.StoreNativeCombineMemory > 2<<30 || settings.StoreNativeCombineMemory < workers*(1<<30) {
+			t.Fatalf("%d native combine workers must fit in %d bytes of scratch (at least 1 GiB each, at most 2 GiB in total)", workers, settings.StoreNativeCombineMemory)
+		}
+		if err := cfg.validateNativeCombineBudget(func() (uint64, error) { return 0, errors.New("unavailable") }); err != nil {
+			t.Fatalf("native import fallback is unusable: %v", err)
+		}
+	})
 	for _, tc := range []struct {
 		name      string
 		workers   int
@@ -19,7 +29,6 @@ func TestPerfNativeCombineBudget(t *testing.T) {
 		detectErr bool
 		invalid   bool
 	}{
-		{name: "default without detection", workers: 2, memory: 2 << 30, detectErr: true},
 		{name: "one worker", workers: 1, memory: 1 << 30},
 		{name: "quarter RAM", workers: 8, memory: 8 << 30, ram: 32 << 30},
 		{name: "maximum workers", workers: 32, memory: 32 << 30, ram: 128 << 30},

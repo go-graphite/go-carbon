@@ -19,9 +19,10 @@ func sampleFlushRates(c *compactionController, dt time.Duration, ingress uint64,
 	c.sample(time.Now(), s)
 }
 
-// Automatic flush pacing targets approximately 8 MiB/s after learning 2 MiB/s of ingress.
+// After learning steady ingress, automatic flush pacing leaves at least 50% throughput headroom without exceeding four times the measured ingress or 4 MiB/s, whichever is greater.
 func TestPerfFlushPacingControllerAuto(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		const lowRateBudget = 4 << 20
 		c := newPacingController(newCompactionPacer(0), newCompactionPacer(0), 0, -1, time.Now())
 		if st := c.stats().flush; st.rate != 0 || st.bypass != "warmup" || st.target != flushPacingFloor || !st.auto {
 			t.Fatalf("new controller: %+v", st)
@@ -31,12 +32,14 @@ func TestPerfFlushPacingControllerAuto(t *testing.T) {
 		if st := c.stats().flush; st.rate != 0 || st.bypass != "warmup" {
 			t.Fatalf("paced before observing ingress: %+v", st)
 		}
-		for range 60 {
-			sampleFlushRates(c, time.Minute, 2<<20, 1)
-		}
-		st := c.stats().flush
-		if st.bypass != "" || st.rate < 8<<20*98/100 || st.rate > 8<<20 || st.target != st.rate {
-			t.Fatalf("learned 2 MiB/s ingress, want 4x: %+v", st)
+		for _, ingress := range []uint64{2 << 20, 5 << 20} {
+			for range 120 {
+				sampleFlushRates(c, time.Minute, ingress, 1)
+			}
+			st := c.stats().flush
+			if st.bypass != "" || st.rate < int64(ingress*3/2) || st.rate > max(int64(ingress*4), lowRateBudget) || st.target != st.rate {
+				t.Fatalf("ingress %d B/s: flush pacing outside headroom envelope: %+v", ingress, st)
+			}
 		}
 		// Compaction pacing stays off: the modes are independent.
 		if cs := c.stats(); cs.rate != 0 || cs.bypass != "" || cs.auto {
@@ -46,7 +49,7 @@ func TestPerfFlushPacingControllerAuto(t *testing.T) {
 		for range 600 {
 			sampleFlushRates(c, time.Minute, 64<<10, 1)
 		}
-		if st := c.stats().flush; st.rate != flushPacingFloor || st.bypass != "" {
+		if st := c.stats().flush; st.rate != flushPacingFloor || st.rate <= 0 || st.rate > lowRateBudget || st.bypass != "" {
 			t.Fatalf("low ingress floor: %+v", st)
 		}
 		c.setFlushMode(0)

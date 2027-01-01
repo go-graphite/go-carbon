@@ -150,32 +150,54 @@ func TestSingleReadCachesMatchMaster(t *testing.T) {
 	}
 }
 
-// A Prometheus reader requesting 7 cache shards with a 6 MiB frame budget uses 7 postings shards and 3 decoded-frame shards.
+// Prometheus local caches shard when requested and there is room for at least 2 MiB per shard, without exceeding the requested count or the total budget.
 func TestPerfLocalReadCacheShardCounts(t *testing.T) {
 	root, _ := importDiscoveryFixture(t)
-	for _, tc := range []struct {
-		requested, postingsCount, blocksCount int
-		blocksBytes                           int64
-	}{
-		{2, 2, 2, 32 << 20},
-		{7, 7, 3, 6 << 20},
-		{16, 16, 0, (4 << 20) - 1},
-		{16, 16, 0, 0},
-	} {
+	check := func(name string, shards []int64, budget, unsharded int64, requested int) {
+		t.Helper()
+		const minShardBytes = 2 << 20
+		if requested < 2 || budget < 2*minShardBytes {
+			if len(shards) != 0 || unsharded != budget {
+				t.Fatalf("%s budget %d should stay unsharded: %v and %d unsharded bytes", name, budget, shards, unsharded)
+			}
+			return
+		}
+		if len(shards) < 2 || len(shards) > requested {
+			t.Fatalf("%s uses %d shards of %d requested for %d bytes", name, len(shards), requested, budget)
+		}
+		var total int64
+		for _, charge := range shards {
+			if charge < minShardBytes {
+				t.Fatalf("%s shard budget %d bytes is below 2 MiB", name, charge)
+			}
+			total += charge
+		}
+		if total != budget {
+			t.Fatalf("%s shard budget sums to %d bytes, want %d", name, total, budget)
+		}
+	}
+	for _, fixture := range []struct {
+		requested   int
+		blocksBytes int64
+	}{{1, 32 << 20}, {2, 32 << 20}, {7, 6 << 20}, {16, (4 << 20) - 1}, {16, 0}} {
 		const postingsBytes = (32 << 20) + 7
 		reader := openTestReader(t, root, ReaderOptions{
 			PostingsCacheBytes: postingsBytes,
-			BlocksCacheBytes:   tc.blocksBytes,
-			CacheShards:        tc.requested,
+			BlocksCacheBytes:   fixture.blocksBytes,
+			CacheShards:        fixture.requested,
 		})
 		caches := reader.caches
-		if caches.local == nil || len(caches.local.postings) != tc.postingsCount || len(caches.local.blocks) != tc.blocksCount {
-			t.Fatalf("request for %d shards with %d block bytes: want %d postings and %d frame shards",
-				tc.requested, tc.blocksBytes, tc.postingsCount, tc.blocksCount)
+		var postings, frames []int64
+		if caches.local != nil {
+			for index := range caches.local.postings {
+				postings = append(postings, caches.local.postings[index].budget)
+			}
+			for index := range caches.local.blocks {
+				frames = append(frames, caches.local.blocks[index].budget)
+			}
 		}
-		if tc.blocksCount == 0 && caches.blocks.budget != tc.blocksBytes {
-			t.Fatalf("single frame cache budget = %d, want %d", caches.blocks.budget, tc.blocksBytes)
-		}
+		check("postings", postings, postingsBytes, caches.postings.budget, fixture.requested)
+		check("decoded frames", frames, fixture.blocksBytes, caches.blocks.budget, fixture.requested)
 	}
 }
 

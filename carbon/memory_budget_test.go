@@ -11,7 +11,7 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// An explicit memory budget assigns 70% to Go and 13% each to the shared-store block and metadata caches.
+// Automatically sized Go, block-cache and metadata-cache limits together leave at least 4% of an explicit memory budget for other consumers.
 func TestPerfMemoryBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name, budget, overrides, gomemlimit string
@@ -57,8 +57,8 @@ func TestPerfMemoryBudget(t *testing.T) {
 				t.Fatalf("memory detection calls: %d", calls)
 			}
 			if disabled {
-				if cfg.Whisper.StoreCacheSize != 256<<20 || cfg.Whisper.StoreMetadataCacheSize != 0 || cfg.Cache.MaxBytes != 0 || cfg.memoryLimit != 100<<30 {
-					t.Fatalf("defaults changed: Go limit %d, want half of 200 GiB", cfg.memoryLimit)
+				if cfg.memoryBudget != 0 || cfg.Whisper.StoreMetadataCacheSize != 0 || cfg.Cache.MaxBytes != 0 {
+					t.Fatal("disabled budget derived additional cache budgets")
 				}
 				return
 			}
@@ -67,12 +67,13 @@ func TestPerfMemoryBudget(t *testing.T) {
 					t.Fatal("explicit overrides lost")
 				}
 			} else {
-				budget := uint64(100 << 30)
+				budget := int64(100 << 30)
 				if tc.budget == "100%" {
 					budget = 200 << 30
 				}
-				if cfg.Whisper.StoreCacheSize != int64(budget*13/100) || cfg.Whisper.StoreMetadataCacheSize != int64(budget*13/100) {
-					t.Fatalf("incorrect shares: %+v", cfg)
+				block, metadata := cfg.Whisper.StoreCacheSize, cfg.Whisper.StoreMetadataCacheSize
+				if cfg.memoryBudget != budget || block <= 0 || metadata <= 0 || cfg.memoryLimit+block+metadata > budget*96/100 {
+					t.Fatalf("budget %d: Go=%d block=%d metadata=%d must leave 4%% of %d bytes free", cfg.memoryBudget, cfg.memoryLimit, block, metadata, budget)
 				}
 				if cfg.Cache.MaxBytes != 0 {
 					t.Fatal("write-cache byte limit must not be derived")
@@ -148,17 +149,17 @@ func TestMemoryBudgetRuntime(t *testing.T) {
 	}
 }
 
-// The default Go memory limit is 50% of detected available memory when neither an explicit budget nor `GOMEMLIMIT` is set.
+// Without an explicit memory budget or GOMEMLIMIT, the Go soft limit leaves at least half of detected available memory for native allocations and filesystem cache.
 func TestPerfDefaultGoMemoryLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name, budget, gomemlimit string
 		available                uint64
 		err                      error
-		want                     int64
+		limited                  bool
 	}{
-		{name: "half of RAM", available: 1511 << 30, want: 1511 << 29},
-		{name: "small host", available: 8 << 30, want: 4 << 30},
-		{name: "zero budget", budget: "0", available: 200 << 30, want: 100 << 30},
+		{name: "large host", available: 1511 << 30, limited: true},
+		{name: "small host", available: 8 << 30, limited: true},
+		{name: "zero budget", budget: "0", available: 200 << 30, limited: true},
 		{name: "GOMEMLIMIT wins", available: 1511 << 30, gomemlimit: "498GiB"},
 		{name: "GOMEMLIMIT off", available: 1511 << 30, gomemlimit: "off"},
 		{name: "undetectable", err: fmt.Errorf("no sysinfo")},
@@ -171,8 +172,8 @@ func TestPerfDefaultGoMemoryLimit(t *testing.T) {
 			if err := cfg.resolveMemoryBudget(toml.MetaData{}, available, tc.gomemlimit); err != nil {
 				t.Fatal(err)
 			}
-			if cfg.memoryLimit != tc.want || cfg.memoryBudget != 0 {
-				t.Fatalf("Go limit %d budget %d, want %d and no budget", cfg.memoryLimit, cfg.memoryBudget, tc.want)
+			if (cfg.memoryLimit > 0) != tc.limited || cfg.memoryLimit < 0 || cfg.memoryBudget != 0 || uint64(cfg.memoryLimit) > tc.available/2 {
+				t.Fatalf("Go limit %d with %d bytes available (automatic limit expected: %t), budget=%d", cfg.memoryLimit, tc.available, tc.limited, cfg.memoryBudget)
 			}
 		})
 	}

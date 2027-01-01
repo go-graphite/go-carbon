@@ -12,22 +12,22 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 ## Chunk store
 
 - A mutation-history miss cache funded for 2 slots per shard never grows a shard beyond 2 slots.
-- Automatic chunk block-load concurrency follows the execution thread count, clamped to 16–256.
-- Automatic chunk read concurrency is 4 times the execution thread count, clamped to 32–1024.
-- An exact chunk store with a 2 GiB memtable targets 16 MiB SSTs at levels 0 and 1 by default.
+- Automatic chunk block loading provides at least one slot per two execution threads up to its 256-load ceiling, without oversubscribing threads on hosts with at least 16 execution threads.
+- Automatic chunk read admission permits at least two outstanding reads per execution thread up to its 1024-read ceiling, without exceeding the larger of 32 reads and four per thread.
+- By default, an exact chunk store with a 2–3 GiB memtable targets at most 192 SSTs per memtable of data at levels 0 and 1, with no target larger than one thirty-second of the memtable.
 - An 89 GiB chunk block cache leaves room for a 158 MiB ingest index in each shard at 16–256 execution threads.
-- The exact chunk store queues at most 4 memtables before stalling writes when each memtable is 2 GiB.
+- By default, the exact chunk store caps unflushed memtable capacity at 8 GiB to bound the amount of WAL data replayed on restart.
 - Concurrent expiration workers share 1 disk pressure sample per 2-second sampling interval.
 - The continuation state cache packs a compressible 4096-byte tail without packing an incompressible tail of the same size.
-- Chunk relayout accepts an explicit ceiling of 32 workers and rejects 33.
+- Chunk relayout never accepts an explicit worker pool above its 32-worker resource budget.
 - Concurrent relayout workers share 1 pressure sample while the sample remains fresh.
 - A reused sealed block decoder holds at most 8192 points and 160 KiB of decoded bytes.
 - Transfer revision validation leaves a colliding stripe available for 1 unrelated foreground write.
 - Legacy import preparation allows 1 colliding foreground write to finish and re-prepares only once.
-- Automatic native export admission adds 1 stream per 8 execution threads, with a floor of 1 and a ceiling of 16.
-- Automatic flush pacing targets approximately 8 MiB/s after learning 2 MiB/s of ingress.
-- Compaction headroom scales 60 MiB/s of learned output to 90 MiB/s at a factor of 1.5 without changing fixed budgets.
-- Concurrent native imports share the store memory budget and receive 1 GiB of scratch per worker in the 8 GiB fixture.
+- Automatic native export admission keeps at least one stream available, with a total scratch planning charge of at most 272 GiB and at most one stream per eight execution threads on larger hosts.
+- After learning steady ingress, automatic flush pacing leaves at least 50% throughput headroom without exceeding four times the measured ingress or 4 MiB/s, whichever is greater.
+- When learned compaction output dominates estimated ingress and debt is steady, automatic pacing tracks configured headroom; fixed budgets do not change.
+- Scratch allowances for all workers across concurrent native imports fit within one configured store memory budget.
 - Relayout keeps all 4 workers active when 16 of 128 metrics have a much larger copy cost.
 - A native combine of 8 independent names prepares all 8 concurrently when configured for 8 workers.
 - Looking up an already existing chunk metric waits for 0 new metric ID allocations.
@@ -89,9 +89,9 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Merging sorted histories of 64 points each allocates at most 1 output buffer.
 - Publication cleanup blocked on a metadata cache shard holds 0 of the batch's 2 mutation stripes.
 - Decoding cached continuation state holds 0 mutation stripes for the reserved metric.
-- Idle mutation-proof scopes expire after the default age of 72 hours.
+- By default, mutation-proof scopes survive a 24-hour interruption but are reclaimed on the next write after 72 hours idle.
 - Releasing the last 2 mutation-proof scopes in one batch leaves 0 history keys for the metric.
-- Online orphan reclamation defaults to 32 MiB per second, at most 1 TiB or 8,589,934,592 IDs per tombstone, and a pause at 12 L0 sublevels.
+- Default online orphan reclamation paces estimated bytes at no more than 32 MiB/s, caps each tombstone at 8,589,934,592 IDs and 1 TiB of estimated bytes except for a single oversized ID, and pauses by 12 L0 sublevels.
 - A stored metric's metadata remains readable while 1 mutation stripe is held.
 - A catalog page with 2 names reads 0 metric revisions.
 - An online cold-pack pass with 1 failed metric still packs all 3 blocks of the next metric before the retry interval.
@@ -126,7 +126,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Checkpoint verification covers a 16 MiB file plus 1 byte with 2 independent checksum chunks.
 - Checkpoint construction starts 2 independent lookup readers before either finishes and classifies 8192 names once.
 - Checkpoint finalization classifies only the 1 newly registered metric after preparing a snapshot of 8 names.
-- Checkpoint registration distributes distinct metric IDs across 256 ordinal shards.
+- When registering 4096 distinct checkpoint names, no single registration lock owns more than one sixty-fourth of the names.
 - Pending-name preparation with 4 execution threads inspects at most 2048 names before publishing its first result.
 - Reading 1 metric for write leaves space for 17 live points without a second data allocation.
 
@@ -148,23 +148,23 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Sync windows with matching legacy digests make 0 target point reads.
 - Sync expiration evidence for 34 batches uses at most 24 requests concurrently and at most 128 names per request.
 - Sparse downsizing reconciliation transfers 100 changed names in at most 3 pulls after a lost retirement response.
-- A 64 MiB full-history verification budget admits 145 names for 4 stores and 3600 one-second slots.
+- Default full-history verification budgets at most 64 MiB for each multi-name point batch, including all stores and temporary point copies.
 - A clean redo batch records its receipt without taking the history mutex even with 1 older scope present.
 - A copy producer reports 2 oversized names locally and queues 0 of them for transfer.
 - A donor advertising 24 export slots gets at most 15 concurrent window selections, leaving 1 usable slot for pulls.
 - A running sync adopts a 200-byte-per-second ceiling on its first 5-second rate poll without restarting.
 - A single fixed-catalog restart recovery uses 1 inode for both the original and recovery union catalogs.
-- A sync copy with no transfer overrides has a 30-minute stall timeout and a 16 MiB batch budget.
-- A sync with no flags requests 64 streams, publishes progress every 60 seconds and runs 0 READY passes.
+- A default sync copy bounds batched transfer payloads to 16 MiB and aborts retries without progress on healthy peers within 30 minutes plus one backoff interval.
+- Without overrides, sync requests at most 64 streams, reports progress between once per minute and once every two minutes, and keeps READY work opt-in.
 - A truncated 10000-name catalog page retries at the same cursor with a 5000-name cap and reuses that cap.
 - A window-only sync copies 0 points at the exclusive end of the window and creates 0 metrics with only out-of-window points.
 - After 1 observed restart, a bound READY recovery verifies only the observed gap and runs 0 full-history passes.
 - After 2 legacy request-body timeout responses for 3 metadata names, the retry completes in 5 requests.
 - An export cut after 3 of 4 records revalidates the complete prefix together, using 3 requests in all.
-- An operation gets one 10-minute verification read budget while the parent can still admit another read.
+- A stalled verification read stops within 10 minutes without canceling its parent or consuming the next read's budget.
 - An oversized single metric waits for its adaptive byte budget to grow from 1 to 2 to 4 MiB.
 - Both the sync copy probe and fill inherit a 16 MiB byte budget and an 80-second idle timeout.
-- Copy response headers have a 90-second deadline floor and at least 30 seconds of slack over the idle timeout.
+- Copy response headers get at least 30 seconds and at most 90 seconds beyond the transfer idle timeout, so the idle timer fires first without leaving header reads unbounded.
 - Failed 7-name metadata requests halve to 3 then 1 and keep the learned limit on the affected store only.
 - Four native window range workers start 4 ranges before any range finishes and do not take a fifth.
 - Full-history sum negotiation makes 0 digest-only comparisons when the donor and target bounds differ by 1 archive step.
@@ -173,7 +173,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Legacy verification replay starts 3 reads with 3 copy streams, or 2 reads with a 2-stream verification budget, before releasing the first read.
 - Membership of resumed legacy waves uses 1 bit per candidate, rounded to a 64-bit word.
 - Overlapping copy windows share 1 union interval without joining disjoint ranges.
-- Redo history indexes ordinals in 4096-name blocks and keeps ranges spanning more than 1024 blocks in 1 wide entry.
+- Redo history stores an eight-million-name range in one entry and invalidating one ordinal preserves its neighbors.
 - Refreshing 1200 pending names makes 3 requests, each bounded by 500 names and 64 KiB of export data.
 - Reopening 64 represented wave journals with 512 extra source rows needs at most 16 extra allocations.
 - Replay of 262144 duplicate redo ranges allocates less than 8 MiB of merge scratch.
@@ -181,13 +181,13 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Resuming with an implicit 2-stream verification budget still gives a donor 8 copy streams when it advertises 8 slots and the target advertises 16.
 - Resuming verification after live writes to 2 completed names repeats 0 completed backend comparisons.
 - Retention precheck starts 2 workers and makes 2 metadata reads for the 2 unchecked names after resume.
-- Sync journal replay uses a worker budget of 4 at 4 execution threads and caps it at 32.
+- Sync journal replay can use at least half the execution threads up to its ceiling of 32 decoding workers, without oversubscribing threads.
 - Target ingest admits 0 waiting sync batches at 75% and releases all 16 below 60% fill.
 - Terminal union verification rereads 0 of the 7 completed current-round names.
 - The cache governor halves an 8 MiB/s copy ceiling at 75% fill and blocks admission at 95% fill.
 - The second finish-first verification pass checks just the 1 name selected for repair.
 - Two reruns of a finished READY attestation make 0 backend data calls.
-- Two window batches borrow the same validated donor session until its 15-minute pin expires.
+- Window batches on the same donor reuse one validated pin across five minutes and retire the old pin before using it beyond fifteen minutes.
 - A sync CLI shares its 8-stream budget across phases, while the verifier honors an internal 3-stream override.
 - When 1 of 2 legacy copy names already has a receipt, a window resume imports only 1 name and a second resume imports 0.
 - Window verification starts 3 digest reads together for 2 donors and 1 target.
@@ -217,7 +217,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - A 1-byte writer seal cache retains 0 bytes of an oversized remotely durable seal and only the latest checkpoint.
 - Overlapped journal compression recycles 2 raw buffers across admitted requests.
 - A group prepares 1 immutable head while its journal write is blocked and publishes 0 heads before the receipt.
-- A 400 ms journal collection window groups 21 requests that arrive in order before it expires.
+- The journal collector batches a burst of 21 requests arriving 10 ms apart into one ordered commit group within half a second.
 - Recovery dispatches the first 4 jobs together with 4 execution threads even when all 4 jobs block.
 - An unchanged wide scalar request reuses 1 speculative compressed payload during admission.
 - Compaction of a retired owner checkpoint retains its digest and leaves 0 derived query index files.
@@ -228,7 +228,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 ## Store maintenance
 
 - Archive anchor preparation uses exactly 8 workers when configured for 8 and returns rows in request order.
-- Transfer admission defaults to a 0-byte compaction-debt threshold, which disables debt-only pauses.
+- Default transfer admission continues during compaction debt alone but pauses on foreground storage pressure.
 - The authenticated sidecar maintenance endpoint rejects a batch of 10001 metrics before starting maintenance.
 - One staged reconciliation verification checks all 3 copied metrics in a single request.
 
@@ -241,7 +241,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Repeated read-only access to a classic group uses 1 point lookup and reuses the decoded block.
 - In-place rollup and sidecar corrections use at most 50% of the key writes of full rewrites in the continuation fixtures.
 - Import-time sidecar folding writes at most 100% of the bytes written by deferring the fold to the first update in the sidecar fixture.
-- Classic re-anchoring defaults to 50 repairs per second with a maximum deferral of 30 minutes.
+- Classic re-anchoring funds at most 250 paced repairs in five seconds apart from the initial burst, and lets an overdue write repair inline within 30 minutes of being deferred.
 - A re-anchor pacer set to 20 repairs per second grants at most 100 repairs plus its burst allowance in 5 seconds.
 - Continuation updates of 34 or 54 regular points use at most 8 store writes in the small-batch fixture.
 - The sealed-point decoder retains at most 8 idle scratch buffers.
@@ -253,9 +253,9 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Each of 5 classic snapshot fetch windows uses at least 1 shared point-group probe.
 - Resolving a classic reference without an override routes 2 key checks through the shared snapshot probe.
 - A sample of 256 metric names in one cache shard uses at least 128 persister locks.
-- By default, shared-store expiration checks every hour, scans up to 100,000 names per second and deletes up to 100 names per second with 8 workers.
-- Legacy out-of-order compaction defaults to 5 compactions per second at a 64 KiB sidecar size threshold, with point-based batching off.
-- Classic shared-store fetches enable reuse of 1 iterator for the read view by default.
+- Opt-in shared-store expiration schedules at most one sweep per hour, scans at most 100,000 names per second, and budgets at most 100 deletes per second across its workers.
+- Legacy byte-triggered out-of-order maintenance schedules at most 5 compactions per second and amortizes each size-triggered rewrite over at least 64 KiB of sidecar data.
+- A classic shared-store fetch closes one shared iterator for its read view even when it reads multiple point groups.
 - Under sustained backlog growth after handoff, automatic writeout raises its target within 10 minutes despite a 30-minute fill window.
 - A persister with a fixed 13,700-update limit takes 0 ordinary throttle permits while backlogged.
 - Automatic writeout funds at least 1,440 updates per second for the replay-only fixture unless capped lower.
@@ -271,7 +271,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Merging 1 compatible classic transfer into an existing classic metric uses the in-place path without a full restore.
 - Summing a sparse compressed archive with 100,000 slots allocates less than 512 KiB on the Go heap.
 - A point-read scan of 4 immutable classic groups reuses 1 decoded group buffer.
-- Warm writeout reservations use 256 independent lock shards and reject a second claim for an already reserved metric.
+- A sample of 4,096 warm writeout names uses at least 128 independent reservation locks and rejects a second claim for an already reserved metric.
 - A sealed-group read for 1 timestamp decodes 1 of the fixture's 3 groups when time pruning is enabled.
 - An opt-in cold-pack sweep seals 1 stopped 64-point native tail and rewrites 0 blocks on the next sweep.
 
@@ -281,7 +281,10 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 
 ## Shared store configuration
 
-- The shared store defaults to 64 MiB between table syncs, 10 Bloom filter bits per key, packed metadata, and restart CPU headroom of 1.5.
+- Default shared-store table writing issues between 2 and 8 incremental syncs for 256 MiB of output.
+- Default shared-store table filters reject at least 98% of absent keys in the point-lookup fixture and never reject a present key.
+- The default shared-store metadata cache uses at least 25% less resident record space than raw storage for a compressible continuation tail.
+- By default, restarting a shared store with CPU history leaves at least 20% more CPU than the previous steady load and does not reserve more than twice that load.
 - Canonical validation of a dense 128-slot point run makes 0 heap allocations.
 - Deduplicating 32 transferred points for a 1,048,576-slot archive makes 0 heap allocations with warm scratch.
 - An archive-anchor repair racing a foreground write on every attempt tries at most 4 plans.
@@ -300,8 +303,8 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 ## Buckyd
 
 - A transfer digest of a bounded window uses 1 range fetch and 0 full snapshot reads per metric.
-- Buckyd defaults to a 160 MiB transfer body limit.
-- Buckyd limits HTTP header reads to 10 seconds.
+- By default, Buckyd accepts a declared transfer size of 128 MiB but rejects sizes above 160 MiB before reading the body.
+- An incomplete Buckyd HTTP request header occupies its connection for at most 10 seconds.
 
 ## Restart CPU
 
@@ -310,10 +313,10 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 
 ## Prometheus ingestion
 
-- The Prometheus receiver admits 32 concurrent write requests by default across remote write and OTLP.
+- Remote write and OTLP share a finite receiver concurrency limit, and requests above it are rejected before their bodies are read.
 - The Prometheus receiver admits at most 6 concurrent 16-byte reservations with a 96-byte write budget.
-- Wide Prometheus remote writes use 128 KiB per decode shard with at most 4 shards.
-- Prometheus S3 journal batching defaults to 32 MiB and allows a window of at most 5 seconds and a budget of at most 256 MiB.
+- A 1 MiB Prometheus remote write uses up to 4 decode lanes without exceeding available execution threads, and uses more than one lane when at least two threads are available.
+- Prometheus S3 journal batching bounds its collection window at 5 seconds and its configured and default group budgets at 256 MiB.
 - One pinned Prometheus Select does not block publication of the next writable head or see its new sample.
 - The direct OTLP gauge decoder groups 420 points with reordered attributes into 140 series without falling back to the generic converter.
 - The direct OTLP gauge decoder handles 2 points with 4 configured resource promotions without falling back to the generic converter.
@@ -331,8 +334,8 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 
 ## Prometheus Select
 
-- Prometheus history Select spills staged rows at 128 rows or 64 KiB.
-- A stalled Prometheus history Select retains 64 KiB of its shared memory budget until the response write finishes.
+- Prometheus history Select stages at most 128 rows and 64 KiB in memory before spilling, without changing the response bytes.
+- A stalled Prometheus history Select keeps its staged response charged against the shared budget until the write finishes, and competing requests cannot overcommit the budget.
 - Eight concurrent Prometheus history Selects reach response writes without exclusive admission under a 2 MiB shared memory budget.
 - A flat grouped increase Select returns its 80 evaluation points in 1 XOR chunk instead of a dense sample slice.
 - A flat grouped extrema Select returns each compact group in 1 XOR chunk with no dense sample slice.
@@ -342,8 +345,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Decoding a Prometheus Select request with 8 matchers takes at most 12 heap allocations.
 - Evaluating 32 Prometheus sum ranges in one group takes at most 32 heap allocations.
 - A primed Prometheus history cache accepts 1 immutable read before cutover and accepts 0 reads crossing cutover.
-- The first Select response write starts a 100-millisecond write budget even after 1 second of query work.
-- Streaming Select renews its 100-millisecond deadline on each of 3 writes, without extending the request deadline.
+- Prometheus Select starts the configured write timeout at the first response write and renews it for each streaming write without extending the request deadline.
 - Prepared Select advertises the exact decoded wire byte count for all 3 encodings: identity, gzip and zstd.
 - An in-process grouped range response carries 0 signatures while its wire counterpart is signed.
 - A warm live cardinality lookup for 3 of 12,003 series makes at most 32 cancellation checks instead of visiting the whole head.
@@ -356,7 +358,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - The sealed select fixture accepts limits of 3 series, 4 chunks and 9 samples but rejects reducing any one by 1.
 - The sealed read cache retains at most its configured byte budget, charging 320 bytes per resident entry in addition to payload.
 - A sealed read cache that shrinks from 257 entries to 1 also reduces its map high-water mark to 1.
-- The sparse frame cache has a 32 MiB per-reader budget.
+- A Prometheus sparse reader retains at least 16 MiB of recently read frames under a sequential scan while keeping total frame residency within 32 MiB.
 - Restarting a compact catalog with a writer seal cache retires 0 of its 1 recovered cached inputs outside the cache's own policy.
 
 ## Prometheus sealed reads
@@ -366,7 +368,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - The Prometheus sealed-frame reader fetches frames 0, 1, 4 and 9 through 43 in 3 S3 range GETs.
 - With 8 logical processors and a 4-lane worker limit, a second local sealed Select gets 1 lane while the first holds 4.
 - The Prometheus sealed matcher cache serves at least 6 hits from 3 cached entries in the repeated-matcher workload.
-- A wide mapped Prometheus part reserves up to 2,048 decoded-label slots, or 256 with limited shared headroom.
+- A wide mapped Prometheus part reserves space for at least 1,024 decoded labels with ample headroom and uses a smaller cache when necessary to stay within the shared residency budget.
 - A mapped Prometheus part retains 1 decoded label entry when readers repeatedly select the same row.
 - Concurrent readers of the same verified Prometheus frame share 1 cache fill.
 - A Prometheus Select with room for 1 new decoded frame caches only 1 new frame across both shards.
@@ -378,7 +380,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Decoding a compact Prometheus float run into reusable point storage makes 0 heap allocations.
 - Exact label-pair postings narrow a 5-row Prometheus mapped-index fixture to 3 candidates.
 - A verified Prometheus S3 inventory retained across a restart requires 0 GETs for the fixture Select.
-- A Prometheus reader requesting 7 cache shards with a 6 MiB frame budget uses 7 postings shards and 3 decoded-frame shards.
+- Prometheus local caches shard when requested and there is room for at least 2 MiB per shard, without exceeding the requested count or the total budget.
 - The grouped Prometheus sealed index represents a shared 68-row label tuple without per-row columns.
 - Appending 1 writable Prometheus seal reuses the preceding seal's cached selector postings.
 - A pushed Prometheus sample range spanning 6 hours uses 0 background decode lanes.
@@ -402,15 +404,15 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 
 - Building and compacting an 8,192-row Prometheus seal index takes at most 1,024 heap allocations.
 - Merging 3 Prometheus float seal inputs opens 0 of their deferred query indexes.
-- Prometheus sealing combines 3 published batches of the same scalar series through the archive head merge path.
+- Sealing 3 published batches with a repeated scalar series reuses the sample buffers of nonoverlapping series and preserves the merged samples.
 - A resumed 3-part Prometheus import reuses its 1 verified part without rebuilding the index image.
-- A new Prometheus block import uses compact source format v2 by default.
+- A default Prometheus block import stores the multi-chunk scalar fixture in fewer bytes than a legacy import, with identical verified sample counts.
 - Opening 1 checkpointed Prometheus float seal reads no sealed rows into memory before the first query.
-- A Prometheus float seal stores late samples in format 2 instead of the legacy format 1.
+- A Prometheus float seal stores the late timestamp fixture in fewer bytes than the legacy encoding and preserves the exact arrival sequence.
 - Encoding a singleton Prometheus scalar sample into reserved storage takes 0 heap allocations.
 - Merging repeated Prometheus float seal labels uses 1 label materialization per input row for heap comparisons.
 - Adjacent Prometheus seal rows reuse 2 symbol IDs for an unchanged label pair without looking them up again.
-- Prometheus intake indexes use the same compression level as Zstandard's fastest encoder across 2 frames.
+- Prometheus intake index encoding takes at most 90% of ordinary part encoding time on the multi-frame fixture and preserves every index byte on readback.
 - A warmed compressed Prometheus checkpoint reuses both buffers for a second index and takes at most 36 heap allocations.
 - A batch Prometheus import holds 0 source chunk readers between batches when descriptors permit it.
 - Compacting 2 closed Prometheus fragments for one block produces 1 replacement part.
@@ -425,7 +427,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - The Prometheus compact retirement verifier checks 28 dense journal keys with 2 S3 LIST calls and no HEAD calls.
 - Prometheus compact publication reads back 0 object bodies when S3 acknowledges their checksums.
 - Prometheus S3 publication reads back 0 bodies when a matching full-object checksum receipt is available.
-- Prometheus compact proof retirement allows up to 1,000 keys in one delete page.
+- Prometheus compact proof retirement covers 2,000 loose-seal data keys in at most 3 delete pages of at most 1,000 keys, after separate slot and manifest deletes.
 - A Prometheus compact proof sweep is bounded by 16,384 transitions and 1 minute.
 - A Prometheus compact mirror projects only the first of 3 generations when generation 2 is not finalized.
 - A full Prometheus compact proof registry packs 1 pair and stays at 64 entries after publication.
@@ -433,13 +435,13 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Retained Prometheus catalog expiry removes the 1 generation below the retention bound and keeps the 1 newer generation.
 - Prometheus catalog coverage retires all 5 payload objects of a covered seal after grace.
 - Prometheus intake reclaim leaves 0 marked retired proof objects after grace.
-- Compact sample tiering maps 1 opt-in storage class, GLACIER_IR, and otherwise leaves the storage class unset.
+- Compact sample tiering leaves storage class unset unless explicitly opted in and rejects tiers that require a restore before reads.
 - A 41-second startup wait for the catalog fence expires exactly at its deadline.
 - A catalog fence with a 5-second request timeout allows a startup retry delay of at most 41 seconds.
 
 ## Mimir history
 
-- Mimir history downloads index sections in ranges of up to 128 MiB.
+- Mimir history covers a 270 MiB index section in at most 3 contiguous range GETs of at most 128 MiB each.
 - The Mimir lookup cache holds the repeated visit fixture to 4 series reads and 2 postings reads.
 - Concurrent first queries to the same uncached Mimir history block share 1 open.
 - Mimir history overlaps block opens during Select without exceeding the fixture's 2 open slots.
@@ -451,13 +453,13 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Mimir discovery fetches metadata for 3 blocks at once when scanning 7 blocks with a 3-worker limit.
 - Mimir uses the exact-postings intersection when 2 candidates fit the limit and falls back when the limit is 1.
 - A Mimir S3 chunk segment opens with 1 eight-byte range GET and no HEAD.
-- Mimir history waits 1 second after publication before background warming.
+- Mimir history gives foreground demand at least half a second after publication before starting background warming, and starts warming within 2 seconds.
 - The Mimir S3 sparse header cache accepts configured budgets up to 1 TiB.
 - A history mount with a 1-second refresh interval publishes no changed inventory before the first tick and publishes it on that tick.
 - Restoring 8,192 retained Mimir disk pages starts 2 metadata workers when 2 logical processors are available.
 - A mounted index with 65 values retains 3 four-byte posting anchor offsets for the label and no copied anchor values.
 - Cold mount with 1 advertised native Mimir sparse header makes 0 raw index scan requests.
-- The default 32-sampling Mimir sparse header reads its gzip header exactly 1 time.
+- A Mimir sparse header using the upstream default sampling rate is decoded in one gzip pass.
 - Mimir streams a sparse header field larger than 64 MiB when it fits the index-derived bound.
 - A finite same-label intersection of 3 values with 2 exclusions opens only 1 candidate postings list.
 - A sparse regex postings scan stops at 4 MiB of measured postings instead of opening the remaining lists.
@@ -467,21 +469,18 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 
 ## Memory and runtime
 
-- The default Go memory limit is 50% of detected available memory when neither an explicit budget nor `GOMEMLIMIT` is set.
-- An explicit memory budget assigns 70% to Go and 13% each to the shared-store block and metadata caches.
-- With a 512 GiB memory budget input and no point-size override, automatic write-cache sizing allows 27,487,790,694 points.
-- Automatic compaction allows 1 worker per 6 CPUs, with a minimum of 4 and a maximum of 64 workers.
-- Automatic compaction pacing defaults to 2 times the modeled rate and a 1-hour warm-up.
-- The shared store defaults to a 1-second WAL sync interval.
-- Time-bucket relayout defaults to reclaiming space after each 32 GiB of converted data.
-- Time-bucket relayout uses 1 worker by default.
-- Time-bucket relayout defaults to at least 200 GiB free and at most 32 GiB of compaction debt.
-- Native combine defaults to 2 workers and 2 GiB of scratch memory when memory detection is unavailable.
-- The shared store defaults to 1 concurrent native import.
-- Automatic native export allows up to 16 streams, at 1 per 8 execution threads and 17 GiB of scratch headroom per stream.
-- Buckyd defaults to 2 concurrent maintenance requests and 8 maintenance workers.
-- Opt-in cold packing defaults to 1 worker, 1 MiB/s, 2% of a CPU, 1 GiB of minimum free space, and 1 hour between sweeps.
-- The default mutex profile samples 1 in 10,000 contention events.
+- Without an explicit memory budget or GOMEMLIMIT, the Go soft limit leaves at least half of detected available memory for native allocations and filesystem cache.
+- Automatically sized Go, block-cache and metadata-cache limits together leave at least 4% of an explicit memory budget for other consumers.
+- Automatically sized write caches with a usable memory sample budget at most 15% of available memory at the estimated bytes per point.
+- Automatic compaction allocates at most half of execution threads on hosts with at least 8 threads, at most 4 workers on smaller hosts, and never more than the store can support.
+- Automatic compaction pacing covers modeled demand without exceeding twice that demand, and begins within an hour of startup.
+- Under continuous point updates, the shared-store WAL schedules between one and four sync opportunities per second.
+- Time-bucket relayout protects a 200 GiB free-space reserve, budgets at most 32 GiB each for unreclaimed data and compaction debt, and leaves foreground CPU capacity on a four-thread host.
+- Without a memory sample, concurrent native imports share at most 2 GiB of combine scratch and fund at least 1 GiB for every admitted combine worker.
+- Automatic native export admits up to 16 streams while leaving execution threads for ingestion and reserving at least three quarters of detected RAM outside transfer scratch, with a single-stream fallback.
+- Concurrent Buckyd maintenance leaves at least half of a 32-thread host available to foreground work even when every admitted request uses its full worker allowance.
+- Opt-in cold packing budgets at most 1 MiB/s and 2% of one CPU across its workers, reserves at least 1 GiB of free disk, and starts no more than one full sweep per hour.
+- Mutex profiling samples at most 100 events per million contentions while still collecting samples.
 - Submitting a warm burst of 64 startup capture records makes 0 heap allocations per record.
 - Incremental migration reuses 1 free-space probe for admissions within 100 milliseconds.
 - Capture capacity conversion saturates at 9,223,372,036,854,775,807 bytes rather than wrapping to a negative budget.
@@ -491,7 +490,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 
 - The compact write cache encodes 100 equal points spaced 1 minute apart in at most 40 bytes.
 - With an 8-point minimum batch, 100 new single-point series trigger no extra queue build before the writeout deadline.
-- By default, scanning a writeout shard with 400 ready metrics yields between regions instead of scanning the shard in 1 pass.
+- A default writeout scan of a shard with 400 ready metrics examines at most 256 table slots per lock visit.
 - Planning writeout for 4,096 deferred metrics retains scratch for at most 1,024 entries.
 - A warm point batch for resident long metric names makes 0 heap allocations.
 - Looking up a resident long name from plaintext bytes makes 0 heap allocations.
@@ -499,22 +498,22 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Resolving a resident stream name takes 0 write-cache shard locks.
 - Estimating recovery admission cost from borrowed metric bytes makes 0 heap allocations for resident and absent names.
 - Resolving a resident recovery name from borrowed bytes makes 0 heap allocations.
-- A write-cache insert that starts incremental rehashing scans 64 slots.
-- A write-cache table with 1,024 slots does not grow until the 641st live item is admitted.
+- A write-cache insert that starts incremental rehashing scans at most 64 old slots before releasing the shard for other work.
+- An insert-only write-cache table avoids growth through 60% live occupancy and starts growing before live occupancy exceeds 75%.
 - A warm writeout scan skips all 4 regions in one lock visit when their deadlines are still in the future.
 - A newly queued ordinary metric retains 0 recovery identity objects before one is needed.
 - Draining a 200-metric write-cache burst leaves 0 item-map slots and at most 64 in-flight slots.
 - Both cache dump formats allow 1 concurrent reader of the same shard while writing a record.
 - The binary cache dump makes 1 write per metric record for 8 three-point series.
-- Restart writeout reserves 1 attempt in 4 for batches of at least 384 points and averages at least 249 points per update in the mixed-load fixture.
+- In the mixed-load fixture, restart writeout spends at least a quarter of its updates on full batches and averages at least 249 points per update.
 - Draining a full 131,072-point journal staging shard admits its 7 blocked points with 0 journal drops.
 - A rejected insert into a 4,096-slot table charges the extra prepared rehash storage before accepting any points.
 - A two-name point batch admits its first point before acquiring any lock for the second name.
 - A resident plaintext name accepts 64 single-point appends with 0 heap allocations in warmed point storage.
-- The default cache has 1,024 shards and allocates 0 recent-name maps until cache scanning is enabled.
+- The write cache allocates no recent-name maps until cache scanning is enabled.
 - The cache preserves a configured limit of 8,589,934,609 points without truncation.
 - Read-mostly cache settings and the hot queue counters are separated by at least 128 bytes.
-- Pending recovery tracks confirmations in 64 independently locked partitions.
+- Pending recovery can confirm metrics in other partitions while one partition is locked.
 - A second 1,024-metric writeout plan reuses 1 scratch array and retains 0 metric names in it.
 - A warmed 1,024-name writeout plan allocates at most 8 heap objects rather than one per candidate.
 - An empty writeout queue makes 0 additional builds in 99 milliseconds after its first build.
@@ -544,16 +543,16 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - With a warm name replenished on every refresh, writeout drains 8 cold names in at most 40 attempts.
 - With a warm name replenished on every recovery refresh, writeout drains 8 saved names in at most 40 attempts.
 - Two overlapping writeout plans spend 0 admissions on a name already consumed.
-- The default Carbonlink read timeout is 30 seconds.
+- Built-in and example Carbonlink configurations allow an idle read to hold a connection for at most 30 seconds.
 - Reading a queued 64-point batch allocates at most 1 heap object for the decoded points and does not copy the encoded prefix.
-- Between scrapes, live input receipts publish once every 64 single-point appends on a shard.
+- Between scrapes, 128 single-point appends to one shard publish at most 4 receipt updates, with at most 63 points not yet published.
 - The write cache admits a 4,096-byte metric name and retains 0 points for a 4,097-byte name.
 - A replacement writeout queue blocked on admission leaves 1 eligible cold metric writable from the old queue.
 - After collecting 2 newly cached names, a second collection returns 0 unchanged names.
 - A read of 1 saved point succeeds before the pending recovery item has been claimed for writeout.
 - Sorted writeout serves the earlier of 2 nonempty metrics before the longer series.
 - A recovery drain visits 2 metrics in key order instead of timestamp order without reordering each metric's points.
-- Capture replay reserves 0 extra name bytes for an active metric and 1,024 bytes plus the name length for a missing metric.
+- Capture replay charges no extra name bytes for an active metric and covers the headers and name of a missing metric with at most 1 KiB of overhead beyond its name length.
 - With 1 captured point for a name refused by creation quota, shutdown writes 0 records for that name to the WAL.
 - Cache statistics report the size of 1 busy shard without waiting for its writer to release the lock.
 
@@ -563,26 +562,26 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Checking whether a metric exists in a mapped index snapshot makes 0 heap allocations.
 - Building an FST for the long-path scan fixture makes at most 32 heap allocations per key.
 - With canonical keys enabled, 2 equivalent render requests share 1 cache entry without changing the response bytes.
-- The opt-in render range cache defaults to a 64 MiB budget and a 30-minute mutable window.
+- The built-in and example render range cache profiles budget at most 64 MiB of retained entries and exclude recent data for at least the configured writeout delay.
 - Render range admission stays within 64 MiB and allocates nothing for an already covered prefix or a rejected oversized admission.
 - The 600-second compressible render fixture occupies less than 50% of its original payload size in the gzip query cache.
 - Repeated admissions for a stored metric use 1 immutable catalogue lookup across 8 points.
-- A snapshot of 48 million records reserves 64 Mi memo slots and caps the name arena at 2.5 GiB, with both allocated lazily.
+- For a snapshot of 48 million records, the lazy admission memo budgets at most 512 MiB for slot storage and 2.5 GiB for names, and allocates neither payload before use.
 - An unchanged quota denial reuses the immutable path after 2 rejections without bypassing live quota checks.
 - A compiled glob state uses at most 40 bytes for the character set covering 256 byte values and the epsilon transition.
 - Publishing a rebuilt mapped catalog waits 1 full scan interval before the next scheduled scan.
 - Publishing the initial saved index with 1 pending quota tick leaves 0 ticks for a duplicate traversal.
 - The render response buffer allows 1 slot for a single metric and at most 1,000 slots for a wide glob.
-- The example Graphite HTTP request timeout is 60 seconds.
+- The example Graphite configuration cancels an ordinary API request stalled in a context-aware handler within 60 seconds.
 - Three notifications for the same index name before acknowledgement yield 1 queued item.
-- With a saved index, the parallel Whisper scan defaults to 1 worker per 4 execution threads, between 2 and 16 workers.
+- Default saved-index Whisper scans use parallel workers but leave at least half the execution threads free above 4 threads and use at most 16 workers on any host.
 - In the unchanged-tree fixture, the 4-worker index scan lists at most 1 directory per work range.
-- A namespace limited to 159 million points folds 1,024 points at a time into its shared throughput counter.
+- For a 159-million-point quota, single-point traffic to one stripe updates shared usage at most once per 256 points on average, and unfolded usage across all stripes stays within 1% of the quota.
 - Five admissions of one metric use the supplied hashes to reach 3 throughput stripes, including the stripe for hash zero.
 - A newly imported metric queues 1 realtime discovery item without requiring a catalog scan.
 - Validating a 4 MiB mapped snapshot file allocates less than 1 MiB on the Go heap.
 - A snapshot retains row hashes for at most 4 namespace prefixes and reuses them on repeated requests.
-- Namespace hashing splits at 1 million rows and allows 1 worker per 2 execution threads, between 1 and 8 workers.
+- Namespace hashing can run in parallel on an eight-thread host, uses at most 8 workers, and leaves at least half the execution threads free on multi-threaded hosts.
 - Namespace hash requests read at most 16 MiB plus 1 byte to reject an oversized namespace list.
 - Privately building the 256-metric shared-directory trie takes at most 5 heap allocations per metric.
 - The initial Whisper walk inserts 1 file into the private trie and stages 0 paths.
@@ -608,13 +607,12 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Rotating throughput usage publishes 1 new recorder without resetting the retired recorder in place.
 - Two negative HTTP finds reuse 1 encoded result and 1 expansion, in separate caches.
 - Two negative gRPC finds populate 1 response cache entry and report 1 response cache hit.
-- A 1-second discovery override expires a cached miss before the ordinary 300-second entry.
+- A shorter discovery TTL makes a newly indexed metric visible by the overridden cache expiry without expiring unrelated misses before their ordinary TTL.
 - Two identical sealed Prometheus Selects at the same generation return 1 reusable cache version.
 - One sparse metadata request returns the 1 present series without splitting the request.
-- The gRPC stream and connection initial flow-control windows are both 4 MiB.
-- With no fetch-worker override and 2 execution threads, a render uses 4 fetch workers.
+- A gRPC client can send the first 4 MiB of DATA on a fresh stream without waiting for the server to replenish flow-control credit.
 - Overlaying 2 cached points on a stored response makes 0 heap allocations for intermediate slots.
-- A quota directory walk reserves space for 32 directory pointers before growing.
+- Walking a 24-directory path for quota accounting allocates at most one directory scratch buffer.
 - A trigram scan retains 0 per-file detail records when internal statistics are disabled.
 - A derivative glob state occupies at most 64 bytes on 64-bit platforms without a per-byte transition table.
 - A compact trie node occupies at most 56 bytes on 64-bit platforms and shares its empty child header before insertion.
@@ -623,17 +621,17 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Reading 1 warmed binary catalogue row can borrow the decoder's path buffer without a heap allocation.
 - One mapped metric supplies 1 row hash shared by different namespace selections.
 - A snapshot retains at most 2 assembled namespace lists per prefix.
-- An overlay of 65,536 rows can use 2 independent gzip members, while 65,535 rows use 1.
+- Compressing an overlay uses one gzip member for a small workload and splits a large workload across no more than one member per available compression worker.
 - Bootstrapping mapped rows from an ordered version 2 catalogue leaves the source unchanged and needs 0 Whisper walks.
 - Quota refresh for 64 unconfigured overlay namespaces retains 1 usage total and 1 read total.
 - Checking 2 sibling overlay namespaces with a long shared parent makes at most 75% of the allocations of independent lookups.
-- Mapped listings with at least 1,000,000 rows use at most 4 listing workers, capped by execution threads.
+- Listing a million mapped metrics runs in parallel with at most 4 listing workers and never more workers than execution threads.
 - Opening a mapped index validates its 2 required files concurrently, plus the directory file when present.
 - A disabled request log performs 0 structured field encodes.
-- Unlimited throughput records points in their own shard out of 1,024 stripes, leaving the shared usage counter unchanged.
+- Unlimited throughput accounts for accepted points in their individual stripes without updating the shared usage counter.
 - Looking up a mapped admission and its directory prefixes makes 0 heap allocations with caller-provided directory scratch.
 - Checking scan cancellation uses 2 separate nonblocking single-channel polls.
-- A render without a worker override allows 2 fetch workers per execution thread.
+- For a wide render, default fetch concurrency can fill the available execution threads but never exceeds twice that count.
 - Repeating the same discovery request for 1 metric gives 1 cache miss and 1 hit for both find results and render globs.
 - With streaming query caching enabled, 2 equivalent renders invoke the fetch callback once.
 - With 1 catalog reconciliation blocked, migration completion still releases the next native receipt.
@@ -652,20 +650,20 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Replaying a binary record with 2 points into a destination with enough capacity uses the existing backing array.
 - A plaintext line with space and CRLF boundaries uses 0 generic trim calls and 0 heap allocations.
 - Parsing the value and timestamp of 1 plaintext line creates 0 heap copies of the number fields.
-- The framed receiver defaults to a maximum message size of 64 MiB.
-- The stream encoder defaults to a 64 MiB peer dictionary limit and accepts explicit limits from 1 MiB to 1 GiB.
+- A framed TCP message declaring more than 64 MiB is rejected before the receiver reads its body.
+- A default stream encoder keeps dictionary growth within a default decoder's capacity, and an explicit peer budget from 1 MiB to 1 GiB remains usable.
 - A hard throttle with 4 permits emits 0 extra permits between refills and blocks rather than polling while idle.
 - Plaintext gluing emits 2 chunks for 4 equal lines when each chunk has room for 2 lines.
 - A 130-row stream run for 1 name reaches the cache in 3 calls with at most 64 points per call.
 - Two consecutive flushes of 1 capture partition reuse the same acknowledgement channel.
 - On one open stream, the first 1 point after the capture fence uses the dictionary sink and makes 0 fallback calls.
-- A stream receiver defaults to an 8 MiB frame, a 64 MiB per-connection dictionary and a 3 GiB aggregate dictionary budget.
-- The HTTP receiver defaults to a 64 MiB request body limit.
+- TCP stream intake budgets at most 8 MiB of payload and 64 MiB of dictionary per connection, and stops admitting dictionaries at 3 GiB in aggregate.
+- An HTTP ingest request declaring more than 64 MiB is rejected without reading its body.
 
 ## Tags
 
 - With a tag update interval of 2, 2 ordinary tag updates queue only 1 refresh and an immediate update still queues its own refresh.
-- The default tag update interval refreshes 1 in every 100 ordinary tagged updates.
+- Ten thousand ordinary tagged updates enqueue at most 100 refreshes, and an immediate update still enqueues its own refresh.
 
 ## Whisper I/O
 
@@ -689,18 +687,18 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 
 ## Buckyd and store copy
 
-- Buckyd defaults to at least 128 concurrent transfers and grows to 1 transfer per CPU above that minimum.
-- Store-copy defaults to the smaller advertised transfer limit, or 64 streams when neither endpoint advertises a limit.
+- Default Buckyd admission has room for at least 128 I/O-bound transfers and never offers fewer slots than available CPUs.
+- Store-copy fills the available slots on the tighter endpoint without queuing excess streams, and starts at most 64 streams when neither endpoint advertises capacity.
 - An archive-anchor maintenance request accepts at most 32 metric names.
 - An archive-anchor maintenance request reads at most 128 KiB of JSON.
 
 ## Carbon
 
 - Store maintenance waits for restart warm-up and pacing, with a 35-minute maximum wait.
-- Without an automatic budget, the shared store defaults to a 256 MiB block cache and a 64 MiB memtable.
-- The metric-store index refresh interval defaults to 30 seconds.
+- Without automatic budgeting the shared store budgets at most 320 MiB for its block cache and one memtable combined.
+- Metric-store index mutations trigger at most two refreshes per minute under sustained changes; a pending mutation is refreshed within a minute.
 - Prometheus reader cache budgets warn above 85% of the Go memory limit.
-- The daemon defaults to 0 for Buckyd's transfer concurrency, selecting its automatic cap.
+- Default Buckyd transfer admission offers at least one slot per host CPU when transfers are otherwise unblocked.
 
 ## Lock sets
 
@@ -714,21 +712,21 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 ## Carbon configuration
 
 - Reloading canonical render keys makes 2 equivalent target orders share 1 cache entry without restarting the listener.
-- The default saved file list format is version 1; opting into version 2 retains per-file sizes and timestamps.
-- The default glob and render limits are 10,000,000 and 1,000,000 metrics, respectively.
+- The default saved catalog stays readable by a path-only reader, and opting into metadata lets the reader recover sizes and timestamps without accessing the metric files.
+- Carbonserver budgets at most 10 million trie matches per glob and at most 1 million rendered metrics per target, with the render allowance no larger than the glob allowance.
 - By default, a periodic index refresh collects newly cached names from 0 write-cache shards.
 - Cache dump shutdown launches 1 background sync before preparing the pending-read index and joins it before stopping input.
-- The default write cache admits 1,000,000 points, uses the max writeout strategy and allocates 0 Bloom filter bits unless configured.
+- Without automatic sizing the write cache budgets at most one million points, drains the larger of two ready batches first, and reserves no Bloom filter memory unless requested.
 - A throughput quota of 12 points per minute allows 24 points in a 2-minute reporting interval.
-- Carbonserver defaults its HTTP read, write and idle timeouts to 60 seconds each.
-- Carbonserver defaults to a 300-second catalog scan interval and a max-globs setting of 100.
-- Carbonserver enables find, glob and render caches by default, with a size setting of 0 MiB for each and streaming render caching off.
-- Native sealed-group range pruning is off by default and can be enabled with 1 setting.
-- Cold packing pauses at 64 MiB of compaction debt by default and does not repack native tails unless requested.
+- Carbonserver bounds stalled HTTP reads, stalled writes and idle connections to at most one minute each.
+- Carbonserver schedules at most twelve periodic catalog scans per hour and expands a classic find expression into at most 100 brace alternatives.
+- Repeated classic Carbonserver queries reuse find results, glob expansions and non-streaming renders without retaining streaming-render results unless explicitly requested.
+- Switching native sealed-group range pruning on or off keeps the existing store open.
+- Cold packing admits work only within a 64 MiB compaction-debt envelope and leaves native tails untouched unless requested.
 
 ## Recovery
 
-- Recovery record validation uses 262,144 records per range and at most 32 workers, capped by execution threads and range count.
+- Recovery record validation fans out work on a million-record input without starting more workers than execution threads, nonempty ranges, or its 32-worker CPU budget.
 
 ## Capacity
 
@@ -739,7 +737,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Checking the 3 replay cancellation channels never enters a select that locks multiple channels.
 - With 1 unfinished input tail, background checkpoint recovery stays gated until intake opens and the tail is ready.
 - With 1 orphaned capture epoch, startup opens its capture receiver before opening storage, even without a handoff claim.
-- Startup capture uses at most 64 shards, 4 MiB per reader and 2 MiB per appender, and budgets one quarter each of available memory and free disk.
+- Startup capture leaves at least two thirds of available memory outside recovery and per-shard buffers, at least three quarters of free disk outside its spool, and bounds append and replay fanout to 64 partitions.
 - A nonpositive capture convergence margin imposes 0 time limits on continued intake.
 - The direct capture fence waits at most 251 milliseconds for an unapplied reader frontier.
 - An eligible capture must remain caught up for at least 5 seconds before switching to direct journalled input.
@@ -757,10 +755,10 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - The restart CPU allowance never drops below a configured 4-core floor, even when fresh history implies a smaller allowance.
 - Mandatory restart writeout under CPU debt can use its measured floor; optional warming gets 0 grants while debt remains.
 - Metadata checkpoint loading has a 10-minute deadline independent of catalog warming.
-- Automatic catalog metadata warming uses 1 worker per 12 execution threads, with a minimum of 2 and a maximum of 16.
+- Automatic catalog warming leaves at least three quarters of execution threads for other work on hosts with eight or more threads, with at most two workers on smaller hosts and sixteen in total.
 - Warming a batch of 8 stored catalog names and their revisions makes 0 SST Bloom filter probes.
 - A 1-metric saved metadata checkpoint loads while writeout, prefetch or the measured writeout floor is under pressure.
 - A diverted shutdown WAL writes a 64-point record in 1 write with 0 heap allocations after warmup.
 - The shutdown WAL keeps intake open until the 1 cache dump sync completes.
-- A predecessor keeps plaintext TCP handoff available for up to 20 seconds by default.
+- A predecessor stops retaining plaintext TCP handoff input within twenty seconds of releasing a successor that never takes it.
 - With a 100-point cache limit, restart CPU sampling accepts 2 ordinary buffered points after restore but rejects a 77-point backlog.

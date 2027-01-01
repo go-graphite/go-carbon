@@ -219,29 +219,47 @@ func TestPerfThroughputWindow(t *testing.T) {
 	}
 }
 
-// Unlimited throughput records points in their own shard out of 1,024 stripes, leaving the shared usage counter unchanged.
+// Unlimited throughput accounts for accepted points in their individual stripes without updating the shared usage counter.
 func TestPerfThroughputStripes(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
 	if _, err := index.applyQuotas(time.Hour, &Quota{Pattern: "/", Throughput: math.MaxInt64}); err != nil {
 		t.Fatal(err)
 	}
-	const name = "ordinary.metric"
-	if index.throughputThrottle(points.OnePoint(name, 1, 1)) {
-		t.Fatal("unlimited throughput rejected a point")
-	}
 	recorder := index.throughputs.load("/").dpRecorder()
-	stripe := helper.HashString(name) % 1024
-	if len(recorder.stripes) != 1024 || recorder.stripes[stripe].n.Load() != 1 || recorder.dataPoints != 0 || recorder.total() != 1 {
-		t.Fatalf("stripe %d records %d; shared counter=%d, total=%d", stripe, recorder.stripes[stripe].n.Load(), recorder.dataPoints, recorder.total())
+	expected := make(map[uint64]int64)
+	const count = 64
+	for number := range count {
+		name := fmt.Sprintf("ordinary.metric.%d", number)
+		if index.throughputThrottle(points.OnePoint(name, 1, 1)) {
+			t.Fatal("unlimited throughput rejected a point")
+		}
+		expected[helper.HashString(name)%uint64(len(recorder.stripes))]++
+	}
+	if len(expected) < 2 || recorder.dataPoints != 0 || recorder.total() != count {
+		t.Fatalf("%d points map to %d stripes; shared usage=%d; recorded total=%d", count, len(expected), recorder.dataPoints, recorder.total())
+	}
+	for stripe := range recorder.stripes {
+		if got, want := recorder.stripes[stripe].n.Load(), expected[uint64(stripe)]; got != want {
+			t.Fatalf("stripe %d records %d points, want %d", stripe, got, want)
+		}
 	}
 }
 
-// A quota directory walk reserves space for 32 directory pointers before growing.
+// Walking a 24-directory path for quota accounting allocates at most one directory scratch buffer.
 func TestPerfQuotaDirectoryScratch(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
-	directories, missing := index.metricDirs(points.OnePoint("new.metric", 1, 1))
-	if !missing || len(directories) == 0 || cap(directories) != 32 {
-		t.Fatalf("directory scratch: missing=%t, len=%d cap=%d", missing, len(directories), cap(directories))
+	prefix := strings.Repeat("nested/", 24)
+	if _, err := index.insert("/"+prefix+"known.wsp", 0, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	metric := points.OnePoint(strings.ReplaceAll(prefix, "/", ".")+"missing", 1, 1)
+	var directories []*trieNode
+	var missing bool
+	if allocs := testing.AllocsPerRun(10, func() { directories, missing = index.metricDirs(metric) }); !raceDetector && allocs > 1 {
+		t.Fatalf("24-directory quota walk made %g allocations, want at most 1", allocs)
+	}
+	if !missing || len(directories) != 25 {
+		t.Fatalf("missing=%t, visited %d directories, want a miss under 24 directories plus the root", missing, len(directories))
 	}
 }
 
@@ -464,11 +482,12 @@ func TestPerfNamespaceListBudget(t *testing.T) {
 	}
 }
 
-// An overlay of 65,536 rows can use 2 independent gzip members, while 65,535 rows use 1.
+// Compressing an overlay uses one gzip member for a small workload and splits a large workload across no more than one member per available compression worker.
 func TestPerfCompressedCatalogueMembers(t *testing.T) {
-	for _, count := range []int{65535, 65536} {
+	const workers = 2
+	for _, count := range []int{16_384, 131_072} {
 		var compressed bytes.Buffer
-		if err := writeFLCv2Members(&compressed, count, 2, func(_ int, entry *FLCEntry) {
+		if err := writeFLCv2Members(&compressed, count, workers, func(_ int, entry *FLCEntry) {
 			entry.Path = "/metric.wsp"
 		}); err != nil {
 			t.Fatal(err)
@@ -487,8 +506,12 @@ func TestPerfCompressedCatalogueMembers(t *testing.T) {
 			}
 			members++
 		}
-		if members != 1+count/65536 {
-			t.Fatalf("%d rows produced %d gzip members", count, members)
+		want := 1
+		if count > 16_384 {
+			want = workers
+		}
+		if members != want {
+			t.Fatalf("%d rows produced %d gzip members with %d available workers, want %d", count, members, workers, want)
 		}
 	}
 }

@@ -68,12 +68,22 @@ func TestPerfSealedReadCacheMapShrink(t *testing.T) {
 	}
 }
 
-// The sparse frame cache has a 32 MiB per-reader budget.
+// A Prometheus sparse reader retains at least 16 MiB of recently read frames under a sequential scan while keeping total frame residency within 32 MiB.
 func TestPerfSparseFrameCacheBudget(t *testing.T) {
 	root, _ := importDiscoveryFixture(t)
 	reader := openTestReader(t, root, ReaderOptions{SparseIndexMinAge: time.Hour})
 	cache := reader.indexCache.sparseFrames
-	if !cache.fits((32<<20)-320) || cache.fits((32<<20)-319) {
-		t.Fatalf("sparse frame admission uses %d bytes, want 32 MiB", cache.budget)
+	frame := make([]byte, 32<<10)
+	for number := range (40 << 20) / len(frame) {
+		cache.put(blockKey{frame: uint64(number)}, frame, int64(len(frame)))
+		if used := cache.snapshot().bytes; used > 32<<20 {
+			t.Fatalf("sparse frame cache charged %d bytes, above 32 MiB", used)
+		}
+	}
+	last := (40 << 20) / len(frame)
+	for number := last - (16<<20)/len(frame); number < last; number++ {
+		if _, ok := cache.get(blockKey{frame: uint64(number)}); !ok {
+			t.Fatalf("sparse frame %d is missing from the most recent 16 MiB", number)
+		}
 	}
 }
