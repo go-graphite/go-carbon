@@ -11,7 +11,8 @@ import (
 const promImmediateGroupSize = 16
 
 func (p *PrometheusStore) reservePromJournalGroup(writes []promWrite) error {
-	size := inputlog.RequestGroupHeaderBytes
+	// int64 keeps the 2 GiB intake limit representable on 32-bit builds.
+	size := int64(inputlog.RequestGroupHeaderBytes)
 	for _, w := range writes {
 		remaining := prompart.MaxIntakeJournalBytes - size
 		charge := p.journalGroupCharge(w.promRequest, remaining)
@@ -40,7 +41,7 @@ func (p *PrometheusStore) collectPromWrites(writes []promWrite) ([]promWrite, *p
 	}
 
 	deadline := time.Now().Add(p.journalGroupWindow)
-	remaining := p.journalGroupBytes - inputlog.RequestGroupHeaderBytes
+	remaining := int64(p.journalGroupBytes - inputlog.RequestGroupHeaderBytes)
 	remaining -= p.journalGroupCharge(writes[0].promRequest, remaining)
 	if remaining <= 0 {
 		return writes, nil
@@ -101,7 +102,7 @@ func (p *PrometheusStore) collectPromWriteGroups(groups chan<- []promWrite) {
 // Charge a conservative encoded bound before admission can mutate series or
 // clock state. Typed and auxiliary writes and oversized scalar requests use
 // the ordinary singleton commit path and the journal's object size limit.
-func (p *PrometheusStore) journalGroupCharge(req promRequest, budget int) int {
+func (p *PrometheusStore) journalGroupCharge(req promRequest, budget int64) int64 {
 	if budget <= 0 || !req.aux.Empty() || len(req.head) != 0 || req.ruler != nil {
 		return budget + 1
 	}
@@ -115,12 +116,12 @@ func (p *PrometheusStore) journalGroupCharge(req promRequest, budget int) int {
 			return budget + 1
 		}
 		raw += 2*int64(len(s.Name)) + 64 + 32*int64(len(s.Data))
-		if raw > int64(budget) {
+		if raw > budget {
 			return budget + 1
 		}
 	}
-	if raw > int64(budget) {
+	if raw > budget {
 		return budget + 1
 	}
-	return protowire.SizeBytes(p.encoder.zstd.MaxEncodedSize(int(raw)))
+	return int64(protowire.SizeBytes(p.encoder.zstd.MaxEncodedSize(int(raw))))
 }
