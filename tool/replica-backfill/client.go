@@ -40,6 +40,7 @@ func (s series) at(ts int64) (float64, bool) {
 
 type clientStats struct {
 	requests, retries, failures, bytesOut, bytesIn atomic.Int64
+	suppliedPoints                                 atomic.Int64
 	// Each attempt has one result: ok (2xx or 404), throttled (429), retry
 	// (another failure that is retried) or error (a failure that ends the
 	// request).

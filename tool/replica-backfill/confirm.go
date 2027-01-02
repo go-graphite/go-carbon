@@ -25,8 +25,7 @@ func (e *engine) writeConfirmed(ctx context.Context, pts []point) (err error) {
 	e.stats.submitted.Add(int64(len(pts)))
 	defer func() {
 		if err != nil {
-			e.stats.confirmationFailures.Add(1)
-			err = fmt.Errorf("%w: %w", errUnconfirmed, err)
+			err = e.confirmationError(err)
 		}
 	}()
 	delay := e.cfg.confirmDelay
@@ -39,31 +38,13 @@ func (e *engine) writeConfirmed(ctx context.Context, pts []point) (err error) {
 		if err := waitConfirmation(ctx, delay); err != nil {
 			return err
 		}
-		names := make([]string, 0)
-		seen := make(map[string]bool)
-		for _, p := range pts {
-			if !seen[p.name] {
-				names = append(names, p.name)
-				seen[p.name] = true
-			}
-		}
-		got, err := e.local.fetchFresh(ctx, names, e.cfg.from-1, e.cfg.until)
+		pts, err = e.readConfirmation(ctx, pts, false)
 		if err != nil {
-			return fmt.Errorf("receiver confirmation: %w", err)
+			return err
 		}
-		missing := pts[:0]
-		for _, p := range pts {
-			v, ok := got[p.name].at(p.ts)
-			if !ok || math.Float64bits(v) != math.Float64bits(p.value) {
-				missing = append(missing, p)
-			}
-		}
-		e.stats.confirmed.Add(int64(len(pts) - len(missing)))
-		pts = missing
 		if len(pts) == 0 {
 			return nil
 		}
-		e.stats.unconfirmedObservations.Add(int64(len(pts)))
 		log.Printf("ERROR: receiver has not confirmed %d points (possible quota drops); batch is not checkpointed, retry=%d/%d", len(pts), attempt, e.cfg.confirmRetries)
 		if attempt >= e.cfg.confirmRetries {
 			return fmt.Errorf("receiver confirmation exhausted: %d points still unconfirmed; lower -write-rate and resume with the same checkpoint", len(pts))
@@ -78,6 +59,54 @@ func (e *engine) writeConfirmed(ctx context.Context, pts []point) (err error) {
 		e.stats.resentBatches.Add(1)
 		e.stats.resentPoints.Add(int64(len(pts)))
 	}
+}
+
+func (e *engine) confirmationError(err error) error {
+	e.stats.confirmationFailures.Add(1)
+	return fmt.Errorf("%w: %w", errUnconfirmed, err)
+}
+
+// readConfirmation fetches once and keeps only missing or unequal points.
+func (e *engine) readConfirmation(ctx context.Context, pts []point, sample bool) ([]point, error) {
+	got, err := e.fetchConfirmation(ctx, pts)
+	if err != nil {
+		return nil, err
+	}
+	return e.keepUnconfirmed(pts, got, sample), nil
+}
+
+func (e *engine) fetchConfirmation(ctx context.Context, pts []point) (map[string]series, error) {
+	names := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, p := range pts {
+		if !seen[p.name] {
+			names = append(names, p.name)
+			seen[p.name] = true
+		}
+	}
+	got, err := e.local.fetchFresh(ctx, names, e.cfg.from-1, e.cfg.until)
+	if err != nil {
+		return nil, fmt.Errorf("receiver confirmation: %w", err)
+	}
+	return got, nil
+}
+
+func (e *engine) keepUnconfirmed(pts []point, got map[string]series, sample bool) []point {
+	missing := pts[:0]
+	for _, p := range pts {
+		s := got[p.name]
+		v, ok := s.at(p.ts)
+		if !ok || math.Float64bits(v) != math.Float64bits(p.value) {
+			if sample && len(missing) < 5 {
+				log.Printf("unconfirmed metric=%q ts=%d start=%d step=%d value_present=%t",
+					p.name, p.ts, s.Start, s.Step, ok && !math.IsNaN(v))
+			}
+			missing = append(missing, p)
+		}
+	}
+	e.stats.confirmed.Add(int64(len(pts) - len(missing)))
+	e.stats.unconfirmedObservations.Add(int64(len(missing)))
+	return missing
 }
 
 func waitConfirmation(ctx context.Context, delay time.Duration) error {

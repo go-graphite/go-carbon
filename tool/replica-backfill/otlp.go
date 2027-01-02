@@ -172,7 +172,7 @@ func (e *engine) otlpMetrics(start, now time.Time, base []otlpKV, running bool) 
 	m.counter("replica_backfill_resent_batches", "Batch retries after unconfirmed writes.", s.resentBatches.Load())
 	m.counter("replica_backfill_points_resent", "Points rewritten after unconfirmed writes.", s.resentPoints.Load())
 	m.counter("replica_backfill_confirmation_failures", "Batches whose receiver confirmation failed.", s.confirmationFailures.Load())
-	m.gauge("replica_backfill_points_unconfirmed", "Submitted points not yet read back from the receiver.", max(0, s.submitted.Load()-s.confirmed.Load()))
+	m.gauge("replica_backfill_points_unconfirmed", "Submitted points still awaiting confirmation, excluding names set aside after settle.", s.unconfirmedPoints())
 	m.counter("replica_backfill_step_mismatches", "Metrics a replica returned at another step.", s.stepMismatch.Load())
 	type target struct {
 		kind string
