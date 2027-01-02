@@ -114,10 +114,19 @@ func pairingRelative(value any) (string, bool) {
 	return path, true
 }
 
+// pairingCargoTarget reports Cargo's build directory: a target directory beside a Cargo.toml.
+func pairingCargoTarget(path, name string) bool {
+	if name != "target" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(filepath.Dir(path), "Cargo.toml"))
+	return err == nil
+}
+
 func pairingParseConfig(source string) (pairingConfig, bool) {
 	config := pairingConfig{
 		skip: map[string]bool{".git": true, "vendor": true, "node_modules": true,
-			"target": true, "dist": true, "build": true, ".venv": true},
+			"dist": true, "build": true, ".venv": true},
 		helpers: []string{"test", "it"},
 		caps:    map[string]int{"behaviour": 25, "performance": 30},
 	}
@@ -527,7 +536,8 @@ func pairingCheck(root string) ([]string, error) {
 			return err
 		}
 		rel = filepath.ToSlash(rel)
-		if entry.IsDir() && rel != "." && (config.skip[entry.Name()] || config.skip[rel]) {
+		skipped := config.skip[entry.Name()] || config.skip[rel] || pairingCargoTarget(path, entry.Name())
+		if entry.IsDir() && rel != "." && skipped {
 			return filepath.SkipDir
 		}
 		if entry.Type().IsRegular() && pairingLanguage(entry.Name()) != "" {
