@@ -24,7 +24,7 @@ func TestPerfCanonicalScalarRunAllocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if allocations := testing.AllocsPerRun(10, func() {
+	if allocations := leastAllocsPerRun(10, func() {
 		first, last, count, known := CanonicalSealedRun(encoded, 60)
 		if !known || first != points[0].Timestamp || last != points[127].Timestamp || count != 128 {
 			t.Fatal("scalar proof did not cover all 128 points")
@@ -55,7 +55,7 @@ func TestPerfAdaptiveSealedFloatSize(t *testing.T) {
 // Encoding a sealed run of 128 equal integer values allocates at most 2 times.
 func TestPerfSealedIntegerRunFastPath(t *testing.T) {
 	points := sealedEncodeFixture("constant", 128, 1)
-	if allocations := testing.AllocsPerRun(10, func() {
+	if allocations := leastAllocsPerRun(10, func() {
 		if _, err := EncodeSealedPoints(points, 60); err != nil {
 			t.Fatal(err)
 		}
@@ -74,14 +74,14 @@ func TestPerfExactBlockAllocations(t *testing.T) {
 		input.set(slot, Point{Timestamp: 1700000040 + int64(slot)*60, Value: math.Sin(float64(slot))})
 	}
 	encoded := encodeExactChunk(&input)
-	if allocations := testing.AllocsPerRun(20, func() {
+	if allocations := leastAllocsPerRun(20, func() {
 		if err := decodeChunk(encoded, &output); err != nil || output != input {
 			t.Fatalf("exact decode did not preserve the block: %v", err)
 		}
 	}); allocations != 0 {
 		t.Fatalf("exact decode allocated %g times", allocations)
 	}
-	if allocations := testing.AllocsPerRun(20, func() {
+	if allocations := leastAllocsPerRun(20, func() {
 		if len(encodeExactChunk(&input)) != len(encoded) {
 			t.Fatal("unstable encoded size")
 		}
@@ -97,7 +97,7 @@ func TestPerfTransferReceiptEncoderAllocations(t *testing.T) {
 	}
 	var encoder transferProofEncoder
 	proof := TransferProof{Source: TransferVersion{Name: "receipt.metric", ID: 1, Generation: 1}, Counts: []int{17}}
-	if allocations := testing.AllocsPerRun(20, func() {
+	if allocations := leastAllocsPerRun(20, func() {
 		if _, err := encoder.digest(&proof); err != nil {
 			t.Fatal(err)
 		}

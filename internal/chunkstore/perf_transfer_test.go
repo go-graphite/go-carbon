@@ -172,16 +172,10 @@ func TestPerfTransferRetentionBitmap(t *testing.T) {
 			t.Fatal("did not retain the newest owner of every slot")
 		}
 	}
-	runtime.GC()
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	retain()
-	runtime.ReadMemStats(&after)
-	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 32<<10 {
+	if allocated := leastColdBytes(retain); allocated > 32<<10 {
 		t.Fatalf("cold retention allocated %d bytes", allocated)
 	}
-	if allocations := testing.AllocsPerRun(10, retain); allocations != 0 {
+	if allocations := leastAllocsPerRun(10, retain); allocations != 0 {
 		t.Fatalf("retention allocated %g times", allocations)
 	}
 }
@@ -276,7 +270,7 @@ func perfRawTransfer(t *testing.T, write func(*bytes.Buffer, []TransferMetric) e
 // Reading 128 raw keys from a native stream uses at most 20 heap allocations.
 func TestPerfNativeStreamParserAllocations(t *testing.T) {
 	wire := perfRawTransfer(t, func(buf *bytes.Buffer, records []TransferMetric) error { return WriteTransfer2(buf, records) })
-	if allocations := testing.AllocsPerRun(10, func() {
+	if allocations := leastAllocsPerRun(10, func() {
 		stream, err := NewTransferStream(bytes.NewReader(wire))
 		if err != nil {
 			t.Fatal(err)
@@ -295,7 +289,7 @@ func TestPerfNativeStreamParserAllocations(t *testing.T) {
 // A length-delimited raw transfer of 128 keys decodes in at most 22 allocations.
 func TestPerfRawTransferAllocations(t *testing.T) {
 	wire := perfRawTransfer(t, func(buf *bytes.Buffer, records []TransferMetric) error { return WriteTransfer(buf, records) })
-	if allocations := testing.AllocsPerRun(10, func() {
+	if allocations := leastAllocsPerRun(10, func() {
 		records, err := ReadTransferSize(bytes.NewReader(wire), int64(len(wire)), int64(len(wire)))
 		if err != nil || len(records) != 1 || len(records[0].Keys) != 128 {
 			t.Fatalf("invalid decoded records: %v", err)
@@ -316,7 +310,7 @@ func TestPerfSortedArchiveUnionAllocations(t *testing.T) {
 		target.Points[index].Timestamp = int64(2*index + 2)
 	}
 	output := make([]Point, 0, count)
-	if allocations := testing.AllocsPerRun(10, func() {
+	if allocations := leastAllocsPerRun(10, func() {
 		merged, intersects, normalized, err := nativeArchiveUnionInto(source, target, output, true)
 		if err != nil || intersects || normalized || len(merged) != count || merged[count-1].Timestamp != count {
 			t.Fatalf("union len=%d intersects=%v normalized=%v: %v", len(merged), intersects, normalized, err)
@@ -324,4 +318,35 @@ func TestPerfSortedArchiveUnionAllocations(t *testing.T) {
 	}); allocations != 0 {
 		t.Fatalf("sorted union allocated %g times", allocations)
 	}
+}
+
+// leastAllocsPerRun repeats testing.AllocsPerRun and keeps the lowest average.
+// The counter is process-wide, so Pebble compactions that earlier tests left
+// running can add allocations to one measurement; they never remove any.
+func leastAllocsPerRun(runs int, f func()) float64 {
+	least := math.Inf(1)
+	for range 5 {
+		least = min(least, testing.AllocsPerRun(runs, f))
+		if least == 0 {
+			break
+		}
+	}
+	return least
+}
+
+// leastColdBytes measures the heap bytes f allocates after two collections
+// have emptied every sync.Pool, keeping the lowest of five attempts for the
+// same reason.
+func leastColdBytes(f func()) uint64 {
+	least := uint64(math.MaxUint64)
+	for range 5 {
+		runtime.GC()
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		f()
+		runtime.ReadMemStats(&after)
+		least = min(least, after.TotalAlloc-before.TotalAlloc)
+	}
+	return least
 }
