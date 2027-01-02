@@ -57,7 +57,7 @@ func TestPrometheusJournalGroupBoundaries(t *testing.T) {
 		p := testJournalCollector(t, time.Second, 32<<20)
 		req := promRequest{tenant: "one"}
 		first := promWrite{promRequest: req}
-		p.journalGroupBytes = inputlog.RequestGroupHeaderBytes + 2*p.journalGroupCharge(req, 32<<20) - 1
+		p.journalGroupBytes = inputlog.RequestGroupHeaderBytes + int(2*p.journalGroupCharge(req, 32<<20)) - 1
 		p.writes <- promWrite{promRequest: promRequest{tenant: "two"}}
 		start := time.Now()
 		group, next := p.collectPromWrites([]promWrite{first})
@@ -100,7 +100,7 @@ func TestPrometheusJournalGroupChargeBoundsScalarFrame(t *testing.T) {
 	req := promRequest{tenant: "one", batch: []prom.WriteSeries{{
 		Name: "one|metric", Data: make([]points.Point, 100),
 	}}}
-	charge := p.journalGroupCharge(req, p.journalGroupBytes)
+	charge := p.journalGroupCharge(req, int64(p.journalGroupBytes))
 	for i := range req.batch[0].Data {
 		ts := int64(i * (1 << 20))
 		req.batch[0].Data[i] = points.Point{Timestamp: ts, Value: math.Float64frombits(uint64(i) * 0xa2e9b8373)}
@@ -108,7 +108,7 @@ func TestPrometheusJournalGroupChargeBoundsScalarFrame(t *testing.T) {
 	}
 	req.head = bytes.Repeat([]byte{1}, len(req.batch[0].Name)+44)
 	payload, err := p.encoder.encode(req)
-	if err != nil || protowire.SizeBytes(len(payload)) > charge {
+	if err != nil || int64(protowire.SizeBytes(len(payload))) > charge {
 		t.Fatalf("payload size=%d charge=%d err=%v", len(payload), charge, err)
 	}
 	if got := p.journalGroupCharge(req, 1024); got <= 1024 {
