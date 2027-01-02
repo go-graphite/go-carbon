@@ -346,9 +346,7 @@ func (c *expirationPressureCache) load(now time.Time, sample func() (int64, uint
 }
 
 func (s *Store) expirationStalled() bool {
-	s.stallMu.Lock()
-	defer s.stallMu.Unlock()
-	return !s.stallSince.IsZero()
+	return !s.writeStallSnapshot().since.IsZero()
 }
 
 // ExpirationPressure shares L0/debt samples for at most one second. The active

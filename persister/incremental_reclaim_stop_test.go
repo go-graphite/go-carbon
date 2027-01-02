@@ -12,7 +12,8 @@ import (
 func TestDeferredReclaimStopWaitsForPruningWorker(t *testing.T) {
 	r := reclaimTestQueue()
 	db := &reclaimCompletionStore{}
-	p := &Whisper{rootPath: t.TempDir(), incrementalStore: db, reclaim: r}
+	p := &Whisper{rootPath: t.TempDir(), incrementalStore: db}
+	p.reclaim.Store(r)
 	dir := filepath.Join(p.rootPath, "leaf")
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)

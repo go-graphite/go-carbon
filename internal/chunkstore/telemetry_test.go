@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/pebble"
 	"github.com/cockroachdb/pebble/vfs"
 )
 
@@ -15,16 +16,31 @@ func TestTelemetryNeverWaitsForControlLocks(t *testing.T) {
 	}
 	defer s.Close()
 	s.StopBackground()
+	if err := s.SetCompactionRate(12345); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := s.TelemetryStats(); !ok {
+		t.Fatal("missing initial telemetry")
+	}
+	s.writeStallBegin(pebble.WriteStallBeginInfo{Reason: "testing"})
+	defer s.writeStallEnd()
 	c := s.compactionControl
 	for _, mu := range []*sync.Mutex{&c.mu, &c.pacer.mu, &c.flushPacer.mu, &s.stallMu, &s.coldPack.mu, &s.relayout.guard.mu, &s.relayout.reclaim.mu, &s.sidecars.mu} {
 		mu.Lock()
-		done := make(chan bool, 1)
-		go func() { _, _, ok := s.TelemetryStats(); done <- ok }()
+		type observation struct {
+			stats Stats
+			ok    bool
+		}
+		done := make(chan observation, 1)
+		go func() {
+			stats, _, ok := s.TelemetryStats()
+			done <- observation{stats, ok}
+		}()
 		select {
-		case ok := <-done:
+		case got := <-done:
 			mu.Unlock()
-			if ok {
-				t.Fatal("busy control snapshot accepted")
+			if !got.ok || got.stats.CompactionRate != 12345 || got.stats.WriteStalls != 1 {
+				t.Fatalf("busy control snapshot: available=%v rate=%d stalls=%d", got.ok, got.stats.CompactionRate, got.stats.WriteStalls)
 			}
 		case <-time.After(time.Second):
 			mu.Unlock()

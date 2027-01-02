@@ -104,7 +104,7 @@ func TestStartupCaptureDiskPressureMetrics(t *testing.T) {
 	app := &App{}
 	app.startupCaptureState.Store(s)
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: app})
+	reg.MustRegister(newMigrationCollector(app))
 	check := func(over, paused, fallback float64) {
 		t.Helper()
 		families, err := reg.Gather()

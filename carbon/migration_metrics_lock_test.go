@@ -36,7 +36,7 @@ func TestMigrationMetricsScrapeDoesNotWaitForShard(t *testing.T) {
 			defer unlock()
 
 			registry := prometheus.NewRegistry()
-			registry.MustRegister(&migrationCollector{app: &App{Cache: core}})
+			registry.MustRegister(newMigrationCollector(&App{Cache: core}))
 			handler := promhttp.HandlerFor(registry, promhttp.HandlerOpts{})
 			response := httptest.NewRecorder()
 			done := make(chan struct{})
@@ -62,35 +62,76 @@ func TestMigrationMetricsScrapeDoesNotWaitForShard(t *testing.T) {
 // Startup holds the lifecycle write lock across storage/checkpoint recovery.
 // The actual HTTP handler must still complete, including startup telemetry.
 func TestMigrationMetricsScrapeDuringStartup(t *testing.T) {
-	app := &App{}
-	s := &startupInput{sealed: make(chan struct{})}
-	s.size.Store(123)
-	s.fallback.Store(true)
-	app.startupCaptureState.Store(s)
+	path, cfg := newSharedAppConfig(t, defaultSharedTestSchema)
+	cfg.Prometheus.Enabled = true
+	cfg.Buckyd.Enabled = false
+	writeSharedConfig(t, path, cfg)
 	reg := prometheus.NewPedanticRegistry()
-	reg.MustRegister(&migrationCollector{app: app})
-	app.Lock()
-	defer app.Unlock()
-	done := make(chan struct{})
-	response := httptest.NewRecorder()
+	app := New(path)
+	app.PromRegisterer = reg
+	if err := app.ParseConfig(); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer app.Stop()
+
+	capture := &startupInput{sealed: make(chan struct{})}
+	capture.size.Store(123)
+	app.startupCaptureState.Store(capture)
+
+	locked, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go func() {
-		defer close(done)
-		promhttp.HandlerFor(reg, promhttp.HandlerOpts{}).ServeHTTP(response, httptest.NewRequest("GET", "/metrics", nil))
+		app.Lock()
+		close(locked)
+		<-release
+		app.Unlock()
+		close(stopped)
 	}()
-	select {
-	case <-done:
-		if response.Code != 200 || !strings.Contains(response.Body.String(), "migration_metrics_skipped_total 1\n") || !strings.Contains(response.Body.String(), "startup_capture_bytes 123\n") {
-			t.Fatal(response.Body.String())
+	<-locked
+	unlock := sync.OnceFunc(func() { close(release); <-stopped })
+	defer unlock()
+
+	handler := promhttp.HandlerFor(reg, promhttp.HandlerOpts{})
+	for range 8 {
+		response := httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handler.ServeHTTP(response, httptest.NewRequest("GET", "/metrics", nil))
+		}()
+		select {
+		case <-done:
+			if response.Code != http.StatusOK {
+				t.Fatalf("scrape status %d: %s", response.Code, response.Body.String())
+			}
+			for _, line := range []string{
+				"startup_capture_bytes 123\n",
+				"pebble_write_stalls_total ",
+				"cache_overflow_dropped_points_total ",
+				"pebble_compactions_total{",
+				"pebble_flush_bytes_total ",
+				"store_metadata_cache_bytes ",
+				"persister_pebble_write_failures_total ",
+				"migration_metrics_skipped_total 0\n",
+			} {
+				if !strings.Contains(response.Body.String(), line) {
+					t.Errorf("missing scrape sample %q", line)
+				}
+			}
+		case <-time.After(time.Second):
+			unlock()
+			<-done
+			t.Fatal("scrape blocked on startup lifecycle lock")
 		}
-	case <-time.After(time.Second):
-		t.Fatal("scrape blocked on startup lifecycle lock")
 	}
 }
 
 func TestStartupHTTPMetricsAndPprof(t *testing.T) {
 	app := &App{}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: app})
+	reg.MustRegister(newMigrationCollector(app))
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	mux.Handle("/debug/pprof/goroutine", pprof.Handler("goroutine"))
@@ -117,7 +158,7 @@ func TestStartupCaptureDirectGauge(t *testing.T) {
 	s := &startupInput{sealed: make(chan struct{})}
 	app.startupCaptureState.Store(s)
 	registry := prometheus.NewPedanticRegistry()
-	registry.MustRegister(&migrationCollector{app: app})
+	registry.MustRegister(newMigrationCollector(app))
 	for _, direct := range []bool{false, true} {
 		s.direct.Store(direct)
 		families, err := registry.Gather()

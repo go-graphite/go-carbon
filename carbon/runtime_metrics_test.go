@@ -13,7 +13,7 @@ import (
 func TestRuntimeMetricsDuringLifecycleLock(t *testing.T) {
 	app := &App{}
 	r := prometheus.NewPedanticRegistry()
-	r.MustRegister(runtimeWaitCollector{}, &migrationCollector{app: app})
+	r.MustRegister(runtimeWaitCollector{}, newMigrationCollector(app))
 	app.Lock()
 	done := make(chan struct{})
 	response := httptest.NewRecorder()
@@ -29,7 +29,7 @@ func TestRuntimeMetricsDuringLifecycleLock(t *testing.T) {
 		<-done
 		t.Fatal("scrape waited for app lifecycle lock")
 	}
-	for _, name := range []string{"# TYPE go_sync_mutex_wait_seconds_total counter", "go_sched_latency_seconds_bucket", "migration_metrics_skipped_total 1"} {
+	for _, name := range []string{"# TYPE go_sync_mutex_wait_seconds_total counter", "go_sched_latency_seconds_bucket", "migration_metrics_skipped_total 0\n"} {
 		if !strings.Contains(response.Body.String(), name) {
 			t.Fatal("missing", name, response.Body.String())
 		}

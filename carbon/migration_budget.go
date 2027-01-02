@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,14 +23,15 @@ type migrationBudget struct {
 	mu       sync.Mutex
 	ready    *sync.Cond
 	maximum  int
-	limit    int
-	active   int
+	limit    atomic.Int64
+	active   atomic.Int64
 	stopped  bool
 	accepted migrationControl
 }
 
 func newMigrationBudget(maximum int) *migrationBudget {
-	b := &migrationBudget{maximum: maximum, limit: 1}
+	b := &migrationBudget{maximum: maximum}
+	b.limit.Store(1)
 	b.ready = sync.NewCond(&b.mu)
 	return b
 }
@@ -37,19 +39,19 @@ func newMigrationBudget(maximum int) *migrationBudget {
 func (b *migrationBudget) acquire() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for !b.stopped && b.active >= b.limit {
+	for !b.stopped && b.active.Load() >= b.limit.Load() {
 		b.ready.Wait()
 	}
 	if b.stopped {
 		return false
 	}
-	b.active++
+	b.active.Add(1)
 	return true
 }
 
 func (b *migrationBudget) release() {
 	b.mu.Lock()
-	b.active--
+	b.active.Add(-1)
 	b.ready.Signal()
 	b.mu.Unlock()
 }
@@ -57,7 +59,12 @@ func (b *migrationBudget) release() {
 func (b *migrationBudget) status() (workers, active int, generation uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.limit, b.active, b.accepted.Generation
+	workers, active = b.metrics()
+	return workers, active, b.accepted.Generation
+}
+
+func (b *migrationBudget) metrics() (workers, active int) {
+	return int(b.limit.Load()), int(b.active.Load())
 }
 
 func (b *migrationBudget) stop() {
@@ -86,8 +93,8 @@ func (b *migrationBudget) refresh(path string, now time.Time) {
 		b.accepted = control
 		limit = control.Workers
 	}
-	if b.limit != limit {
-		b.limit = limit
+	if b.limit.Load() != int64(limit) {
+		b.limit.Store(int64(limit))
 		b.ready.Broadcast()
 	}
 }

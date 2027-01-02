@@ -46,7 +46,7 @@ func TestCollectorColdPackFailureLatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := prometheus.NewPedanticRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{MetricStore: db}})
+	reg.MustRegister(newMigrationCollector(&App{MetricStore: db}))
 	var conflicts, skipped, failures uint64
 	for pass, reason := range []string{"conflict", "skip", "failure", "conflict", "skip", "clean"} {
 		t.Run(fmt.Sprint(pass+1)+"-"+reason, func(t *testing.T) {
@@ -153,7 +153,7 @@ func TestCollectorColdPackLifecycle(t *testing.T) {
 	}
 	app := &App{}
 	reg := prometheus.NewPedanticRegistry()
-	reg.MustRegister(&migrationCollector{app: app})
+	reg.MustRegister(newMigrationCollector(app))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +164,7 @@ func TestCollectorColdPackLifecycle(t *testing.T) {
 		}
 	}
 	app.MetricStore = db
+	app.publishMigrationMetricSources()
 	check := func() {
 		t.Helper()
 		st, thaws := db.ColdPackStats(), whisperio.ColdPackThaws()

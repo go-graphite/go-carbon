@@ -25,7 +25,7 @@ func TestOnlineReclaimMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := prometheus.NewPedanticRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{MetricStore: db}})
+	reg.MustRegister(newMigrationCollector(&App{MetricStore: db}))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)

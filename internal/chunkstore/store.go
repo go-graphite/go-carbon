@@ -369,16 +369,12 @@ type Store struct {
 	operands           atomic.Uint64
 	readCacheEpoch     atomic.Uint64
 	compactionWorkers  atomic.Int64
-	telemetryPebble    atomic.Pointer[pebble.Metrics]
-	telemetryRange     atomic.Pointer[rangeCacheSnapshot]
-	telemetryAt        atomic.Int64
+	telemetryBackend   atomic.Pointer[storeBackendStats]
+	telemetryControls  atomic.Pointer[storeControlStats]
 	closeTimings       CloseTimings
 	openTimings        OpenTimings
 	stallMu            sync.Mutex
-	stallCount         uint64
-	stallDuration      time.Duration
-	stallSince         time.Time
-	stallReason        string
+	stallStats         atomic.Pointer[writeStallStats]
 	expirationPressure expirationPressureCache
 	reconcileCompared  atomic.Uint64
 	reconcileWritten   atomic.Uint64
@@ -836,6 +832,12 @@ func Open(dir string, options Options) (*Store, error) {
 	}
 	s.startCompactionController()
 	_ = s.SetFlushRate(options.FlushRate) // validated above
+	// Prime the fallback before the store is exposed to collectors. Take the
+	// control locks individually here, off the HTTP path.
+	s.telemetryControls.CompareAndSwap(nil, &storeControlStats{
+		pacing: s.compactionControl.stats(), cold: s.ColdPackStats(),
+		relayout: s.RelayoutStats(), sidecars: s.Sidecars(),
+	})
 	if s.continuation != nil {
 		s.startColdPack()
 	}
@@ -1462,20 +1464,20 @@ type Stats struct {
 }
 
 func (s *Store) Stats() Stats {
-	m := s.db.Metrics()
-	pacing := s.compactionControl.stats()
-	s.stallMu.Lock()
-	stalls, duration, reason := s.stallCount, s.stallDuration, s.stallReason
-	active := !s.stallSince.IsZero()
-	if active {
-		duration += time.Since(s.stallSince)
-	}
-	s.stallMu.Unlock()
-	return s.statsFrom(m, pacing, s.ColdPackStats(), s.RelayoutStats(), stalls, duration, reason, active, s.rangeCacheSnapshot())
+	backend := s.backendStats(s.db.Metrics())
+	return s.statsFrom(backend, &storeControlStats{
+		pacing: s.compactionControl.stats(), cold: s.ColdPackStats(), relayout: s.RelayoutStats(),
+	})
 }
 
-func (s *Store) statsFrom(m *pebble.Metrics, pacing compactionPacingStats, cold ColdPackStats, relayout RelayoutStats,
-	stalls uint64, duration time.Duration, reason string, active bool, rangeCache rangeCacheSnapshot) Stats {
+func (s *Store) statsFrom(backend *storeBackendStats, controls *storeControlStats) Stats {
+	m, rangeCache := backend.metrics, backend.rangeCache
+	pacing, cold, relayout := controls.pacing, controls.cold, controls.relayout
+	stall := s.writeStallSnapshot()
+	stalled := !stall.since.IsZero()
+	if stalled {
+		stall.duration += time.Since(stall.since)
+	}
 	var read, written, flushed uint64
 	var levelCompacted, levelRead [7]uint64
 	var levelBytes [7]int64
@@ -1486,8 +1488,7 @@ func (s *Store) statsFrom(m *pebble.Metrics, pacing compactionPacingStats, cold 
 		flushed += level.BytesFlushed
 		levelCompacted[i], levelRead[i], levelBytes[i], levelScores[i] = level.BytesCompacted, level.BytesRead, level.Size, level.Score
 	}
-	loads := s.blockLoadSlots.Stats()
-	reads := s.readSlots.Stats()
+	loads, reads := backend.loadSlots, backend.readSlots
 	stats := Stats{ColdPack: cold,
 		ReadCapacity: reads.Capacity, ReadsInProgress: reads.Outstanding, ReadsQueued: s.readQueued.Load(),
 		BlockLoadCapacity: loads.Capacity, BlockLoadsInProgress: loads.Outstanding, BlockLoadWaits: loads.NumHadToWait,
@@ -1503,7 +1504,7 @@ func (s *Store) statsFrom(m *pebble.Metrics, pacing compactionPacingStats, cold 
 		CompactionsInProgress: m.Compact.NumInProgress,
 		CompactionWorkers:     s.compactionWorkers.Load(), L0Sublevels: int64(m.Levels[0].Sublevels), L0Files: m.Levels[0].NumFiles, L0Bytes: m.Levels[0].Size,
 		CompactionReadBytes: read, CompactionWriteBytes: written, FlushWriteBytes: flushed,
-		WriteStalls: stalls, WriteStallNanos: int64(duration), WriteStallReason: reason, WriteStallActive: active,
+		WriteStalls: stall.count, WriteStallNanos: int64(stall.duration), WriteStallReason: stall.reason, WriteStallActive: stalled,
 		TableCacheEntries: m.TableCache.Count, TableCacheHits: m.TableCache.Hits, TableCacheMisses: m.TableCache.Misses,
 		LevelCompactedBytes: levelCompacted, LevelReadBytes: levelRead, LevelBytes: levelBytes, Relayout: relayout,
 		LevelTargetBytes: levelTargets(levelBytes, s.levelBase, s.levelMultiplier), LevelScores: levelScores,
@@ -1666,18 +1667,22 @@ func (s *Store) writeStallBegin(info pebble.WriteStallBeginInfo) {
 	s.compactionControl.stall(true)
 	s.stallMu.Lock()
 	defer s.stallMu.Unlock()
-	s.stallCount++
-	s.stallSince = time.Now()
-	s.stallReason = info.Reason
+	stall := s.writeStallSnapshot()
+	stall.count++
+	stall.since = time.Now()
+	stall.reason = info.Reason
+	s.stallStats.Store(&stall)
 }
 
 func (s *Store) writeStallEnd() {
 	s.compactionControl.stall(false)
 	s.stallMu.Lock()
 	defer s.stallMu.Unlock()
-	if !s.stallSince.IsZero() {
-		s.stallDuration += time.Since(s.stallSince)
-		s.stallSince = time.Time{}
+	stall := s.writeStallSnapshot()
+	if !stall.since.IsZero() {
+		stall.duration += time.Since(stall.since)
+		stall.since = time.Time{}
+		s.stallStats.Store(&stall)
 	}
 }
 

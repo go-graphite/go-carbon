@@ -363,6 +363,7 @@ func (s *Store) startCompactionController() {
 			case <-ticker.C:
 				v := s.compactionSample()
 				c.sample(time.Now(), v)
+				s.sampleTelemetryControls()
 			}
 		}
 	}()
@@ -372,10 +373,7 @@ func (s *Store) compactionSample() compactionSample {
 	m := s.db.Metrics()
 	// Metrics() takes Pebble's manifest lock. Publish the existing background
 	// observation instead of letting HTTP/Graphite collectors enter that lock.
-	s.telemetryPebble.Store(m)
-	rangeCache := s.rangeCacheSnapshot()
-	s.telemetryRange.Store(&rangeCache)
-	s.telemetryAt.Store(time.Now().UnixNano())
+	s.telemetryBackend.Store(s.backendStats(m))
 	var ingress uint64
 	for _, level := range m.Levels {
 		ingress += level.BytesFlushed + level.BytesIngested

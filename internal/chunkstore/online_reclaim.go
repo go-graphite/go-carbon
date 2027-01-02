@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cockroachdb/pebble"
@@ -105,7 +106,7 @@ type OnlineReclaimStatus struct {
 type onlineReclaimState struct {
 	run     sync.Mutex
 	mu      sync.Mutex
-	status  *OnlineReclaimStatus
+	status  atomic.Pointer[OnlineReclaimStatus]
 	live    idBits
 	cancel  context.CancelFunc
 	flushed <-chan struct{} // pending flush, retained across request cancellation
@@ -126,8 +127,8 @@ func (s *Store) protectUnpublishedIDs(first uint64) {
 }
 
 func (s *Store) loadOnlineReclaim() (OnlineReclaimStatus, error) {
-	if s.onlineReclaim.status != nil {
-		return *s.onlineReclaim.status, nil
+	if status := s.onlineReclaim.status.Load(); status != nil {
+		return *status, nil
 	}
 	var st OnlineReclaimStatus
 	b, c, err := s.db.Get(onlineReclaimKey)
@@ -141,7 +142,7 @@ func (s *Store) loadOnlineReclaim() (OnlineReclaimStatus, error) {
 	defer c.Close()
 	err = json.Unmarshal(b, &st)
 	if err == nil {
-		s.onlineReclaim.status = &st
+		s.onlineReclaim.status.Store(&st)
 	}
 	return st, err
 }
@@ -173,7 +174,7 @@ func (s *Store) saveOnlineReclaim(st OnlineReclaimStatus, batch *pebble.Batch) e
 	}
 	if err == nil {
 		s.onlineReclaim.mu.Lock()
-		s.onlineReclaim.status = &st
+		s.onlineReclaim.status.Store(&st)
 		s.onlineReclaim.mu.Unlock()
 	}
 	return err
@@ -315,10 +316,7 @@ func (s *Store) CancelOnlineReclaim() (OnlineReclaimStatus, error) {
 }
 
 func (s *Store) reclaimPressure(limit int64) bool {
-	s.stallMu.Lock()
-	stalled := !s.stallSince.IsZero()
-	s.stallMu.Unlock()
-	return stalled || onlineReclaimPressure(s.db.Metrics(), limit)
+	return !s.writeStallSnapshot().since.IsZero() || onlineReclaimPressure(s.db.Metrics(), limit)
 }
 
 func onlineReclaimPressure(m *pebble.Metrics, limit int64) bool {
@@ -540,12 +538,11 @@ func (s *Store) OnlineReclaimStep(ctx context.Context, resume bool) (st OnlineRe
 
 // OnlineReclaimTelemetry returns an in-memory observation without storage I/O.
 func (s *Store) OnlineReclaimTelemetry() OnlineReclaimStatus {
-	s.onlineReclaim.mu.Lock()
-	defer s.onlineReclaim.mu.Unlock()
-	if s.onlineReclaim.status == nil {
+	status := s.onlineReclaim.status.Load()
+	if status == nil {
 		return OnlineReclaimStatus{State: "idle"}
 	}
-	st := *s.onlineReclaim.status
+	st := *status
 	st.Buckets = nil
 	st.PendingLower = nil
 	st.PendingUpper = nil

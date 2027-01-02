@@ -25,7 +25,7 @@ func TestMigrationCollectorExportsFetchStages(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{MetricStore: db}})
+	reg.MustRegister(newMigrationCollector(&App{MetricStore: db}))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +72,7 @@ func TestMigrationCollectorExportsMutationHistoryLookups(t *testing.T) {
 		}
 	}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{MetricStore: db}})
+	reg.MustRegister(newMigrationCollector(&App{MetricStore: db}))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func TestMigrationCollectorReportsStoreAndMigration(t *testing.T) {
 	gather := func(app *App) map[string]float64 {
 		t.Helper()
 		reg := prometheus.NewRegistry()
-		reg.MustRegister(&migrationCollector{app: app})
+		reg.MustRegister(newMigrationCollector(app))
 		families, err := reg.Gather()
 		if err != nil {
 			t.Fatal(err)
@@ -153,12 +153,12 @@ func TestMigrationCollectorReportsStoreAndMigration(t *testing.T) {
 			t.Fatalf("%s=%v, want %d", name, got, want)
 		}
 	}
-	m.phase = "shared"
+	m.setPhase("shared", "")
 	values = gather(app)
 	if values["store_migration_running"] != 0 || values["store_migration_converted_total"] != 5 {
 		t.Fatalf("finished run: running = %v, converted = %v; want 0 and 5", values["store_migration_running"], values["store_migration_converted_total"])
 	}
-	m.phase = "files"
+	m.setPhase("files", "")
 	if values["pebble_compaction_rate_bytes"] != 123456 {
 		t.Fatal("compaction rate metric differs from configured budget")
 	}
@@ -182,7 +182,7 @@ func TestMigrationCollectorReportsStoreAndMigration(t *testing.T) {
 		}
 	}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: app})
+	reg.MustRegister(newMigrationCollector(app))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -214,7 +214,7 @@ func TestCollectorReportsStoredPoints(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{MetricStore: db}})
+	reg.MustRegister(newMigrationCollector(&App{MetricStore: db}))
 	check := func(points, metrics, timestamp float64) {
 		t.Helper()
 		families, err := reg.Gather()
@@ -271,7 +271,7 @@ func TestCollectorReportsPersisterTimingsAndMemory(t *testing.T) {
 	app := &App{Cache: c, Persister: persister.NewWhisper(t.TempDir(), nil, nil, nil, nil, nil, nil)}
 	stagetime.ObserveUpdate(3 * time.Millisecond)
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: app})
+	reg.MustRegister(newMigrationCollector(app))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +324,7 @@ func TestMigrationCollectorRelayoutPauseReasons(t *testing.T) {
 		time.Sleep(time.Millisecond)
 	}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{MetricStore: db}})
+	reg.MustRegister(newMigrationCollector(&App{MetricStore: db}))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +386,7 @@ func TestMigrationCollectorExportsTransferRequeues(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{Persister: p, MetricStore: db}})
+	reg.MustRegister(newMigrationCollector(&App{Persister: p, MetricStore: db}))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -423,7 +423,7 @@ func TestCollectorReportsCumulativeAdmissionRejections(t *testing.T) {
 	c.SetThrottle(func(*points.Points, bool) bool { return true })
 	c.Add(&points.Points{Metric: "rejected", Data: make([]points.Point, 7)})
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{Cache: c}})
+	reg.MustRegister(newMigrationCollector(&App{Cache: c}))
 	for range 2 {
 		c.Stat(func(string, float64) {})
 		families, err := reg.Gather()
@@ -468,7 +468,7 @@ func TestCollectorBalancesNameRefusalsAcrossIntakePaths(t *testing.T) {
 	// Repeated timestamps with a valid name remain separate unfinished input.
 	c.Add(points.OnePoint("accepted", 1, 10).Add(2, 10))
 	reg := prometheus.NewPedanticRegistry()
-	reg.MustRegister(&migrationCollector{app: &App{Cache: c}})
+	reg.MustRegister(newMigrationCollector(&App{Cache: c}))
 	for range 2 {
 		c.Stat(func(string, float64) {})
 		families, err := reg.Gather()
@@ -500,7 +500,7 @@ func TestPendingCheckpointMetrics(t *testing.T) {
 	app := &App{Cache: cache.New()}
 	app.pendingRecoveryFailures.Store(3)
 	registry := prometheus.NewRegistry()
-	registry.MustRegister(&migrationCollector{app: app})
+	registry.MustRegister(newMigrationCollector(app))
 	families, err := registry.Gather()
 	if err != nil {
 		t.Fatal(err)
@@ -567,11 +567,12 @@ func TestMigrationCollectorKeepsStoreMetricsWhileStateBusy(t *testing.T) {
 	p := persister.NewWhisper(t.TempDir(), nil, nil, nil, nil, nil, nil)
 	p.SetMetricStore(db)
 	app := &App{MetricStore: db, Persister: p}
-	m := &incrementalStoreMigration{maximum: 8, phase: "files"}
+	m := &incrementalStoreMigration{maximum: 8}
+	m.setPhase("files", "")
 	m.metrics.Store(17)
 	app.incrementalMigration.Store(m)
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: app})
+	reg.MustRegister(newMigrationCollector(app))
 	m.mu.Lock()
 	families, err := reg.Gather()
 	m.mu.Unlock()
@@ -594,8 +595,8 @@ func TestMigrationCollectorKeepsStoreMetricsWhileStateBusy(t *testing.T) {
 		}
 	}
 	for _, name := range []string{"store_migration_running", "store_migration_failed"} {
-		if found[name] {
-			t.Errorf("%s fabricated while migration state is busy", name)
+		if !found[name] {
+			t.Errorf("%s missing while migration state is busy", name)
 		}
 	}
 }
@@ -606,7 +607,7 @@ func TestMigrationCollectorKeepsBackendCountersWithoutStoreSnapshot(t *testing.T
 	// must still be readable; absence must never look like a healthy zero.
 	app := &App{MetricStore: &store.Store{}, Persister: persister.NewWhisper(t.TempDir(), nil, nil, nil, nil, nil, nil)}
 	reg := prometheus.NewRegistry()
-	reg.MustRegister(&migrationCollector{app: app})
+	reg.MustRegister(newMigrationCollector(app))
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatal(err)

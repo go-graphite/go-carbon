@@ -107,7 +107,7 @@ type Cache struct {
 	}
 
 	newMetricsChan   chan string
-	newMetricsQueue  *helper.MetricQueue
+	newMetricsQueue  atomic.Pointer[helper.MetricQueue]
 	newMetricCf      atomic.Pointer[indexFilter]
 	filterGeneration atomic.Uint64
 	metricExists     func(string) bool
@@ -294,7 +294,7 @@ func (c *Cache) SetMaxSize(maxSize uint64) {
 
 // SetBloomSize of bloom filter
 func (c *Cache) SetBloomSize(bloomSize uint64) {
-	if c.newMetricsQueue != nil {
+	if c.newMetricsQueue.Load() != nil {
 		c.newMetricCf.Store(nil)
 		return
 	}
@@ -324,13 +324,13 @@ func (c *Cache) SetNewMetricsChan(ch chan string) { c.newMetricsChan = ch }
 
 // SetNewMetricsQueue enables lossless, coalesced realtime notifications. Configure before input.
 func (c *Cache) SetNewMetricsQueue(q *helper.MetricQueue) {
-	c.newMetricsQueue = q
+	c.newMetricsQueue.Store(q)
 	if q != nil {
 		c.newMetricCf.Store(nil)
 	}
 }
 
-func (c *Cache) RealtimeIndexPending() int { return c.newMetricsQueue.Len() }
+func (c *Cache) RealtimeIndexPending() int { return c.newMetricsQueue.Load().Len() }
 
 // SetMetricExists avoids notifying the realtime index about metrics it already
 // contains. Configure this callback before starting ingestion.
@@ -340,8 +340,8 @@ func (*Cache) Stop() {}
 
 // Collect cache metrics
 func (c *Cache) Stat(send helper.StatCallback) {
-	if c.newMetricsQueue != nil {
-		send("realtimeIndexPending", float64(c.newMetricsQueue.Len()))
+	if q := c.newMetricsQueue.Load(); q != nil {
+		send("realtimeIndexPending", float64(q.Len()))
 	}
 	send("streamSeriesIndexBytes", float64(c.StreamSeriesIndexBytes()))
 	s := c.settings.Load().(*cacheSettings)
@@ -989,7 +989,7 @@ func (c *Cache) addWithRestoreHashed(p *points.Points, restored, recovered, imme
 		}
 		// if no bloom filter - just add metric to new channel
 		// if missed in cache, as it was before
-		if c.newMetricsQueue == nil && c.newMetricsChan != nil && c.newMetricCf.Load() == nil {
+		if c.newMetricsQueue.Load() == nil && c.newMetricsChan != nil && c.newMetricCf.Load() == nil {
 			sendMetricToNewMetricChan(c, p.Metric)
 		}
 	}
@@ -1075,10 +1075,10 @@ func (c *Cache) overflows(shard *Shard, s *cacheSettings, count int) bool {
 // holds under values.Metric. immediate makes the item eligible at once, as for
 // restored points that must not wait.
 func (c *Cache) addedLocked(shard *Shard, s *cacheSettings, values *item, count int, exists, immediate bool) {
-	if c.newMetricsQueue != nil {
+	if q := c.newMetricsQueue.Load(); q != nil {
 		if values.indexGeneration == 0 {
 			if c.metricExists == nil || !c.metricExists(values.Metric) {
-				c.newMetricsQueue.Add(values.Metric)
+				q.Add(values.Metric)
 			}
 			values.indexGeneration = 1
 		}

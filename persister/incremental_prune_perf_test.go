@@ -104,7 +104,7 @@ func TestConversionReclaimThroughputFixture(t *testing.T) {
 								}
 							}
 							select {
-							case p.reclaim.wake <- struct{}{}:
+							case p.reclaimer().wake <- struct{}{}:
 							default:
 							}
 						} else if _, err := p.ConvertFile(ctx, names[task]); err != nil {
@@ -122,7 +122,7 @@ func TestConversionReclaimThroughputFixture(t *testing.T) {
 				return
 			}
 			staged := time.Now()
-			r := p.reclaim
+			r := p.reclaimer()
 			if !stream {
 				r.mu.Lock()
 				for _, q := range r.dirs {

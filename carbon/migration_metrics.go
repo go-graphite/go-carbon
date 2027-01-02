@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/go-graphite/go-carbon/buckyd"
 	"github.com/go-graphite/go-carbon/cache"
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 	"github.com/go-graphite/go-carbon/internal/stagetime"
@@ -22,25 +23,47 @@ type migrationCollector struct {
 	skipped atomic.Uint64
 }
 
-var migrationSkippedDesc = prometheus.NewDesc("migration_metrics_skipped_total", "Scrapes skipped because application lifecycle or migration state was busy; other collectors remain available.", nil, nil)
+// migrationMetricSources is immutable once published. Its readers only use
+// telemetry that is safe while a component is being stopped or closed.
+type migrationMetricSources struct {
+	store     *store.Store
+	persister *persister.Whisper
+	cache     *cache.Cache
+	buckyd    *buckyd.Service
+	reanchor  *whisperio.ClassicReanchorPacer
+}
+
+// The lifecycle owner publishes once the components can serve metrics.
+func (app *App) publishMigrationMetricSources() {
+	app.migrationMetricSources.Store(&migrationMetricSources{
+		store: app.MetricStore, persister: app.Persister, cache: app.Cache,
+		buckyd: app.Buckyd, reanchor: app.reanchorPacer,
+	})
+}
+
+func newMigrationCollector(app *App) *migrationCollector {
+	app.publishMigrationMetricSources()
+	return &migrationCollector{app: app}
+}
+
+var migrationSkippedDesc = prometheus.NewDesc("migration_metrics_skipped_total", "Scrapes that skipped one or more migration collector observations because their source was busy or unavailable.", nil, nil)
 
 type metricSpec struct {
-	desc           *prometheus.Desc
-	kind           prometheus.ValueType
-	store          bool // reported only when a shared store is open
-	persister      bool // reported only when a persister runs
-	backendWrites  bool // independent atomic backend counters, emitted before optional snapshots
-	migrationState bool // requires the migration phase/failure mutex
-	migration      bool // reported only while a migration run exists, including after it finished
-	cache          bool // reported only when the write cache exists
-	value          func(*migrationSnapshot) float64
+	desc            *prometheus.Desc
+	kind            prometheus.ValueType
+	store           bool // reported only when a shared store is open
+	persister       bool // reported only when a persister runs
+	pendingRecovery bool // requires a complete checkpoint confirmation observation
+	migration       bool // reported only while a migration run exists, including after it finished
+	cache           bool // reported only when the write cache exists
+	value           func(*migrationSnapshot) float64
 }
 
 type migrationSnapshot struct {
 	orphanReclaim                         store.OnlineReclaimStatus
 	sidecars                              store.SidecarInventory
 	migration, running                    bool
-	migrationStateBusy                    bool
+	pendingRecoveryBusy                   bool
 	converted, points, reclaimed, resumed uint64
 	skipped                               uint64
 	inFlight, workers, maxWorkers         int
@@ -140,7 +163,7 @@ func importSidecarFoldCounts() []importFoldCount {
 
 var migrationMetricSpecs = func() []metricSpec {
 	spec := func(kind prometheus.ValueType, name, help string, v func(*migrationSnapshot) float64) metricSpec {
-		return metricSpec{desc: prometheus.NewDesc(name, help, nil, nil), kind: kind, migrationState: name == "store_migration_running" || name == "store_migration_failed", store: strings.HasPrefix(name, "pebble_") || strings.HasPrefix(name, "store_") && !strings.HasPrefix(name, "store_migration_"), value: v}
+		return metricSpec{desc: prometheus.NewDesc(name, help, nil, nil), kind: kind, store: strings.HasPrefix(name, "pebble_") || strings.HasPrefix(name, "store_") && !strings.HasPrefix(name, "store_migration_"), value: v}
 	}
 	counter := func(name, help string, v func(*migrationSnapshot) float64) metricSpec {
 		return spec(prometheus.CounterValue, name, help, v)
@@ -282,10 +305,10 @@ var migrationMetricSpecs = func() []metricSpec {
 	} {
 		get := backend.get
 		specs = append(specs,
-			backendWriteSpec("persister_"+backend.name+"_updates_total", "Committed persister updates to the "+backend.name+" backend (Pebble store or original whisper files).", func(s *migrationSnapshot) float64 { return float64(get(s).Updates) }),
-			backendWriteSpec("persister_"+backend.name+"_points_total", "Points committed to the "+backend.name+" backend.", func(s *migrationSnapshot) float64 { return float64(get(s).Points) }),
-			backendWriteSpec("persister_"+backend.name+"_write_failures_total", "Failed persister updates to the "+backend.name+" backend.", func(s *migrationSnapshot) float64 { return float64(get(s).Failures) }),
-			backendWriteSpec("persister_"+backend.name+"_write_seconds_total", "Seconds spent in successful "+backend.name+" backend updates.", func(s *migrationSnapshot) float64 { return get(s).Seconds }),
+			persisterSpec("persister_"+backend.name+"_updates_total", "Committed persister updates to the "+backend.name+" backend (Pebble store or original whisper files).", func(s *migrationSnapshot) float64 { return float64(get(s).Updates) }),
+			persisterSpec("persister_"+backend.name+"_points_total", "Points committed to the "+backend.name+" backend.", func(s *migrationSnapshot) float64 { return float64(get(s).Points) }),
+			persisterSpec("persister_"+backend.name+"_write_failures_total", "Failed persister updates to the "+backend.name+" backend.", func(s *migrationSnapshot) float64 { return float64(get(s).Failures) }),
+			persisterSpec("persister_"+backend.name+"_write_seconds_total", "Seconds spent in successful "+backend.name+" backend updates.", func(s *migrationSnapshot) float64 { return get(s).Seconds }),
 		)
 	}
 	specs = append(specs,
@@ -378,9 +401,9 @@ var migrationMetricSpecs = func() []metricSpec {
 		counter("store_metadata_cache_prewarm_failed_total", "Metrics the start's prewarm could not read.", func(s *migrationSnapshot) float64 { return float64(s.stats.stateCache.PrewarmFailed) }),
 		metricSpec{desc: prometheus.NewDesc("store_migration_working_bytes_reserved", "Conversion working bytes currently reserved.", nil, nil), kind: prometheus.GaugeValue, migration: true,
 			value: func(s *migrationSnapshot) float64 { return float64(s.workingReserved) }},
-		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_unclaimed_metrics", "Saved metric names not yet loaded into cache.", nil, nil), kind: prometheus.GaugeValue, cache: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Unclaimed) }},
-		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_confirmations", "Claimed checkpoint batches awaiting persistence confirmation before source retirement.", nil, nil), kind: prometheus.GaugeValue, cache: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Confirmations) }},
-		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_urgent_confirmations", "Claimed checkpoint batches awaiting persistence confirmation without a startup spread deadline.", nil, nil), kind: prometheus.GaugeValue, cache: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Urgent) }},
+		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_unclaimed_metrics", "Saved metric names not yet loaded into cache.", nil, nil), kind: prometheus.GaugeValue, cache: true, pendingRecovery: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Unclaimed) }},
+		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_confirmations", "Claimed checkpoint batches awaiting persistence confirmation before source retirement.", nil, nil), kind: prometheus.GaugeValue, cache: true, pendingRecovery: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Confirmations) }},
+		metricSpec{desc: prometheus.NewDesc("cache_pending_checkpoint_urgent_confirmations", "Claimed checkpoint batches awaiting persistence confirmation without a startup spread deadline.", nil, nil), kind: prometheus.GaugeValue, cache: true, pendingRecovery: true, value: func(s *migrationSnapshot) float64 { return float64(s.pendingRecovery.Urgent) }},
 		metricSpec{desc: prometheus.NewDesc("cache_points", "Points held in the write cache.", nil, nil), kind: prometheus.GaugeValue, cache: true,
 			value: func(s *migrationSnapshot) float64 { return float64(s.cachePoints) }},
 		metricSpec{desc: prometheus.NewDesc("cache_realtime_index_pending", "Distinct names waiting for realtime index insertion, including the current batch.", nil, nil), kind: prometheus.GaugeValue, cache: true,
@@ -463,12 +486,6 @@ func relayoutProgress(r store.RelayoutStats) float64 {
 
 func persisterSpec(name, help string, v func(*migrationSnapshot) float64) metricSpec {
 	return metricSpec{desc: prometheus.NewDesc(name, help, nil, nil), kind: prometheus.CounterValue, persister: true, value: v}
-}
-
-func backendWriteSpec(name, help string, v func(*migrationSnapshot) float64) metricSpec {
-	s := persisterSpec(name, help, v)
-	s.backendWrites = true
-	return s
 }
 
 var startupCaptureDescs = []*prometheus.Desc{
@@ -642,44 +659,23 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 			ch <- prometheus.MustNewConstMetric(startupCaptureDescs[i], kind, value)
 		}
 	}
+	var s migrationSnapshot
+	skipped := false
 	defer func() {
+		if skipped {
+			c.skipped.Add(1)
+		}
 		ch <- prometheus.MustNewConstMetric(migrationSkippedDesc, prometheus.CounterValue, float64(c.skipped.Load()))
 	}()
-	var s migrationSnapshot
-	var backendMetrics []prometheus.Metric
-	defer func() {
-		for _, metric := range backendMetrics {
-			ch <- metric
-		}
-	}()
-	// Start/reload/Stop can hold this lock for minutes. Never queue scrapes
-	// behind them: this used to accumulate hundreds of blocked HTTP handlers.
-	if !c.app.TryRLock() {
-		c.skipped.Add(1)
-		return
+	// Startup, reload and shutdown can hold the lifecycle lock while HTTP
+	// serves requests. All observations below use published component pointers.
+	sources := c.app.migrationMetricSources.Load()
+	if sources == nil {
+		sources = &migrationMetricSources{}
 	}
-	db, p, cache := c.app.MetricStore, c.app.Persister, c.app.Cache
-	if c.app.Buckyd != nil {
-		s.nativeRejected = c.app.Buckyd.NativeRejectedRequests()
-	}
-	// Pin the components until the snapshot is complete; Stop must not close
-	// Pebble while a scrape reads it. Release before sending metrics downstream.
-	locked := true
-	defer func() {
-		if locked {
-			c.app.RUnlock()
-		}
-	}()
-	// Backend write health is atomic and independent of advisory snapshots.
-	// Snapshot it while lifecycle-pinned, before any optional TryLock can skip
-	// the rest of this observation; emit after releasing the lifecycle lock.
-	if p != nil {
-		s.pebble, s.whisper = p.WriteStats()
-		for _, spec := range migrationMetricSpecs {
-			if spec.backendWrites {
-				backendMetrics = append(backendMetrics, prometheus.MustNewConstMetric(spec.desc, spec.kind, spec.value(&s)))
-			}
-		}
+	db, p, cache := sources.store, sources.persister, sources.cache
+	if sources.buckyd != nil {
+		s.nativeRejected = sources.buckyd.NativeRejectedRequests()
 	}
 	if m := c.app.incrementalMigration.Load(); m != nil {
 		s.migration = true
@@ -688,29 +684,17 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		s.reclaimed = m.unlinked.Load() + m.archived.Load()
 		s.maxWorkers, s.workers, s.inFlight = m.maximum, m.maximum, int(m.active.Load())
 		if m.budget != nil {
-			s.workers, s.inFlight, _ = m.budget.status()
+			s.workers, s.inFlight = m.budget.metrics()
 		}
-		if m.mu.TryLock() {
-			s.failed = m.failure != ""
-			// Keep completed counters while reporting no active conversions.
-			s.running = m.phase != "shared" && m.phase != "cancelled" && m.phase != "failed"
-			m.mu.Unlock()
-		} else {
-			// Only phase/failure are unavailable. Preserve independent atomic
-			// counters and store health, especially backend write failures.
-			s.migrationStateBusy = true
-			c.skipped.Add(1)
-		}
+		phase := m.currentPhase()
+		s.failed = phase.failure != ""
+		s.running = phase.phase != "shared" && phase.phase != "cancelled" && phase.phase != "failed"
 		s.waitingForSpace = m.spaceWaiting.Load() > 0
 		s.workingReserved = m.working.Load()
 	}
 	if p != nil {
-		pm, ok := p.MigrationMetrics()
-		if !ok {
-			c.skipped.Add(1)
-			return
-		}
 		s.persister = true
+		pm, _ := p.MigrationMetrics()
 		s.ioUsed, s.ioSlots = pm.IOUsed, pm.IOSlots
 		s.reclaimQueued, s.reclaim = pm.ReclaimQueued, pm.Reclaim
 		s.pebble, s.whisper = p.WriteStats()
@@ -724,8 +708,8 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 	if cache != nil {
 		var ok bool
 		if s.pendingRecovery, ok = cache.PendingRecoveryStats(); !ok {
-			c.skipped.Add(1)
-			return
+			s.pendingRecoveryBusy = true
+			skipped = true
 		}
 		s.cache, s.cachePoints, s.cacheMetrics = true, cache.Size(), cache.Len()
 		s.realtimeIndexPending = cache.RealtimeIndexPending()
@@ -738,42 +722,40 @@ func (c *migrationCollector) Collect(ch chan<- prometheus.Metric) {
 		s.admission = cache.AdmissionStats()
 	}
 	if db != nil {
-		s.orphanReclaim = db.OnlineReclaimTelemetry()
 		st, sidecars, ok := db.TelemetryStats()
-		if !ok {
-			c.skipped.Add(1)
-			return
-		}
-		s.store = true
-		s.storeSnapshotAge = db.TelemetryAge().Seconds()
-		s.sidecars = sidecars
-		s.stats = storeStatsView{proof: st.Proof, coldPack: st.ColdPack, thaws: whisperio.ColdPackThaws(), classicReanchors: whisperio.ClassicReanchors(), classicReanchorPace: c.app.reanchorPacer.Stats(),
-			ingestTables: st.IngestTables, ingestEntries: st.IngestEntries, ingestBytes: st.IngestBytes,
-			ingestL0Bytes: st.IngestL0Bytes, ingestOverlaps: st.IngestMemtableOverlaps,
-			transferBatchCommits: st.TransferBatchCommits, transferBatchEntries: st.TransferBatchEntries, transferBatchBytes: st.TransferBatchBytes,
-			transferMergeAppended: st.TransferMergeAppended, transferMergeAppendedClassic: st.TransferMergeAppendedClassic, transferMergeFallbacks: st.TransferMergeFallbacks,
-			flushBytes: st.FlushWriteBytes, compactionWriteBytes: st.CompactionWriteBytes, compactionReadBytes: st.CompactionReadBytes,
-			readCapacity: st.ReadCapacity, readsInProgress: st.ReadsInProgress, readsQueued: st.ReadsQueued,
-			blockLoadCapacity: st.BlockLoadCapacity, blockLoadsInProgress: st.BlockLoadsInProgress, blockLoadWaits: st.BlockLoadWaits,
-			diskBytes: st.DiskBytes, compactionDebt: st.CompactionDebt, memTableBytes: st.MemTableBytes, walBytes: st.WALBytes,
-			compactionRate: st.CompactionRate, compactionPacerBytes: st.CompactionPacerBytes, compactionPacerWaitNanos: st.CompactionPacerWaitNanos,
-			compactionPacerTargetRate: st.CompactionPacerTargetRate, compactionPacerAuto: st.CompactionPacerAuto, compactionPacerBypass: st.CompactionPacerBypass != "", compactionPacerBypasses: st.CompactionPacerBypasses,
-			flushRate: st.FlushRate, flushPacerTargetRate: st.FlushPacerTargetRate, flushPacerWaitNanos: st.FlushPacerWaitNanos, flushPacerBytes: st.FlushPacerBytes,
-			flushPacerAuto: st.FlushPacerAuto, flushPacerBypass: st.FlushPacerBypass != "", flushPacerBypasses: st.FlushPacerBypasses,
-			writeStalls: st.WriteStalls, writeStallSeconds: float64(st.WriteStallNanos) / 1e9,
-			l0Files: st.L0Files, l0Sublevels: st.L0Sublevels, compactionsInProgress: st.CompactionsInProgress,
-			cacheHits: st.CacheHits, cacheMisses: st.CacheMisses,
-			levelCompacted: st.LevelCompactedBytes, levelRead: st.LevelReadBytes, levelBytes: st.LevelBytes, levelTargets: st.LevelTargetBytes, levelScores: st.LevelScores,
-			relayout: st.Relayout, rangeDeletes: st.ContinuationRangeDeletes, invalidPoints: whisperio.InvalidContinuationPoints(), skippedBlockDeletes: whisperio.SkippedBlockDeletes(), unallocatedGroupSkips: whisperio.UnallocatedGroupSkips(), compactOnceRunning: st.CompactOnceRunning,
-			purgeFound: st.PurgeFound, purgeRemoved: st.PurgeRemoved, purgeRunning: st.PurgeRunning,
-			blockCacheBytes: st.CacheBytes, tableCacheEntries: st.TableCacheEntries, stateCache: st.StateCache,
-			compactionKinds: st.CompactionKinds, fs: st.FS, importFolds: importSidecarFoldCounts(), fetch: db.FetchTimings(),
+		if ok {
+			s.orphanReclaim = db.OnlineReclaimTelemetry()
+			s.store = true
+			s.storeSnapshotAge = db.TelemetryAge().Seconds()
+			s.sidecars = sidecars
+			s.stats = storeStatsView{proof: st.Proof, coldPack: st.ColdPack, thaws: whisperio.ColdPackThaws(), classicReanchors: whisperio.ClassicReanchors(), classicReanchorPace: sources.reanchor.Stats(),
+				ingestTables: st.IngestTables, ingestEntries: st.IngestEntries, ingestBytes: st.IngestBytes,
+				ingestL0Bytes: st.IngestL0Bytes, ingestOverlaps: st.IngestMemtableOverlaps,
+				transferBatchCommits: st.TransferBatchCommits, transferBatchEntries: st.TransferBatchEntries, transferBatchBytes: st.TransferBatchBytes,
+				transferMergeAppended: st.TransferMergeAppended, transferMergeAppendedClassic: st.TransferMergeAppendedClassic, transferMergeFallbacks: st.TransferMergeFallbacks,
+				flushBytes: st.FlushWriteBytes, compactionWriteBytes: st.CompactionWriteBytes, compactionReadBytes: st.CompactionReadBytes,
+				readCapacity: st.ReadCapacity, readsInProgress: st.ReadsInProgress, readsQueued: st.ReadsQueued,
+				blockLoadCapacity: st.BlockLoadCapacity, blockLoadsInProgress: st.BlockLoadsInProgress, blockLoadWaits: st.BlockLoadWaits,
+				diskBytes: st.DiskBytes, compactionDebt: st.CompactionDebt, memTableBytes: st.MemTableBytes, walBytes: st.WALBytes,
+				compactionRate: st.CompactionRate, compactionPacerBytes: st.CompactionPacerBytes, compactionPacerWaitNanos: st.CompactionPacerWaitNanos,
+				compactionPacerTargetRate: st.CompactionPacerTargetRate, compactionPacerAuto: st.CompactionPacerAuto, compactionPacerBypass: st.CompactionPacerBypass != "", compactionPacerBypasses: st.CompactionPacerBypasses,
+				flushRate: st.FlushRate, flushPacerTargetRate: st.FlushPacerTargetRate, flushPacerWaitNanos: st.FlushPacerWaitNanos, flushPacerBytes: st.FlushPacerBytes,
+				flushPacerAuto: st.FlushPacerAuto, flushPacerBypass: st.FlushPacerBypass != "", flushPacerBypasses: st.FlushPacerBypasses,
+				writeStalls: st.WriteStalls, writeStallSeconds: float64(st.WriteStallNanos) / 1e9,
+				l0Files: st.L0Files, l0Sublevels: st.L0Sublevels, compactionsInProgress: st.CompactionsInProgress,
+				cacheHits: st.CacheHits, cacheMisses: st.CacheMisses,
+				levelCompacted: st.LevelCompactedBytes, levelRead: st.LevelReadBytes, levelBytes: st.LevelBytes, levelTargets: st.LevelTargetBytes, levelScores: st.LevelScores,
+				relayout: st.Relayout, rangeDeletes: st.ContinuationRangeDeletes, invalidPoints: whisperio.InvalidContinuationPoints(), skippedBlockDeletes: whisperio.SkippedBlockDeletes(), unallocatedGroupSkips: whisperio.UnallocatedGroupSkips(), compactOnceRunning: st.CompactOnceRunning,
+				purgeFound: st.PurgeFound, purgeRemoved: st.PurgeRemoved, purgeRunning: st.PurgeRunning,
+				blockCacheBytes: st.CacheBytes, tableCacheEntries: st.TableCacheEntries, stateCache: st.StateCache,
+				compactionKinds: st.CompactionKinds, fs: st.FS, importFolds: importSidecarFoldCounts(), fetch: db.FetchTimings(),
+			}
+		} else {
+			skipped = true
 		}
 	}
-	c.app.RUnlock()
-	locked = false
 	for _, spec := range migrationMetricSpecs {
-		if spec.backendWrites || spec.migrationState && s.migrationStateBusy || spec.store && !s.store || spec.persister && !s.persister || spec.migration && !s.migration || spec.cache && !s.cache {
+		if spec.pendingRecovery && s.pendingRecoveryBusy || spec.store && !s.store || spec.persister && !s.persister || spec.migration && !s.migration || spec.cache && !s.cache {
 			continue
 		}
 		ch <- prometheus.MustNewConstMetric(spec.desc, spec.kind, spec.value(&s))

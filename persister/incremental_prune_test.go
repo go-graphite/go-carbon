@@ -44,7 +44,7 @@ func TestDeferredReclaimPrunesAfterSyncBeforeCompletion(t *testing.T) {
 func TestDeferredReclaimClosesPinnedRootOnStop(t *testing.T) {
 	p := &Whisper{rootPath: t.TempDir()}
 	p.SetDeferredReclaim(time.Hour)
-	file := p.reclaim.root
+	file := p.reclaimer().root
 	if file == nil {
 		t.Fatal("reclaim did not pin its root")
 	}

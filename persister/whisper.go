@@ -40,7 +40,6 @@ type Whisper struct {
 	helper.Stoppable
 	liveSettings             atomic.Pointer[whisperSettings]
 	reloadMu                 sync.Mutex
-	ioMu                     sync.RWMutex
 	recv                     func(chan bool) string
 	warmFirst                bool
 	warmPending              *warmReservations
@@ -122,11 +121,11 @@ type Whisper struct {
 	converting sync.Map
 	// reclaimedDirectories coalesces directory syncs after unlinking originals.
 	reclaimedDirectories directorySyncs
-	// reclaimMu serializes reclaimer lifecycle calls; workers only take ioMu.
+	// reclaimMu serializes reclaimer lifecycle calls.
 	reclaimMu sync.Mutex
 	// reclaim, when set, unlinks converted originals later in batches.
-	reclaim      *deferredReclaim
-	conversionIO *conversionSlot
+	reclaim      atomic.Pointer[deferredReclaim]
+	conversionIO conversionSlot
 	writeStats   persisterWriteStats
 	mockStore    func() (StoreFunc, func())
 	logger       *zap.Logger
