@@ -9,7 +9,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// The realtime Bloom filter uses the insert's routing hash for both membership checks and insertion.
+// spec: The realtime Bloom filter uses the insert's routing hash for both membership checks and insertion.
 func TestPerfRealtimeBloomReusesRoutingHash(t *testing.T) {
 	for _, seeded := range []bool{true, false} {
 		t.Run(fmt.Sprintf("seeded=%t", seeded), func(t *testing.T) {
@@ -48,7 +48,7 @@ func TestPerfRealtimeBloomReusesRoutingHash(t *testing.T) {
 	}
 }
 
-// A full 1-slot realtime channel never blocks point admission and retries the notification once space returns.
+// spec: A full 1-slot realtime channel never blocks point admission and retries the notification once space returns.
 func TestPerfRealtimeIndexRetriesAfterOverflow(t *testing.T) {
 	c := New()
 	c.SetBloomSize(100)

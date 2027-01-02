@@ -114,7 +114,7 @@ func TestWarmFirstPassesWarmNamesAndJoinsPrefetch(t *testing.T) {
 	}
 }
 
-// A restart budget of 2 CPUs and a steady rate of 100 updates per second allows 300 updates per second independently of the normal cap.
+// spec: A restart budget of 2 CPUs and a steady rate of 100 updates per second allows 300 updates per second independently of the normal cap.
 func TestPerfRestartCatchupUsesHistoryInsteadOfNormalCap(t *testing.T) {
 	budget := restartcpu.NewWithCPU(2, func() float64 { return 0 })
 	budget.SetSteadyRate(100)

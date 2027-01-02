@@ -64,7 +64,7 @@ func prewarmNames(prefix string, n int) iter.Seq[string] {
 	}
 }
 
-// Warming a batch of 8 stored catalog names and their revisions makes 0 SST Bloom filter probes.
+// spec: Warming a batch of 8 stored catalog names and their revisions makes 0 SST Bloom filter probes.
 func TestPerfPrewarmUsesOrderedSeeks(t *testing.T) {
 	const count = 8
 	ctx := context.Background()

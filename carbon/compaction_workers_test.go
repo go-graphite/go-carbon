@@ -2,7 +2,7 @@ package carbon
 
 import "testing"
 
-// Automatic compaction allocates at most half of execution threads on hosts with at least 8 threads, at most 4 workers on smaller hosts, and never more than the store can support.
+// spec: Automatic compaction uses at most half the execution threads on hosts with 8 or more, at most 4 workers on smaller hosts, and never exceeds store capacity.
 func TestPerfStoreCompactionWorkersDefault(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		for _, cpus := range []int{1, 8, 32, 64, 192, 384, 1024} {

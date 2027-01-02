@@ -248,7 +248,7 @@ func TestPromHistoryStreamSpoolUnavailable(t *testing.T) {
 	}
 }
 
-// Prometheus history Select stages at most 128 rows and 64 KiB in memory before spilling, without changing the response bytes.
+// spec: Prometheus history Select stages at most 128 rows and 64 KiB in memory before spilling, without changing the response bytes.
 func TestPerfSelectSpoolRowAndByteBatches(t *testing.T) {
 	const maxRows, maxBytes = 128, 64 << 10
 	for _, workload := range []struct{ rows, bytes int }{{maxRows + 1, 1}, {maxRows + 1, 1024}, {1, maxBytes + 1}} {

@@ -563,7 +563,7 @@ func TestS3BlockPublicationSharedSlots(t *testing.T) {
 	}
 }
 
-// Prometheus S3 publication reads back 0 bodies when a matching full-object checksum receipt is available.
+// spec: Prometheus S3 publication reads back 0 bodies when a matching full-object checksum receipt is available.
 func TestPerfS3WriterChecksumReceipts(t *testing.T) {
 	payload := []byte("verified payload")
 	pin := sha256.Sum256(payload)

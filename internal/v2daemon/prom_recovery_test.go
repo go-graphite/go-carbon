@@ -73,7 +73,7 @@ func TestPrometheusRecoveryFirstAnswerAcrossArchivesAndSeals(t *testing.T) {
 	closeArchiveTest(t, p)
 }
 
-// Recovery dispatches the first 4 jobs together with 4 execution threads even when all 4 jobs block.
+// spec: Recovery dispatches the first 4 jobs together with 4 execution threads even when all 4 jobs block.
 func TestPerfPromRecoveryPoolBoundsAndDispatch(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })

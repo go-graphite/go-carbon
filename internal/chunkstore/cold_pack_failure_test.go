@@ -56,7 +56,7 @@ func TestColdPackUnownedCandidate(t *testing.T) {
 	})
 }
 
-// An online cold-pack pass with 1 failed metric still packs all 3 blocks of the next metric before the retry interval.
+// spec: An online cold-pack pass with 1 failed metric still packs all 3 blocks of the next metric before the retry interval.
 func TestPerfColdPackContinuesAfterFailure(t *testing.T) {
 	pebbleSynctest(t, func(t *testing.T) {
 		codec := &parallelCursorCodec{before: func(_ context.Context, name string, _ uint64) error {

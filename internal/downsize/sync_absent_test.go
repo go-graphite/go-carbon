@@ -41,7 +41,7 @@ func (f *absenceProbeFixture) Fetch(ctx context.Context, store string, names []s
 	return f.fakeSync.Fetch(ctx, store, names, from, until)
 }
 
-// In the two-archive absence fixture, finding a recent metric needs only 1 digest probe on that source.
+// spec: In the two-archive absence fixture, finding a recent metric needs only 1 digest probe on that source.
 func TestPerfSyncAbsenceProbes(t *testing.T) {
 	t.Parallel()
 	testSyncAbsenceStopsOnlyAfterStorePresence(t, false)

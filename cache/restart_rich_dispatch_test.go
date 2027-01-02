@@ -141,7 +141,7 @@ func restartFixtureTake(t *testing.T, c *Cache) *points.Points {
 	return p
 }
 
-// In the mixed-load fixture, restart writeout spends at least a quarter of its updates on full batches and averages at least 249 points per update.
+// spec: In the mixed-load fixture, restart writeout spends at least a quarter of its updates on full batches and averages at least 249 points per update.
 func TestPerfRestartRichDispatchCheckpointPrefix(t *testing.T) {
 	t.Parallel()
 	const thin, full, updates = 2048, 512, 512

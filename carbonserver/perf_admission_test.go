@@ -7,7 +7,7 @@ import (
 	"unsafe"
 )
 
-// For a snapshot of 48 million records, the lazy admission memo budgets at most 512 MiB for slot storage and 2.5 GiB for names, and allocates neither payload before use.
+// spec: For a snapshot of 48 million records, the lazy admission memo budgets at most 512 MiB for slot storage and 2.5 GiB for names, and allocates neither payload before use.
 func TestPerfSnapshotMemoSizing(t *testing.T) {
 	memo := newSnapshotAdmissionMemo(48_000_000)
 	if bytes := uint64(len(memo.pages)) * uint64(memo.slotsPerPage) * uint64(unsafe.Sizeof(atomic.Uint64{})); bytes == 0 || bytes > 512<<20 {
@@ -28,7 +28,7 @@ func TestPerfSnapshotMemoSizing(t *testing.T) {
 	}
 }
 
-// Repeated admissions for a stored metric use 1 immutable catalogue lookup across 8 points.
+// spec: Repeated admissions for a stored metric use 1 immutable catalogue lookup across 8 points.
 func TestPerfSnapshotAdmissionMemo(t *testing.T) {
 	const name = "namespace.metric"
 	index := newAdmissionTestTrie(t, []string{name}, true, nil)
@@ -47,7 +47,7 @@ func TestPerfSnapshotAdmissionMemo(t *testing.T) {
 	}
 }
 
-// Default saved-index Whisper scans use parallel workers but leave at least half the execution threads free above 4 threads and use at most 16 workers on any host.
+// spec: Default saved-index Whisper scans use parallel workers but leave at least half the execution threads free above 4 threads and use at most 16 workers on any host.
 func TestPerfParallelScanWorkers(t *testing.T) {
 	listener := &CarbonserverListener{
 		trieIndex: true, concurrentIndex: true, whisperData: "whisper",
@@ -66,7 +66,7 @@ func TestPerfParallelScanWorkers(t *testing.T) {
 	}
 }
 
-// A compiled glob state uses at most 40 bytes for the character set covering 256 byte values and the epsilon transition.
+// spec: A compiled glob state uses at most 40 bytes for the character set covering 256 byte values and the epsilon transition.
 func TestPerfGlobCharacterSetSize(t *testing.T) {
 	state := new(gstate)
 	if size := unsafe.Sizeof(state.c); size > 40 {

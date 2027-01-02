@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// A default stream encoder keeps dictionary growth within a default decoder's capacity, and an explicit peer budget from 1 MiB to 1 GiB remains usable.
+// spec: A default stream encoder keeps dictionary growth within a default decoder's capacity, and an explicit peer budget from 1 MiB to 1 GiB remains usable.
 func TestPerfPeerDictionaryOptions(t *testing.T) {
 	peer := decoder(t, Options{})
 	defaultEncoder := encoder(t, Options{})

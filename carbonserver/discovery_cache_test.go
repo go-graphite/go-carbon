@@ -13,7 +13,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Repeating the same discovery request for 1 metric gives 1 cache miss and 1 hit for both find results and render globs.
+// spec: Repeating the same discovery request for 1 metric gives 1 cache miss and 1 hit for both find results and render globs.
 func TestPerfDiscoveryCacheHits(t *testing.T) {
 	listener := newDiscoveryCacheTestListener(t)
 	if listener.insertRealtimeMetric(listener.CurrentFileIndex().trieIdx, "perf.discovery.first") == nil {

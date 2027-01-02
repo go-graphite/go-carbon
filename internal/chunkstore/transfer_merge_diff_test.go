@@ -282,7 +282,7 @@ func diffSnapshots(a, b store.Snapshot) string {
 	return ""
 }
 
-// Merging 1 compatible classic transfer into an existing classic metric uses the in-place path without a full restore.
+// spec: Merging 1 compatible classic transfer into an existing classic metric uses the in-place path without a full restore.
 func TestPerfClassicTransferMerge(t *testing.T) {
 	const now = 1_760_000_040
 	clock := func() time.Time { return time.Unix(now, 0) }
@@ -315,7 +315,6 @@ func TestPerfClassicTransferMerge(t *testing.T) {
 	}
 }
 
-// At least 1 in 4 present names in the transfer merge fixture use the append path instead of restoring all archives.
 // TestPerfTransferMergeAppendMatchesRestore is the gate for the append merge of
 // present continuation names. Random transfers (absent, present, overlapping,
 // NaN, late, ring-aliased, stale names, written out of order; sources and
@@ -325,6 +324,7 @@ func TestPerfClassicTransferMerge(t *testing.T) {
 // live input must match bit for bit, name by name.
 //
 // CHUNKSTORE_MERGE_DIFF_ROUNDS raises the number of 64-name rounds (default 2).
+// spec: At least 1 in 4 present names in the transfer merge fixture use the append path instead of restoring all archives.
 func TestPerfTransferMergeAppendMatchesRestore(t *testing.T) {
 	t.Parallel()
 	rounds := 2

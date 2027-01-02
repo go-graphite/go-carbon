@@ -19,7 +19,7 @@ func astIdent(expression ast.Expr, name string) bool {
 	return ok && ident.Name == name
 }
 
-// Reloading canonical render keys makes 2 equivalent target orders share 1 cache entry without restarting the listener.
+// spec: Reloading canonical render keys makes 2 equivalent target orders share 1 cache entry without restarting the listener.
 func TestPerfCanonicalReload(t *testing.T) {
 	forwarded := 0
 	ast.Inspect(perfFunction(t, "app.go", "configure").Body, func(node ast.Node) bool {
@@ -37,7 +37,7 @@ func TestPerfCanonicalReload(t *testing.T) {
 	}
 }
 
-// The default saved catalog stays readable by a path-only reader, and opting into metadata lets the reader recover sizes and timestamps without accessing the metric files.
+// spec: The default saved catalog stays readable by a path-only reader, and opting into metadata lets the reader recover sizes and timestamps without accessing the metric files.
 func TestPerfCatalogueVersion(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		checkPerfCatalogueRoundTrip(t, carbonserver.FLCVersion(cfg.Carbonserver.FileListCacheVersion), carbonserver.FLCVersion1, false)
@@ -71,7 +71,7 @@ func checkPerfCatalogueRoundTrip(t *testing.T, write, read carbonserver.FLCVersi
 	}
 }
 
-// Carbonserver budgets at most 10 million trie matches per glob and at most 1 million rendered metrics per target, with the render allowance no larger than the glob allowance.
+// spec: Carbonserver budgets at most 10 million trie matches per glob and at most 1 million rendered metrics per target, with the render allowance no larger than the glob allowance.
 func TestPerfQueryGuardrails(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		globbed, rendered := cfg.Carbonserver.MaxMetricsGlobbed, cfg.Carbonserver.MaxMetricsRendered
@@ -81,14 +81,14 @@ func TestPerfQueryGuardrails(t *testing.T) {
 	})
 }
 
-// By default, a periodic index refresh collects newly cached names from 0 write-cache shards.
+// spec: By default, a periodic index refresh collects newly cached names from 0 write-cache shards.
 func TestPerfDefaultCacheScan(t *testing.T) {
 	if NewConfig().Carbonserver.CacheScan {
 		t.Fatal("cache-only metric collection is enabled by default")
 	}
 }
 
-// Cache dump shutdown launches 1 background sync before preparing the pending-read index and joins it before stopping input.
+// spec: Cache dump shutdown launches 1 background sync before preparing the pending-read index and joins it before stopping input.
 func TestPerfDumpSyncOverlap(t *testing.T) {
 	var start, joined, inputStop token.Pos
 	var prepares []token.Pos

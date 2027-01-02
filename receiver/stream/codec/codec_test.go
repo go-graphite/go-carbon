@@ -282,7 +282,7 @@ func TestPreambleAndLimits(t *testing.T) {
 	}
 }
 
-// The stream decoder makes 0 heap allocations for known metric names in the warmed dictionary fixture.
+// spec: The stream decoder makes 0 heap allocations for known metric names in the warmed dictionary fixture.
 func TestPerfKnownNamesAllocateNothing(t *testing.T) {
 	e := encoder(t, Options{MaxRows: 8})
 	name := []byte("example.steady.state")

@@ -116,7 +116,7 @@ func TestSyncFullSumDifferential(t *testing.T) {
 	}
 }
 
-// Full-history verification of 1 name with matching legacy donor and target digests makes 0 point reads.
+// spec: Full-history verification of 1 name with matching legacy donor and target digests makes 0 point reads.
 func TestPerfFullHistoryLegacyDigestSkipsPoints(t *testing.T) {
 	t.Parallel()
 	f, o, _ := threeSources(t)
@@ -158,7 +158,7 @@ func TestSyncLiveSumModeNegotiation(t *testing.T) {
 	}
 }
 
-// Full-history sum negotiation makes 0 digest-only comparisons when the donor and target bounds differ by 1 archive step.
+// spec: Full-history sum negotiation makes 0 digest-only comparisons when the donor and target bounds differ by 1 archive step.
 func TestPerfSumDigestBoundsFallback(t *testing.T) {
 	t.Parallel()
 	f, o, _ := threeSources(t)
@@ -270,7 +270,7 @@ func (f *countedTargetSHA) Digest(ctx context.Context, host string, names []stri
 	return f.servingSHA.Digest(ctx, host, names, from, until)
 }
 
-// Full-history verification requests the legacy target digest only 1 time after negotiation.
+// spec: Full-history verification requests the legacy target digest only 1 time after negotiation.
 func TestPerfSyncLegacyTargetReadOnceAfterNegotiation(t *testing.T) {
 	t.Parallel()
 	f, o, _ := threeSources(t)
@@ -333,7 +333,7 @@ func (f *countedMixedFull) Fetch(ctx context.Context, store string, names []stri
 	return f.fakeSync.Fetch(ctx, store, names, from, until)
 }
 
-// Full-history verification makes 0 point reads when compatible digests agree across versions.
+// spec: Full-history verification makes 0 point reads when compatible digests agree across versions.
 func TestPerfSyncMixedSHADigestBeforePointReads(t *testing.T) {
 	t.Parallel()
 	for _, holes := range []bool{false, true} {
@@ -436,7 +436,7 @@ func TestSyncFullAbsentLegacySourceDifferential(t *testing.T) {
 	}
 }
 
-// Full-history verification with 500 names and 3 sparse mismatches makes 3 point-fetch calls instead of 7.
+// spec: Full-history verification with 500 names and 3 sparse mismatches makes 3 point-fetch calls instead of 7.
 func TestPerfSyncFullSumPacksSparseFallback(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
@@ -518,7 +518,7 @@ func (b *omittedSumSource) Fetch(ctx context.Context, host string, names []strin
 	return b.sumSyncFixture.Fetch(ctx, host, names, from, until)
 }
 
-// Full-history verification with 4 names and omitted donor digests reads only 2 target digests and 2 target point sets.
+// spec: Full-history verification with 4 names and omitted donor digests reads only 2 target digests and 2 target point sets.
 func TestPerfSyncFullSumOmittedDonorReadsFirst(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()

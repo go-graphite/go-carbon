@@ -208,7 +208,7 @@ func TestThroughputRoutesBatchesKeepPointBoundaries(t *testing.T) {
 	}
 }
 
-// Five admissions of one metric use the supplied hashes to reach 3 throughput stripes, including the stripe for hash zero.
+// spec: Five admissions of one metric use the supplied hashes to reach 3 throughput stripes, including the stripe for hash zero.
 func TestPerfThroughputUsesProvidedHashIncludingZeroAndUncachedRoutes(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		l, ti := routeListener(t, &Quota{Pattern: "/", Throughput: math.MaxInt64})

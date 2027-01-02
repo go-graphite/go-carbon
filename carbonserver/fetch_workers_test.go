@@ -111,7 +111,7 @@ func TestFetchWorkersMatchSerial(t *testing.T) {
 	}
 }
 
-// A render for 12 metrics makes 1 fetch per metric with at most 3 concurrent fetches when configured for 3 workers.
+// spec: A render for 12 metrics makes 1 fetch per metric with at most 3 concurrent fetches when configured for 3 workers.
 func TestPerfFetchWorkersBoundConcurrency(t *testing.T) {
 	t.Parallel()
 	l, files, leafs := fetchWorkersFixtureOnFS(t, 12, "/store", vfs.NewMem())
@@ -162,7 +162,7 @@ func TestPerfFetchWorkersBoundConcurrency(t *testing.T) {
 	}
 }
 
-// For a wide render, default fetch concurrency can fill the available execution threads but never exceeds twice that count.
+// spec: For a wide render, default fetch concurrency can fill the available execution threads but never exceeds twice that count.
 func TestPerfFetchWorkersDefault(t *testing.T) {
 	previous := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(previous)

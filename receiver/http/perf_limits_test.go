@@ -20,7 +20,7 @@ func (counter *perfReadCounter) Read(dst []byte) (int, error) {
 	return counter.Reader.Read(dst)
 }
 
-// An HTTP ingest request declaring more than 64 MiB is rejected without reading its body.
+// spec: An HTTP ingest request declaring more than 64 MiB is rejected without reading its body.
 func TestPerfHTTPReceiverBodyLimit(t *testing.T) {
 	const budget = 64 << 20
 	options := NewOptions()

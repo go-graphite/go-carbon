@@ -142,7 +142,7 @@ func (f *containedRedoHarness) WindowProofs(_ context.Context, host string, name
 	return out, nil
 }
 
-// Resuming verification after live writes to 2 completed names repeats 0 completed backend comparisons.
+// spec: Resuming verification after live writes to 2 completed names repeats 0 completed backend comparisons.
 func TestPerfSyncContainedProofResume(t *testing.T) {
 	t.Parallel()
 	h, o := newRedoHarness(t, unsyncedStateDir(t))

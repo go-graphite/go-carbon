@@ -61,7 +61,7 @@ func throttleBeforeRejectedPathMemo(ti *trieIndex, ps *points.Points, inCache bo
 	return ti.throttleUsage(ps, dirs) || ti.maxCreatesThrottle()
 }
 
-// An unchanged quota denial reuses the immutable path after 2 rejections without bypassing live quota checks.
+// spec: An unchanged quota denial reuses the immutable path after 2 rejections without bypassing live quota checks.
 func TestPerfRejectedMetricPathsMatchPreviousAdmission(t *testing.T) {
 	base := []string{"full.keep", "open.keep", "parent.snapshot.keep", "rate.keep", "room.keep", "size.keep"}
 	rules := func(fullLimit int64, policy QuotaDroppingPolicy) []*Quota {

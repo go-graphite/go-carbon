@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// The vendored Pebble cache bounds unproductive cold-hand passes at 512.
+// spec: The vendored Pebble cache bounds unproductive cold-hand passes at 512.
 func TestPerfPebbleColdHandBudget(t *testing.T) {
 	const source = "../../vendor/github.com/cockroachdb/pebble/internal/cache/clockpro.go"
 	file, err := parser.ParseFile(token.NewFileSet(), source, nil, 0)

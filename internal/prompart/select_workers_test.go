@@ -11,7 +11,7 @@ import (
 	"github.com/prometheus/prometheus/storage"
 )
 
-// With 8 logical processors and a 4-lane worker limit, a second local sealed Select gets 1 lane while the first holds 4.
+// spec: With 8 logical processors and a 4-lane worker limit, a second local sealed Select gets 1 lane while the first holds 4.
 func TestPerfSelectWorkerBudget(t *testing.T) {
 	previous := runtime.GOMAXPROCS(8)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })

@@ -7,7 +7,7 @@ import (
 	"github.com/go-graphite/go-carbon/cache"
 )
 
-// Under sustained backlog growth after handoff, automatic writeout raises its target within 10 minutes despite a 30-minute fill window.
+// spec: Under sustained backlog growth after handoff, automatic writeout raises its target within 10 minutes despite a 30-minute fill window.
 func TestPerfAutoUpdateGrowthDuringDeferredHandoff(t *testing.T) {
 	// A saved checkpoint is still outstanding after the startup clock releases.
 	// Restored residence age starts over, but this is not an empty cache filling.

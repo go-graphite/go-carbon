@@ -186,7 +186,7 @@ func TestArrivalReplayAcrossSegmentVersions(t *testing.T) {
 	checkArrivalRecords(t, got, slices.Concat(slices.Concat(want, want[:2])...))
 }
 
-// The input log writes version 1 by default and version 2 only when compact arrivals are enabled.
+// spec: The input log writes version 1 by default and version 2 only when compact arrivals are enabled.
 func TestPerfCompactArrivalRollback(t *testing.T) {
 	dir := t.TempDir()
 	src := newFakeSource()
@@ -389,7 +389,7 @@ func TestUnsupportedSegmentVersion(t *testing.T) {
 	}
 }
 
-// Decoding 2 capture arrival offsets reuses 1 caller-provided scratch buffer.
+// spec: Decoding 2 capture arrival offsets reuses 1 caller-provided scratch buffer.
 func TestPerfArrivalFrameReusesScratch(t *testing.T) {
 	scratch := make([]int64, 4)
 	ages := appendArrivalFrame(nil, []byte{2, 4})
@@ -405,7 +405,7 @@ func TestPerfArrivalFrameReusesScratch(t *testing.T) {
 	}
 }
 
-// A compact input log frame with 2 unchanged arrival timestamps uses 4 bytes for its arrival column.
+// spec: A compact input log frame with 2 unchanged arrival timestamps uses 4 bytes for its arrival column.
 func TestPerfCompactArrivalColumnSize(t *testing.T) {
 	first, second := NewStreamRef("first"), NewStreamRef("second")
 	first.Arrival.Store(1_790_000_000_812_345_678)

@@ -29,7 +29,7 @@ func TestPrometheusWriterSealCacheLRU(t *testing.T) {
 	}
 }
 
-// A 1-byte writer seal cache retains 0 bytes of an oversized remotely durable seal and only the latest checkpoint.
+// spec: A 1-byte writer seal cache retains 0 bytes of an oversized remotely durable seal and only the latest checkpoint.
 func TestPerfPrometheusWriterSealCacheRecovery(t *testing.T) {
 	_, cfg := checkpointStoreTest(t, true)
 	cfg.RetireJournal = true

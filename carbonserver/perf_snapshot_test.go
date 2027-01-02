@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// Validating a 4 MiB mapped snapshot file allocates less than 1 MiB on the Go heap.
+// spec: Validating a 4 MiB mapped snapshot file allocates less than 1 MiB on the Go heap.
 func TestPerfMappedSnapshotHeap(t *testing.T) {
 	dir := t.TempDir()
 	const name = "snapshot.fst"
@@ -38,7 +38,7 @@ func TestPerfMappedSnapshotHeap(t *testing.T) {
 	}
 }
 
-// A snapshot retains row hashes for at most 4 namespace prefixes and reuses them on repeated requests.
+// spec: A snapshot retains row hashes for at most 4 namespace prefixes and reuses them on repeated requests.
 func TestPerfNamespaceHashCache(t *testing.T) {
 	snapshot := namespaceHashesSnapshot(t, []string{"a.x.y", "b.x.y", "c.x.y", "d.x.y", "e.x.y", "f.x.y"})
 	for offset, prefix := range []string{"a", "b", "c", "d", "e", "f"} {
@@ -56,7 +56,7 @@ func TestPerfNamespaceHashCache(t *testing.T) {
 	}
 }
 
-// Namespace hashing can run in parallel on an eight-thread host, uses at most 8 workers, and leaves at least half the execution threads free on multi-threaded hosts.
+// spec: Namespace hashing can run in parallel on an eight-thread host, uses at most 8 workers, and leaves at least half the execution threads free on multi-threaded hosts.
 func TestPerfNamespaceHashWorkers(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
 	for _, threads := range []int{1, 2, 3, 6, 8, 16, 32, 96} {

@@ -20,7 +20,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// A Prometheus S3 mount with 2 GET slots opens its second seal without waiting for the first seal pin.
+// spec: A Prometheus S3 mount with 2 GET slots opens its second seal without waiting for the first seal pin.
 func TestPerfS3ConcurrentSealStartupMatchesSerial(t *testing.T) {
 	cfg := publishTestSeals(t, 2)
 	cfg.ConcurrentGets = 1

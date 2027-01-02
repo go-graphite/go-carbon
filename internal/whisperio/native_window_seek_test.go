@@ -245,7 +245,7 @@ func (view *compressedWindowReads) Visit(prefix []byte, visit func([]byte, []byt
 	})
 }
 
-// A 60-second indexed native window reads fewer compressed groups than the full 19,000-point history.
+// spec: A 60-second indexed native window reads fewer compressed groups than the full 19,000-point history.
 func TestPerfNativeWindowSeekCompressedIndex(t *testing.T) {
 	ctx := context.Background()
 	clock := func() time.Time { return time.Unix(30000, 0) }

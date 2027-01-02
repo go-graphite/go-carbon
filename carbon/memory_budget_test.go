@@ -11,7 +11,7 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Automatically sized Go, block-cache and metadata-cache limits together leave at least 4% of an explicit memory budget for other consumers.
+// spec: Automatically sized Go, block-cache and metadata-cache limits together leave at least 4% of an explicit memory budget for other consumers.
 func TestPerfMemoryBudget(t *testing.T) {
 	for _, tc := range []struct {
 		name, budget, overrides, gomemlimit string
@@ -149,7 +149,7 @@ func TestMemoryBudgetRuntime(t *testing.T) {
 	}
 }
 
-// Without an explicit memory budget or GOMEMLIMIT, the Go soft limit leaves at least half of detected available memory for native allocations and filesystem cache.
+// spec: Without an explicit memory budget or GOMEMLIMIT, the Go soft limit leaves at least half of detected available memory for native allocations and filesystem cache.
 func TestPerfDefaultGoMemoryLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name, budget, gomemlimit string

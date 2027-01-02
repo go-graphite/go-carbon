@@ -2,7 +2,7 @@ package downsize
 
 import "testing"
 
-// Downsize pauses on the third consecutive write-latency breach and keeps a 2 ms floor on quiet devices.
+// spec: Downsize pauses on the third consecutive write-latency breach and keeps a 2 ms floor on quiet devices.
 func TestPerfDownsizeLatencyEnvelope(t *testing.T) {
 	t.Parallel()
 	h := hostLimit{latencyBaseline: &backlogBaseline{Min: 100, Median: 500, Max: 12691}}

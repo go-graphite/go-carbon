@@ -17,7 +17,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Recovery after 3 sealed writes and 1 unsealed write reuses the valid sealed checkpoint without rewriting its prefix.
+// spec: Recovery after 3 sealed writes and 1 unsealed write reuses the valid sealed checkpoint without rewriting its prefix.
 func TestPerfPrometheusSealCheckpointReplay(t *testing.T) {
 	testPrometheusSealCheckpointReplay(t, true)
 }

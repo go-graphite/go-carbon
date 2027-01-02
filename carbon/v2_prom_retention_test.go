@@ -10,7 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-// Compact sample tiering leaves storage class unset unless explicitly opted in and rejects tiers that require a restore before reads.
+// spec: Compact sample tiering leaves storage class unset unless explicitly opted in and rejects tiers that require a restore before reads.
 func TestPerfCompactDataStorageClass(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "carbon.conf")

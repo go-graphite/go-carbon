@@ -12,7 +12,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-// An oversized single metric waits for its adaptive byte budget to grow from 1 to 2 to 4 MiB.
+// spec: An oversized single metric waits for its adaptive byte budget to grow from 1 to 2 to 4 MiB.
 func TestPerfSingleMetricAdaptiveByteBudget(t *testing.T) {
 	t.Parallel()
 	const maximum = 4 << 20

@@ -152,7 +152,7 @@ func TestFloatArchiveStreamBytes(t *testing.T) {
 	}
 }
 
-// Merging 3 Prometheus float seal inputs opens 0 of their deferred query indexes.
+// spec: Merging 3 Prometheus float seal inputs opens 0 of their deferred query indexes.
 func TestPerfFloatArchiveStreamDeferred(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

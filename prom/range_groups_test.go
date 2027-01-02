@@ -149,7 +149,7 @@ func TestRangeGroupsDeclineDuplicateOutputs(t *testing.T) {
 	}
 }
 
-// A flat grouped extrema Select returns each compact group in 1 XOR chunk with no dense sample slice.
+// spec: A flat grouped extrema Select returns each compact group in 1 XOR chunk with no dense sample slice.
 func TestPerfRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
 	makeRow := func(id, room string, samples ...SelectSample) SelectSeries {
 		return SelectSeries{Labels: labels.FromStrings("__name__", "demo", "id", id, "room", room), Samples: samples}
@@ -264,7 +264,7 @@ func TestPerfRangeGroupsCompactExtremaMatchesDense(t *testing.T) {
 	}
 }
 
-// A flat grouped increase Select returns its 80 evaluation points in 1 XOR chunk instead of a dense sample slice.
+// spec: A flat grouped increase Select returns its 80 evaluation points in 1 XOR chunk instead of a dense sample slice.
 func TestPerfRangeGroupsCompactIncreaseMatchesDense(t *testing.T) {
 	row := func(id, room string, points ...SelectSample) SelectSeries {
 		return SelectSeries{Labels: labels.FromStrings(labels.MetricName, "requests", "id", id, "room", room),
@@ -362,7 +362,7 @@ func TestPerfRangeGroupsCompactIncreaseMatchesDense(t *testing.T) {
 	}
 }
 
-// Two overlapping zero-increase runs covering 100 evaluation cells keep 0 dense group cells before encoding.
+// spec: Two overlapping zero-increase runs covering 100 evaluation cells keep 0 dense group cells before encoding.
 func TestPerfRangeGroupsOverlayZeroRuns(t *testing.T) {
 	spec := AggregateRequest{Op: AggregateSum, Start: 0, End: 99, Step: 1, Lookback: 1, Grouping: []string{"room"}}
 	agg, err := NewAggregator(spec)
@@ -381,7 +381,7 @@ func TestPerfRangeGroupsOverlayZeroRuns(t *testing.T) {
 	}
 }
 
-// A constant 256-point in-process extrema group retains at most 128 encoded bytes and no typed sample backing array.
+// spec: A constant 256-point in-process extrema group retains at most 128 encoded bytes and no typed sample backing array.
 func TestPerfInProcessConstantExtremaBytes(t *testing.T) {
 	const steps = 256
 	const start = 1

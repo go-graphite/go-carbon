@@ -10,7 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/contentiontest"
 )
 
-// A batch waiting on 1 of 2 mutation stripes leaves the other stripe available to independent writers.
+// spec: A batch waiting on 1 of 2 mutation stripes leaves the other stripe available to independent writers.
 func TestPerfNoPartialLockSetConvoy(t *testing.T) {
 	var mus [2]sync.Mutex
 	mus[1].Lock()

@@ -22,7 +22,7 @@ import (
 	"github.com/prometheus/prometheus/model/histogram"
 )
 
-// Restarting a compact catalog with a writer seal cache retires 0 of its 1 recovered cached inputs outside the cache's own policy.
+// spec: Restarting a compact catalog with a writer seal cache retires 0 of its 1 recovered cached inputs outside the cache's own policy.
 func TestPerfCompactWriterCacheRecovery(t *testing.T) {
 	root := t.TempDir()
 	catalog := &promCompactCatalog{}

@@ -6,7 +6,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Estimating recovery admission cost from borrowed metric bytes makes 0 heap allocations for resident and absent names.
+// spec: Estimating recovery admission cost from borrowed metric bytes makes 0 heap allocations for resident and absent names.
 func TestPerfRecoveryMetricBytesAvoidsBorrowedNameAllocation(t *testing.T) {
 	c := New()
 	name := "recovery.admission.borrowed.long.metric.name.existing"

@@ -174,7 +174,7 @@ func TestPublishedFloatSealHeadKeepsEncodedIdentity(t *testing.T) {
 	}
 }
 
-// Sealing 1 published writable head reuses its label-key array instead of building a second array from the batch.
+// spec: Sealing 1 published writable head reuses its label-key array instead of building a second array from the batch.
 func TestPerfSealReusesPublishedHeadKeys(t *testing.T) {
 	const tenant = "one"
 	batch := map[string][]prom.WriteSeries{tenant: {{
@@ -194,7 +194,7 @@ func TestPerfSealReusesPublishedHeadKeys(t *testing.T) {
 	}
 }
 
-// Building 1 float head row from validated labels performs 0 canonical label decodes.
+// spec: Building 1 float head row from validated labels performs 0 canonical label decodes.
 func TestPerfFloatHeadSkipsCanonicalLabelDecode(t *testing.T) {
 	const tenant = "one"
 	batch := map[string][]prom.WriteSeries{tenant: {{
@@ -208,7 +208,7 @@ func TestPerfFloatHeadSkipsCanonicalLabelDecode(t *testing.T) {
 	require.Equal(t, "west", head.blocks[0].part.keys[0].Get("zone"))
 }
 
-// Sealing 3 published batches with a repeated scalar series reuses the sample buffers of nonoverlapping series and preserves the merged samples.
+// spec: Sealing 3 published batches with a repeated scalar series reuses the sample buffers of nonoverlapping series and preserves the merged samples.
 func TestPerfArchiveSealReusesRepeatedScalarRows(t *testing.T) {
 	const tenant = "tenant"
 	const name = "tenant.metric.label:%2F"
@@ -269,7 +269,7 @@ func TestPerfArchiveSealReusesRepeatedScalarRows(t *testing.T) {
 	require.False(t, ok)
 }
 
-// One pinned Prometheus Select does not block publication of the next writable head or see its new sample.
+// spec: One pinned Prometheus Select does not block publication of the next writable head or see its new sample.
 func TestPerfAppendFloatHeadWhileSelectPinned(t *testing.T) {
 	ctx := t.Context()
 	reader := NewFloatReader(ReaderOptions{})

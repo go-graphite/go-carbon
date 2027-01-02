@@ -199,7 +199,7 @@ func TestNativeRejectsOversizedHistoriesBeforeDecode(t *testing.T) {
 	}
 }
 
-// A native stream with a 1 KiB metric limit rejects a 1 MiB value before growing its payload arena past 64 KiB.
+// spec: A native stream with a 1 KiB metric limit rejects a 1 MiB value before growing its payload arena past 64 KiB.
 func TestPerfNativeStreamRejectsMetricBeforePayloadAllocation(t *testing.T) {
 	var wire bytes.Buffer
 	record := TransferMetric{Config: MetricConfig{Name: "large"}, Version: TransferVersion{Name: "large"}, Keys: []RelayoutKV{{[]byte("k"), bytes.Repeat([]byte("v"), 1<<20)}}}

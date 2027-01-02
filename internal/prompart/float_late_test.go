@@ -27,7 +27,7 @@ func legacyLateRows(rows map[int]prom.LateSamples) map[int][]int64 {
 	return late
 }
 
-// A Prometheus float seal stores the late timestamp fixture in fewer bytes than the legacy encoding and preserves the exact arrival sequence.
+// spec: A Prometheus float seal stores the late timestamp fixture in fewer bytes than the legacy encoding and preserves the exact arrival sequence.
 func TestPerfFloatLateRoundTrip(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {

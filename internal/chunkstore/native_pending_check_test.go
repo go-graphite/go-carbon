@@ -9,7 +9,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// A native pin checks 0 pending names until export, then checks each of 4 requested names once per export.
+// spec: A native pin checks 0 pending names until export, then checks each of 4 requested names once per export.
 func TestPerfNativePendingCheckDifferentialAndFlushRace(t *testing.T) {
 	ctx := context.Background()
 	source, now := openTestStore(t, "/source", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20})

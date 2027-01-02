@@ -75,7 +75,7 @@ func cursorTestSteps(t *testing.T, s *Store, n int) bool {
 	return false
 }
 
-// A restart during a 3-metric cold-pack pass repacks only the 4 ranges after its durable cursor.
+// spec: A restart during a 3-metric cold-pack pass repacks only the 4 ranges after its durable cursor.
 func TestPerfColdPackCheckpointCrashResume(t *testing.T) {
 	t.Parallel()
 	pebbleSynctest(t, func(t *testing.T) {

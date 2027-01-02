@@ -7,7 +7,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// Publication cleanup blocked on a metadata cache shard holds 0 of the batch's 2 mutation stripes.
+// spec: Publication cleanup blocked on a metadata cache shard holds 0 of the batch's 2 mutation stripes.
 func TestPerfPublicationCleanupStripes(t *testing.T) {
 	db, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), MetadataCacheSize: 8 << 20})
 	defer closeTestStore(t, db)
@@ -44,7 +44,7 @@ func TestPerfPublicationCleanupStripes(t *testing.T) {
 	}
 }
 
-// Decoding cached continuation state holds 0 mutation stripes for the reserved metric.
+// spec: Decoding cached continuation state holds 0 mutation stripes for the reserved metric.
 func TestPerfStateDecodeStripes(t *testing.T) {
 	for _, batch := range []bool{false, true} {
 		testStateDecodeStripes(t, batch)

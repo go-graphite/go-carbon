@@ -9,7 +9,7 @@ import (
 	"unsafe"
 )
 
-// A stream decoder's predictor and caller slot use at most 33 bytes of dictionary backing storage per name, excluding name storage.
+// spec: A stream decoder's predictor and caller slot use at most 33 bytes of dictionary backing storage per name, excluding name storage.
 func TestPerfDecoderEntrySize(t *testing.T) {
 	decoder := Decoder{entries: make([]entry, 1), valid: make([]bool, 1)}
 	bytesPerSlot := unsafe.Sizeof(decoder.entries[0]) + unsafe.Sizeof(decoder.valid[0])

@@ -19,7 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Closing the Prometheus owner releases its root lock while 1 duplicate descriptor is still open.
+// spec: Closing the Prometheus owner releases its root lock while 1 duplicate descriptor is still open.
 func TestPerfPrometheusOwnerCloseReleasesRootWithDuplicateFD(t *testing.T) {
 	cfg := PrometheusConfig{Path: t.TempDir()}
 	owner, err := OpenPrometheusStore(t.Context(), cfg)

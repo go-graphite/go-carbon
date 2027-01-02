@@ -56,10 +56,10 @@ func transferEpochFixture(t *testing.T, source *store.Store, targets []*store.St
 	return names, batches
 }
 
-// A 48-name unchanged transfer validates all 48 names by stripe epoch rather than reading their catalog records again.
 // The unchanged-epoch commit shortcut only skips a validation read: the
 // committed bytes must be identical to commits that re-read every catalog
 // entry under the stripes, for merged and new names alike.
+// spec: A 48-name unchanged transfer validates all 48 names by stripe epoch rather than reading their catalog records again.
 func TestPerfTransferEpochCommitIsBitIdentical(t *testing.T) {
 	ctx := context.Background()
 	source := transferStore(t, true, true)

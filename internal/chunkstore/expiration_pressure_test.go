@@ -10,7 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// Concurrent expiration workers share 1 disk pressure sample per 2-second sampling interval.
+// spec: Concurrent expiration workers share 1 disk pressure sample per 2-second sampling interval.
 func TestPerfExpirationPressureSharesConcurrentSamples(t *testing.T) {
 	c := expirationPressureCache{period: 2 * time.Second}
 	var samples atomic.Int64

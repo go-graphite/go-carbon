@@ -15,7 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Opening 1 checkpointed Prometheus float seal reads no sealed rows into memory before the first query.
+// spec: Opening 1 checkpointed Prometheus float seal reads no sealed rows into memory before the first query.
 func TestPerfFloatSealCheckpointIndex(t *testing.T) {
 	dir := t.TempDir()
 	indexes := t.TempDir()

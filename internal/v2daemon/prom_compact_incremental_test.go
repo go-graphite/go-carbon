@@ -14,7 +14,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-// A repeated compact checkpoint verifies all 4 retained archive objects by checksum with 0 archive body GETs.
+// spec: A repeated compact checkpoint verifies all 4 retained archive objects by checksum with 0 archive body GETs.
 func TestPerfPrometheusCompactCheckpointIncrementalVerification(t *testing.T) {
 	objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	prefix := "prom-pub-v1/" + hex.EncodeToString([]byte("prom-query-catalog-v1/"+compactTestPrefix+"/generation/"))

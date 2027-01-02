@@ -44,7 +44,7 @@ func s3RangeFixture(t *testing.T, slots int, serve func(http.ResponseWriter, *ht
 	}, raw
 }
 
-// The Prometheus sealed-frame reader fetches frames 0, 1, 4 and 9 through 43 in 3 S3 range GETs.
+// spec: The Prometheus sealed-frame reader fetches frames 0, 1, 4 and 9 through 43 in 3 S3 range GETs.
 func TestPerfS3ReadCoalescedRanges(t *testing.T) {
 	var mu sync.Mutex
 	counts := make(map[string]int)

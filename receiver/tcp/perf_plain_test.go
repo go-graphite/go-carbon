@@ -12,7 +12,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Reading 1 plaintext metric line that fits in the TCP receive buffer makes 0 heap allocations.
+// spec: Reading 1 plaintext metric line that fits in the TCP receive buffer makes 0 heap allocations.
 func TestPerfBufferedPlainLine(t *testing.T) {
 	const line = "perf.fixture 1 1700000000\n"
 	source := strings.NewReader(line)
@@ -51,7 +51,7 @@ func (conn *perfPlainConn) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
-// A plaintext TCP connection reading 1 line per second for 32 seconds sets its 2-minute deadline 2 times.
+// spec: A plaintext TCP connection reading 1 line per second for 32 seconds sets its 2-minute deadline 2 times.
 func TestPerfPlainReadDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn := &perfPlainConn{remaining: 32}

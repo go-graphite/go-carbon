@@ -12,7 +12,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Checking 8 duplicate late samples in one writable Prometheus series takes 0 warmed heap allocations.
+// spec: Checking 8 duplicate late samples in one writable Prometheus series takes 0 warmed heap allocations.
 func TestPerfWritableLateBatchProbe(t *testing.T) {
 	const tenant = "example"
 	name := string(prom.AppendValidatedName(nil, tenant, "metric", nil))
@@ -50,7 +50,7 @@ func remainingPerfObjects(objects map[string]journalObject, keys map[string]stri
 	return remaining
 }
 
-// Prometheus intake reclaim leaves 0 marked retired proof objects after grace.
+// spec: Prometheus intake reclaim leaves 0 marked retired proof objects after grace.
 func TestPerfRetiredIntakeProofObjects(t *testing.T) {
 	objects, cfg, _ := reclaimTestConfig(t, 2, true)
 	retired := reclaimTestProofs(objects.snapshot(), 2)
@@ -95,7 +95,7 @@ func perfCatalogOwner(t *testing.T, stamps ...int64) (*journalObjectTestServer, 
 	return objects, store
 }
 
-// Retained Prometheus catalog expiry removes the 1 generation below the retention bound and keeps the 1 newer generation.
+// spec: Retained Prometheus catalog expiry removes the 1 generation below the retention bound and keeps the 1 newer generation.
 func TestPerfRetainedCatalogGenerations(t *testing.T) {
 	objects, store := perfCatalogOwner(t, 10, 40)
 	ctx := t.Context()
@@ -122,7 +122,7 @@ func TestPerfRetainedCatalogGenerations(t *testing.T) {
 	}
 }
 
-// Prometheus catalog coverage retires all 5 payload objects of a covered seal after grace.
+// spec: Prometheus catalog coverage retires all 5 payload objects of a covered seal after grace.
 func TestPerfCoveredSealPayloadObjects(t *testing.T) {
 	objects, store := perfCatalogOwner(t, 10)
 	keys := retirementSourceKeys(objects.snapshot(), fmt.Sprintf("%x", store.id), 1)

@@ -54,7 +54,7 @@ func TestCanonicalSealedRunAgainstDecoder(t *testing.T) {
 	}
 }
 
-// Canonical proofs of 8192-slot dense byte planes expand 0 points.
+// spec: Canonical proofs of 8192-slot dense byte planes expand 0 points.
 func TestPerfCanonicalBytePlanesWithoutPointExpansion(t *testing.T) {
 	for _, count := range []int{4, 128, 8192} {
 		for _, value := range []float64{.1, math.Copysign(0, -1), math.SmallestNonzeroFloat64, math.MaxFloat64, math.NaN(), math.Inf(-1)} {

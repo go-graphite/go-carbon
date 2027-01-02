@@ -15,7 +15,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// Concurrent readers of the same verified Prometheus frame share 1 cache fill.
+// spec: Concurrent readers of the same verified Prometheus frame share 1 cache fill.
 func TestPerfVerifiedFrameCacheSharesMiss(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := blockKey{frame: 1}
@@ -150,7 +150,7 @@ func TestSingleReadCachesMatchMaster(t *testing.T) {
 	}
 }
 
-// Prometheus local caches shard when requested and there is room for at least 2 MiB per shard, without exceeding the requested count or the total budget.
+// spec: Prometheus local caches shard when requested and there is room for at least 2 MiB per shard, without exceeding the requested count or the total budget.
 func TestPerfLocalReadCacheShardCounts(t *testing.T) {
 	root, _ := importDiscoveryFixture(t)
 	check := func(name string, shards []int64, budget, unsharded int64, requested int) {
@@ -480,7 +480,7 @@ func TestSelectIndexedLimitOrder(t *testing.T) {
 	}
 }
 
-// The Prometheus sealed matcher cache serves at least 6 hits from 3 cached entries in the repeated-matcher workload.
+// spec: The Prometheus sealed matcher cache serves at least 6 hits from 3 cached entries in the repeated-matcher workload.
 func TestPerfSealedMatcherCacheSelectParity(t *testing.T) {
 	root, _ := importDiscoveryFixture(t)
 	options := ReaderOptions{PostingsCacheBytes: 4 << 20}
@@ -537,7 +537,7 @@ func TestPerfSealedMatcherCacheSelectParity(t *testing.T) {
 	}
 }
 
-// A 4-frame Prometheus decoded cache keeps 3 reused frames after a scan of 16 one-time frames.
+// spec: A 4-frame Prometheus decoded cache keeps 3 reused frames after a scan of 16 one-time frames.
 func TestPerfLocalDecodedFrameCacheProtectsReusedFrames(t *testing.T) {
 	const frameBytes = dataBlockSize + cacheEntryOverhead
 	cache := &decodedFrameCache{byteCache: byteCache[blockKey, []byte]{
@@ -590,7 +590,7 @@ func TestPerfLocalDecodedFrameCacheProtectsReusedFrames(t *testing.T) {
 	}
 }
 
-// A Prometheus Select with room for 1 new decoded frame caches only 1 new frame across both shards.
+// spec: A Prometheus Select with room for 1 new decoded frame caches only 1 new frame across both shards.
 func TestPerfLocalFrameCacheBoundsScanReplacement(t *testing.T) {
 	const charge = dataBlockSize + cacheEntryOverhead
 	caches := [2]decodedFrameCache{}

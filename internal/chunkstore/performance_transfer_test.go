@@ -16,7 +16,7 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-// Decoding a merged transfer archive with 64 ordered stored points and 64 sidecar points uses at most 20 allocations.
+// spec: Decoding a merged transfer archive with 64 ordered stored points and 64 sidecar points uses at most 20 allocations.
 func TestPerfTransferOverlayMerge(t *testing.T) {
 	const now = 1000
 	path := filepath.Join(t.TempDir(), "metric.wsp")
@@ -99,7 +99,7 @@ func (codec *perfTransferCodec) Snapshot(_ context.Context, kv ContinuationIO, m
 	return Snapshot{}, nil
 }
 
-// Decoding a second archive from an immutable transfer record issues 0 extra store reads.
+// spec: Decoding a second archive from an immutable transfer record issues 0 extra store reads.
 func TestPerfTransferImmutableReads(t *testing.T) {
 	codec := &perfTransferCodec{stop: errors.New("target decoded")}
 	store, err := Open("/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: codec})
@@ -128,7 +128,7 @@ func TestPerfTransferImmutableReads(t *testing.T) {
 	}
 }
 
-// Merging sorted histories of 64 points each allocates at most 1 output buffer.
+// spec: Merging sorted histories of 64 points each allocates at most 1 output buffer.
 func TestPerfTransferSortedUnion(t *testing.T) {
 	file, err := parser.ParseFile(token.NewFileSet(), "transfer.go", nil, 0)
 	if err != nil {

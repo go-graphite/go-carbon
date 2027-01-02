@@ -115,7 +115,7 @@ func TestContinuationRangeReadOracle(t *testing.T) {
 	}
 }
 
-// A sealed-group read for 1 timestamp decodes 1 of the fixture's 3 groups when time pruning is enabled.
+// spec: A sealed-group read for 1 timestamp decodes 1 of the fixture's 3 groups when time pruning is enabled.
 func TestPerfContinuationPrunesSealedGroups(t *testing.T) {
 	const groupSize = 4096
 	file, block, records, expected := rangeBlockFixture(t, 3*groupSize, "regular", true)

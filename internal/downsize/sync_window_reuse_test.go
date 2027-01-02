@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// Sync verification halves physical reads for 4 named windows that resolve to 2 distinct ranges.
+// spec: Sync verification halves physical reads for 4 named windows that resolve to 2 distinct ranges.
 func TestPerfSyncIdenticalWindowsReusePhysicalComparison(t *testing.T) {
 	t.Parallel()
 	for _, legacy := range []bool{false, true} {

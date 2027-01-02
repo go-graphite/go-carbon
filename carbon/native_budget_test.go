@@ -9,7 +9,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-// Without a memory sample, concurrent native imports share at most 2 GiB of combine scratch and fund at least 1 GiB for every admitted combine worker.
+// spec: Without a memory sample, concurrent native imports share at most 2 GiB of combine scratch and fund at least 1 GiB for every admitted combine worker.
 func TestPerfNativeCombineBudget(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		settings := cfg.Whisper

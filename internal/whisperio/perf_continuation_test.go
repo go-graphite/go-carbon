@@ -9,7 +9,7 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-// Fetching a dense 1,024-slot classic archive uses 1 group range scan.
+// spec: Fetching a dense 1,024-slot classic archive uses 1 group range scan.
 func TestPerfClassicRangeScan(t *testing.T) {
 	codec, data, meta, until := perfClassicReadFixture(t, 1024)
 	clock := func() time.Time { return time.Unix(until, 0) }
@@ -46,7 +46,7 @@ func perfClassicReadFixture(t *testing.T, slots int) (*ContinuationCodec, mapCon
 	return codec, data, meta, until
 }
 
-// A point-read scan of 4 immutable classic groups reuses 1 decoded group buffer.
+// spec: A point-read scan of 4 immutable classic groups reuses 1 decoded group buffer.
 func TestPerfClassicReadScratch(t *testing.T) {
 	const slots = 4 * 128
 	_, data, _, until := perfClassicReadFixture(t, slots)
@@ -77,7 +77,7 @@ func TestPerfClassicReadScratch(t *testing.T) {
 	}
 }
 
-// Summing a sparse compressed archive with 100,000 slots allocates less than 512 KiB on the Go heap.
+// spec: Summing a sparse compressed archive with 100,000 slots allocates less than 512 KiB on the Go heap.
 func TestPerfSparseCompressedSumHeap(t *testing.T) {
 	const now, slots = 1_700_000_000, 100_000
 	clock := func() time.Time { return time.Unix(now, 0) }
@@ -117,7 +117,7 @@ func (view *classicUpdateReads) Probe(key []byte) ([]byte, error) {
 	return view.mapContinuationIO.Get(key)
 }
 
-// A classic rollup update saves at least 1 fresh lookup by reusing group probes.
+// spec: A classic rollup update saves at least 1 fresh lookup by reusing group probes.
 func TestPerfClassicUpdateGroupReads(t *testing.T) {
 	meta, seed, base := tailClassicSeed(t, store.Average, .5)
 	clock := func() time.Time { return time.Unix(base+601, 0) }
@@ -144,7 +144,7 @@ func TestPerfClassicUpdateGroupReads(t *testing.T) {
 	}
 }
 
-// A warm continuation scratch arena for up to 64 decoded blocks and 2 manifests makes 0 heap allocations per attempt.
+// spec: A warm continuation scratch arena for up to 64 decoded blocks and 2 manifests makes 0 heap allocations per attempt.
 func TestPerfContinuationUpdateScratch(t *testing.T) {
 	scratch := new(continuationUpdateScratch)
 	var blocks [64]*store.PointBlock

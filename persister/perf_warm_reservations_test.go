@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// A sample of 4,096 warm writeout names uses at least 128 independent reservation locks and rejects a second claim for an already reserved metric.
+// spec: A sample of 4,096 warm writeout names uses at least 128 independent reservation locks and rejects a second claim for an already reserved metric.
 func TestPerfWarmWriteoutReservations(t *testing.T) {
 	reservations := &warmReservations{}
 	const first = "warm.first"

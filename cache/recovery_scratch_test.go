@@ -10,7 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Pending restore keeps at most 64 KiB of encoder scratch per cache shard after claiming a large metric.
+// spec: Pending restore keeps at most 64 KiB of encoder scratch per cache shard after claiming a large metric.
 func TestPerfPendingRecoveryEncoderScratch(t *testing.T) {
 	t.Parallel()
 	for _, count := range []int{257, 10000} {

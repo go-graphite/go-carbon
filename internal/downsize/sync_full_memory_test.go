@@ -34,7 +34,7 @@ func (b *boundedFullSync) Fetch(ctx context.Context, source string, names []stri
 	return b.fakeSync.Fetch(ctx, source, names, from, until)
 }
 
-// Full-history verification of 500 names requests exactly 4 digest batches for 4 stores despite a smaller point-read budget.
+// spec: Full-history verification of 500 names requests exactly 4 digest batches for 4 stores despite a smaller point-read budget.
 func TestPerfFullHistoryDigestBatch(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()

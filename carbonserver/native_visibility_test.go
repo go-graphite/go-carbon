@@ -20,7 +20,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// A newly imported metric queues 1 realtime discovery item without requiring a catalog scan.
+// spec: A newly imported metric queues 1 realtime discovery item without requiring a catalog scan.
 func TestPerfNativeImportQueuesDiscovery(t *testing.T) {
 	open := func() *store.Store {
 		db, err := store.Open(t.TempDir(), store.Options{ExactBlocks: true, CacheSize: 1 << 20, MemTableSize: 1 << 20}.WithFS(vfs.NewMem()))

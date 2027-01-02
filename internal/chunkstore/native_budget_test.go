@@ -10,7 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// Scratch allowances for all workers across concurrent native imports fit within one configured store memory budget.
+// spec: Scratch allowances for all workers across concurrent native imports fit within one configured store memory budget.
 func TestPerfNativeImportConcurrencyBudgetAndCancellation(t *testing.T) {
 	for _, tc := range []struct {
 		imports, workers int

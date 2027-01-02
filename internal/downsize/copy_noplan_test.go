@@ -470,7 +470,7 @@ func TestPlanFreeCopyEndToEndTargetWins(t *testing.T) {
 	}
 }
 
-// Store-copy fills the available slots on the tighter endpoint without queuing excess streams, and starts at most 64 streams when neither endpoint advertises capacity.
+// spec: Store-copy fills the available slots on the tighter endpoint without queuing excess streams, and starts at most 64 streams when neither endpoint advertises capacity.
 func TestPerfDefaultCopyStreams(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ source, target, want int }{

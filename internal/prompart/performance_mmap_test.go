@@ -11,7 +11,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// A single-chunk Prometheus packed index row reads 0 literal or duplicate metadata words when it uses run bounds.
+// spec: A single-chunk Prometheus packed index row reads 0 literal or duplicate metadata words when it uses run bounds.
 func TestPerfPackedChunkRunLookup(t *testing.T) {
 	page := os.Getpagesize()
 	mapped, err := unix.Mmap(-1, 0, 2*page, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANON)

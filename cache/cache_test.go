@@ -21,7 +21,7 @@ func (c *Cache) makeQueueAt(now time.Time) (chan string, time.Time) {
 	return plan.ordinary, next
 }
 
-// Cache statistics report the size of 1 busy shard without waiting for its writer to release the lock.
+// spec: Cache statistics report the size of 1 busy shard without waiting for its writer to release the lock.
 func TestPerfCacheStatDoesNotWaitForWriter(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -52,7 +52,7 @@ func TestPerfCacheStatDoesNotWaitForWriter(t *testing.T) {
 	}
 }
 
-// Sorted writeout serves the earlier of 2 nonempty metrics before the longer series.
+// spec: Sorted writeout serves the earlier of 2 nonempty metrics before the longer series.
 func TestPerfSortedWriteoutServesOldest(t *testing.T) {
 	core := New()
 	defer core.Stop()

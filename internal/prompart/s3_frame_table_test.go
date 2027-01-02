@@ -48,7 +48,7 @@ func exportS3Fixture(t *testing.T, inventory string) s3Fixture {
 	return f
 }
 
-// Opening a Prometheus S3 publication with a verified frame table makes 0 whole-object GETs for its index and data.
+// spec: Opening a Prometheus S3 publication with a verified frame table makes 0 whole-object GETs for its index and data.
 func TestPerfS3FrameTableOpenAndSelectParity(t *testing.T) {
 	t.Parallel()
 
@@ -240,7 +240,7 @@ func TestExportS3CanonicalBytesUnchanged(t *testing.T) {
 	}
 }
 
-// A sealed Prometheus Select makes 0 index range GETs for predicates excluded by the publication directory.
+// spec: A sealed Prometheus Select makes 0 index range GETs for predicates excluded by the publication directory.
 func TestPerfS3FrameTablePrunesAndCachesMatchingRows(t *testing.T) {
 	t.Parallel()
 

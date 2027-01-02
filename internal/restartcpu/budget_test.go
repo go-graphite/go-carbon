@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// The restart process gauge reports 10.7 CPU seconds over the 1-second busy-then-quiet fixture.
+// spec: The restart process gauge reports 10.7 CPU seconds over the 1-second busy-then-quiet fixture.
 func TestPerfRestartProcessGauge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		started := time.Now()

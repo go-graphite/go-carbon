@@ -19,7 +19,7 @@ func sampleFlushRates(c *compactionController, dt time.Duration, ingress uint64,
 	c.sample(time.Now(), s)
 }
 
-// After learning steady ingress, automatic flush pacing leaves at least 50% throughput headroom without exceeding four times the measured ingress or 4 MiB/s, whichever is greater.
+// spec: After learning steady ingress, automatic flush pacing leaves at least 50% throughput headroom without exceeding four times the measured ingress or 4 MiB/s, whichever is greater.
 func TestPerfFlushPacingControllerAuto(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const lowRateBudget = 4 << 20

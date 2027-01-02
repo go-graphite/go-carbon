@@ -11,7 +11,7 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-// Sampling the writeout state for an automatic settings reload holds 0 locks shared with rate readers.
+// spec: Sampling the writeout state for an automatic settings reload holds 0 locks shared with rate readers.
 func TestPerfAutoReloadSamplesBeforeRateLock(t *testing.T) {
 	p, next := &Whisper{updateTicker: helper.NewThrottleTicker(0)}, &Whisper{}
 	next.SetMaxUpdatesPerSecond(-1)
@@ -33,7 +33,7 @@ func TestPerfAutoReloadSamplesBeforeRateLock(t *testing.T) {
 	}
 }
 
-// Warm-first recovery with 2 writers starts 2 independent writeout queue readers.
+// spec: Warm-first recovery with 2 writers starts 2 independent writeout queue readers.
 func TestPerfWarmFirstIndependentQueueReaders(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var readers atomic.Int32
@@ -57,7 +57,7 @@ func TestPerfWarmFirstIndependentQueueReaders(t *testing.T) {
 	})
 }
 
-// After restart, a live demand floor of 4,000 updates per second still applies to the automatic rate.
+// spec: After restart, a live demand floor of 4,000 updates per second still applies to the automatic rate.
 func TestPerfLiveDemandFloorOutsideRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := &Whisper{}
@@ -74,7 +74,7 @@ func TestPerfLiveDemandFloorOutsideRestart(t *testing.T) {
 	})
 }
 
-// A write-lag observation publishes 0 counts if interrupted before the last of 256 points and all 256 on completion.
+// spec: A write-lag observation publishes 0 counts if interrupted before the last of 256 points and all 256 on completion.
 func TestPerfWriteLagPublishesWholeBatches(t *testing.T) {
 	const batch = 256
 	histogram := newWriteLagHistogram()

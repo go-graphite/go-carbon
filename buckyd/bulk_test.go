@@ -118,7 +118,7 @@ func TestBulkRequiresExplicitRootWildcard(t *testing.T) {
 	}
 }
 
-// Default transfer admission continues during compaction debt alone but pauses on foreground storage pressure.
+// spec: Default transfer admission continues during compaction debt alone but pauses on foreground storage pressure.
 func TestPerfTransferDebtLimit(t *testing.T) {
 	s, _ := testService(t)
 	startupLimit := s.config.TransferMaxCompactionDebt

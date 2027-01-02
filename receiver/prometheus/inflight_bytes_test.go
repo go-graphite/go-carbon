@@ -351,7 +351,7 @@ func TestOTLPAndRemoteWriteShareInflightBytes(t *testing.T) {
 	expectInflightBytesGauge(t, reg, inflightBytesMetric, 0)
 }
 
-// The Prometheus receiver admits at most 6 concurrent 16-byte reservations with a 96-byte write budget.
+// spec: The Prometheus receiver admits at most 6 concurrent 16-byte reservations with a 96-byte write budget.
 func TestPerfInflightBytesConcurrentReservations(t *testing.T) {
 	const limit, size, requests = 96, 16, 32
 	rcv := &Receiver{maxInflightRequestBytes: limit}

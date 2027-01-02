@@ -9,7 +9,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// A sealed late timestamp sequence of 64 evenly spaced samples uses fewer than 128 bytes of metadata.
+// spec: A sealed late timestamp sequence of 64 evenly spaced samples uses fewer than 128 bytes of metadata.
 func TestPerfFloatLatePayloadBytes(t *testing.T) {
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
@@ -37,7 +37,7 @@ func (index *perfProbeIndex) labelsAt(_ int, _ *labels.ScratchBuilder) labels.La
 	return index.key
 }
 
-// Probing 4 timestamps in one series seeks its row once, with 2 label accesses for a one-row source.
+// spec: Probing 4 timestamps in one series seeks its row once, with 2 label accesses for a one-row source.
 func TestPerfFloatBatchProbe(t *testing.T) {
 	data := []points.Point{{Timestamp: 1, Value: 1}, {Timestamp: 2, Value: 2}, {Timestamp: 4, Value: 4}}
 	name := string(prom.AppendValidatedName(nil, "one", "metric", nil))

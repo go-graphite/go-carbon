@@ -20,7 +20,7 @@ func (recorder *selectDeadlineRecorder) SetWriteDeadline(deadline time.Time) err
 	return nil
 }
 
-// Prometheus Select starts the configured write timeout at the first response write and renews it for each streaming write without extending the request deadline.
+// spec: Prometheus Select starts the configured write timeout at the first response write and renews it for each streaming write without extending the request deadline.
 func TestPerfSelectWriteDeadline(t *testing.T) {
 	const timeout = 100 * time.Millisecond
 	synctest.Test(t, func(t *testing.T) {

@@ -50,7 +50,7 @@ func namesOnShard(prefix string, count int, shard uint64) []string {
 	return names
 }
 
-// An insert-only write-cache table avoids growth through 60% live occupancy and starts growing before live occupancy exceeds 75%.
+// spec: An insert-only write-cache table avoids growth through 60% live occupancy and starts growing before live occupancy exceeds 75%.
 func TestPerfItemMapLoadFactor(t *testing.T) {
 	const slots = 1024
 	table := newItemTable(slots)
@@ -147,7 +147,7 @@ func TestIncrementalRehashWriteoutOracle(t *testing.T) {
 	}
 }
 
-// A write-cache insert that starts incremental rehashing scans at most 64 old slots before releasing the shard for other work.
+// spec: A write-cache insert that starts incremental rehashing scans at most 64 old slots before releasing the shard for other work.
 func TestPerfItemRehashBoundsAndMutations(t *testing.T) {
 	const slots = 4096
 	m := newItemTable(slots)
@@ -235,7 +235,7 @@ func TestHourlyFullShardRehash(t *testing.T) {
 	}
 }
 
-// A rejected insert into a 4,096-slot table charges the extra prepared rehash storage before accepting any points.
+// spec: A rejected insert into a 4,096-slot table charges the extra prepared rehash storage before accepting any points.
 func TestPerfPreparedRehashAccountsRejectedAdmission(t *testing.T) {
 	c := New()
 	sh := c.data[0]

@@ -33,7 +33,7 @@ func (body *inflightLimitProbeBody) Read([]byte) (int, error) {
 
 func (*inflightLimitProbeBody) Close() error { return nil }
 
-// Remote write and OTLP share a finite receiver concurrency limit, and requests above it are rejected before their bodies are read.
+// spec: Remote write and OTLP share a finite receiver concurrency limit, and requests above it are rejected before their bodies are read.
 func TestPerfWriteInflightRequestLimit(t *testing.T) {
 	protobufStatus, err := proto.Marshal(&statuspb.Status{Code: int32(codes.Internal), Message: inflightRequestsMessage})
 	if err != nil {

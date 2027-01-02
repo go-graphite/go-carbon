@@ -13,7 +13,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// The journal collector buffers a second group of 2 requests while the first group is held by the consumer.
+// spec: The journal collector buffers a second group of 2 requests while the first group is held by the consumer.
 func TestPerfPrometheusJournalPipelineBackpressure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const window = 100 * time.Millisecond
@@ -45,7 +45,7 @@ func TestPerfPrometheusJournalPipelineBackpressure(t *testing.T) {
 	})
 }
 
-// With an S3 journal PUT stalled, the owner collects 2 requests for the next group before acknowledging the first.
+// spec: With an S3 journal PUT stalled, the owner collects 2 requests for the next group before acknowledging the first.
 func TestPerfJournalPipelineCollectsDuringPut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		objects := &journalObjectTestServer{objects: make(map[string]journalObject), serverTime: time.Now()}

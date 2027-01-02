@@ -25,7 +25,7 @@ func TestThroughputFoldBounds(t *testing.T) {
 	}
 }
 
-// For a 159-million-point quota, single-point traffic to one stripe updates shared usage at most once per 256 points on average, and unfolded usage across all stripes stays within 1% of the quota.
+// spec: For a 159-million-point quota, one stripe's single-point traffic averages at most one shared usage update per 256 points, and unfolded usage across all stripes stays within 1% of quota.
 func TestPerfLimitedThroughputFoldsInBatches(t *testing.T) {
 	t.Parallel()
 	const quota, sample = 159_000_000, 8192

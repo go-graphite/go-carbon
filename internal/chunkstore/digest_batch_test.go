@@ -10,7 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// All 3 names in a digest batch share 1 immutable read view, including a missing name.
+// spec: All 3 names in a digest batch share 1 immutable read view, including a missing name.
 func TestPerfDigestBatchSnapshot(t *testing.T) {
 	ctx := context.Background()
 	s, err := Open("/store", Options{fs: vfs.NewMem(), Now: func() time.Time { return time.Unix(10000, 0) }})

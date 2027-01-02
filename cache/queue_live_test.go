@@ -171,7 +171,7 @@ func TestQueueConcurrentRestoreLiveWriteout(t *testing.T) {
 	}
 }
 
-// A default writeout scan of a shard with 400 ready metrics examines at most 256 table slots per lock visit.
+// spec: A default writeout scan of a shard with 400 ready metrics examines at most 256 table slots per lock visit.
 func TestPerfQueueScanYieldEscape(t *testing.T) {
 	c := New()
 	t.Cleanup(c.Stop)

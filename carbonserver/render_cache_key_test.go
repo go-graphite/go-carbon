@@ -60,7 +60,7 @@ func TestCanonicalRenderCacheKey(t *testing.T) {
 	}
 }
 
-// With canonical keys enabled, 2 equivalent render requests share 1 cache entry without changing the response bytes.
+// spec: With canonical keys enabled, 2 equivalent render requests share 1 cache entry without changing the response bytes.
 func TestPerfCanonicalRenderCacheReplies(t *testing.T) {
 	l, _ := newQueryCacheTestServer(t, queryCacheTestMetrics, 120, renderSampleMixed)
 	l.SetQueryCacheCanonicalKeys(true)
@@ -106,7 +106,7 @@ func TestPerfCanonicalRenderCacheReplies(t *testing.T) {
 	}
 }
 
-// With streaming query caching enabled, 2 equivalent renders invoke the fetch callback once.
+// spec: With streaming query caching enabled, 2 equivalent renders invoke the fetch callback once.
 func TestPerfStreamingRenderCacheReplies(t *testing.T) {
 	l := NewCarbonserverListener(nil)
 	l.SetQueryCacheCanonicalKeys(true)

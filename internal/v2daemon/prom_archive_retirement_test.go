@@ -174,7 +174,7 @@ func TestPrometheusCheckpointCrashBoundaries(t *testing.T) {
 	}
 }
 
-// A recovered owner answers its first Select from 1 recent seal without reopening that seal directory.
+// spec: A recovered owner answers its first Select from 1 recent seal without reopening that seal directory.
 func TestPerfRecoveryWarmsSealBeforeReady(t *testing.T) {
 	config := checkpointTestConfig(t.TempDir())
 	owner := openJournalTestStore(t, config)
@@ -331,7 +331,7 @@ func TestPrometheusCheckpointFreshRestoreAndCorruptSuffix(t *testing.T) {
 	}
 }
 
-// Compaction of a retired owner checkpoint retains its digest and leaves 0 derived query index files.
+// spec: Compaction of a retired owner checkpoint retains its digest and leaves 0 derived query index files.
 func TestPerfPrometheusCheckpointCompactionCrash(t *testing.T) {
 	const stageEnv = "GO_CARBON_TEST_COMPACT_STAGE"
 	const rootEnv = "GO_CARBON_TEST_COMPACT_ROOT"

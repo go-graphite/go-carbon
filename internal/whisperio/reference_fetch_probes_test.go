@@ -34,7 +34,7 @@ func (kv *referenceReadIO) Probe(k []byte) ([]byte, error) {
 	return kv.Get(k)
 }
 
-// Resolving a classic reference without an override routes 2 key checks through the shared snapshot probe.
+// spec: Resolving a classic reference without an override routes 2 key checks through the shared snapshot probe.
 func TestPerfReferenceReadProbes(t *testing.T) {
 	p := continuationBodyKey(1, 'p', 0, 0, 0)
 	a := continuationBodyKey(1, 'a', 0, 0, 0)

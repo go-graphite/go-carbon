@@ -49,7 +49,7 @@ func (codec *perfNaNMergeCodec) Drop(_ context.Context, _ ContinuationIO) error 
 	return nil
 }
 
-// Replacing 1 imported generation collects retirement keys outside the writer stripe and publishes their deletes with the new catalog in 1 batch.
+// spec: Replacing 1 imported generation collects retirement keys outside the writer stripe and publishes their deletes with the new catalog in 1 batch.
 func TestPerfTransferRetirementOutsideStripe(t *testing.T) {
 	codec := &perfNaNMergeCodec{}
 	store, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: codec, Now: func() time.Time { return time.Unix(1800000000, 0) }})
@@ -105,7 +105,7 @@ func TestPerfTransferRetirementOutsideStripe(t *testing.T) {
 	}
 }
 
-// A transfer union which drops 1 NaN point bypasses the append merge with the NaN fallback reason.
+// spec: A transfer union which drops 1 NaN point bypasses the append merge with the NaN fallback reason.
 func TestPerfTransferNaNFallback(t *testing.T) {
 	codec := &perfNaNMergeCodec{}
 	store, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: codec, Now: func() time.Time { return time.Unix(1800000000, 0) }})
@@ -141,7 +141,7 @@ func (probe *perfSidecarProbe) ReadSidecar(kv ContinuationIO) (SidecarSummary, e
 	return SidecarSummary{Present: true, Points: 1}, err
 }
 
-// A missing native sidecar summary is discovered with 1 in-memory codec call and 0 writes for the probe itself.
+// spec: A missing native sidecar summary is discovered with 1 in-memory codec call and 0 writes for the probe itself.
 func TestPerfNativeSidecarSummaryProbe(t *testing.T) {
 	probe := &perfSidecarProbe{}
 	store := &Store{continuation: probe}
@@ -151,7 +151,7 @@ func TestPerfNativeSidecarSummaryProbe(t *testing.T) {
 	}
 }
 
-// A full 65536-slot circular retention reuses 8 KiB of bitmap scratch with 0 warm allocations and at most 32 KiB cold.
+// spec: A full 65536-slot circular retention reuses 8 KiB of bitmap scratch with 0 warm allocations and at most 32 KiB cold.
 func TestPerfTransferRetentionBitmap(t *testing.T) {
 	const slots = 65536
 	retention := Retention{Step: 1, Count: slots}
@@ -180,7 +180,7 @@ func TestPerfTransferRetentionBitmap(t *testing.T) {
 	}
 }
 
-// Preparing a transfer view adds 0 Pebble snapshots, even while an existing snapshot is live.
+// spec: Preparing a transfer view adds 0 Pebble snapshots, even while an existing snapshot is live.
 func TestPerfTransferViewDoesNotRegisterSnapshot(t *testing.T) {
 	store, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem()})
 	defer closeTestStore(t, store)
@@ -198,7 +198,7 @@ func TestPerfTransferViewDoesNotRegisterSnapshot(t *testing.T) {
 	}
 }
 
-// A transfer group with 1 busy stripe starts with partitioned preparation instead of first preparing the entire group.
+// spec: A transfer group with 1 busy stripe starts with partitioned preparation instead of first preparing the entire group.
 func TestPerfBusyTransferSkipsGroupPreparation(t *testing.T) {
 	fs := vfs.NewMem()
 	source, _ := openTestStore(t, "/source", Options{fs: fs})
@@ -228,7 +228,7 @@ func TestPerfBusyTransferSkipsGroupPreparation(t *testing.T) {
 	}
 }
 
-// Decoding a native continuation record does not allocate a temporary store; 1 small record costs at most 4 KiB of Go allocations.
+// spec: Decoding a native continuation record does not allocate a temporary store; 1 small record costs at most 4 KiB of Go allocations.
 func TestPerfNativeRecordDecodesWithoutStore(t *testing.T) {
 	record := TransferMetric{
 		Continuation: true,
@@ -267,7 +267,7 @@ func perfRawTransfer(t *testing.T, write func(*bytes.Buffer, []TransferMetric) e
 	return wire.Bytes()
 }
 
-// Reading 128 raw keys from a native stream uses at most 20 heap allocations.
+// spec: Reading 128 raw keys from a native stream uses at most 20 heap allocations.
 func TestPerfNativeStreamParserAllocations(t *testing.T) {
 	wire := perfRawTransfer(t, func(buf *bytes.Buffer, records []TransferMetric) error { return WriteTransfer2(buf, records) })
 	if allocations := leastAllocsPerRun(10, func() {
@@ -286,7 +286,7 @@ func TestPerfNativeStreamParserAllocations(t *testing.T) {
 	}
 }
 
-// A length-delimited raw transfer of 128 keys decodes in at most 22 allocations.
+// spec: A length-delimited raw transfer of 128 keys decodes in at most 22 allocations.
 func TestPerfRawTransferAllocations(t *testing.T) {
 	wire := perfRawTransfer(t, func(buf *bytes.Buffer, records []TransferMetric) error { return WriteTransfer(buf, records) })
 	if allocations := leastAllocsPerRun(10, func() {
@@ -299,7 +299,7 @@ func TestPerfRawTransferAllocations(t *testing.T) {
 	}
 }
 
-// A disjoint union of 4096 archive points uses 0 allocations with caller-provided output storage.
+// spec: A disjoint union of 4096 archive points uses 0 allocations with caller-provided output storage.
 func TestPerfSortedArchiveUnionAllocations(t *testing.T) {
 	const count = 4096
 	retention := Retention{Step: 1, Count: count}

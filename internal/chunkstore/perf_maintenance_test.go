@@ -10,7 +10,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// By default, mutation-proof scopes survive a 24-hour interruption but are reclaimed on the next write after 72 hours idle.
+// spec: By default, mutation-proof scopes survive a 24-hour interruption but are reclaimed on the next write after 72 hours idle.
 func TestPerfMutationProofIdleTTL(t *testing.T) {
 	now := time.Unix(10_000, 0)
 	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), Now: func() time.Time { return now }})
@@ -33,7 +33,7 @@ func TestPerfMutationProofIdleTTL(t *testing.T) {
 	assertNoProofHistory(t, s, "proof")
 }
 
-// Releasing the last 2 mutation-proof scopes in one batch leaves 0 history keys for the metric.
+// spec: Releasing the last 2 mutation-proof scopes in one batch leaves 0 history keys for the metric.
 func TestPerfMutationProofRelease(t *testing.T) {
 	s := proofTestStore(t)
 	defer closeTestStore(t, s)
@@ -55,7 +55,7 @@ func TestPerfMutationProofRelease(t *testing.T) {
 	assertNoProofHistory(t, s, "proof")
 }
 
-// Default online orphan reclamation paces estimated bytes at no more than 32 MiB/s, caps each tombstone at 8,589,934,592 IDs and 1 TiB of estimated bytes except for a single oversized ID, and pauses by 12 L0 sublevels.
+// spec: Default online orphan reclamation limits estimated-byte pacing to 32 MiB/s and tombstones to 8,589,934,592 IDs and 1 TiB of estimated bytes (except one oversized ID), pausing by 12 L0 sublevels.
 func TestPerfOnlineReclaimDefaults(t *testing.T) {
 	got, err := normalizeOnlineReclaim(OnlineReclaimOptions{})
 	if err != nil {
@@ -66,7 +66,7 @@ func TestPerfOnlineReclaimDefaults(t *testing.T) {
 	}
 }
 
-// The transfer decoder accepts a 1 MiB wire name before applying the storage name limit.
+// spec: The transfer decoder accepts a 1 MiB wire name before applying the storage name limit.
 func TestPerfTransferWireNameLimit(t *testing.T) {
 	for _, length := range []int{1 << 20, 1<<20 + 1} {
 		name := strings.Repeat("x", length)

@@ -30,7 +30,7 @@ func (codec *perfDigestCodec) Snapshot(_ context.Context, _ chunkstore.Continuat
 	return chunkstore.Snapshot{Metadata: metadata}, nil
 }
 
-// A transfer digest of a bounded window uses 1 range fetch and 0 full snapshot reads per metric.
+// spec: A transfer digest of a bounded window uses 1 range fetch and 0 full snapshot reads per metric.
 func TestPerfTransferDigestWindow(t *testing.T) {
 	codec := new(perfDigestCodec)
 	service, store := newTestService(t, "/db", chunkstore.Options{ExactBlocks: true, Continuation: codec}.WithFS(vfs.NewMem()))

@@ -367,7 +367,7 @@ func TestNativeReplayRefusesTornCommittedSegment(t *testing.T) {
 	}
 }
 
-// Replay refuses segment 129 or row 262145 without increasing its committed residency counters.
+// spec: Replay refuses segment 129 or row 262145 without increasing its committed residency counters.
 func TestPerfNativeReplayResidencyLimit(t *testing.T) {
 	engine := &Engine{ownerView: &ownerView{packed: &packedCatalog{}}}
 	limit := engine.l0RowLimit()

@@ -340,7 +340,7 @@ func TestIncrementalPendingCleanupRunsWithZeroWorkersAndNoAdmissionSpace(t *test
 	}
 }
 
-// Incremental migration reuses 1 free-space probe for admissions within 100 milliseconds.
+// spec: Incremental migration reuses 1 free-space probe for admissions within 100 milliseconds.
 func TestPerfIncrementalDiskProbeInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		probes := 0

@@ -50,7 +50,7 @@ func (b *resumeParallelBackend) Digest(ctx context.Context, store string, names 
 	return b.fakeSync.Digest(ctx, store, names, from, until)
 }
 
-// Legacy verification replay starts 3 reads with 3 copy streams, or 2 reads with a 2-stream verification budget, before releasing the first read.
+// spec: Legacy verification replay starts 3 reads with 3 copy streams, or 2 reads with a 2-stream verification budget, before releasing the first read.
 func TestPerfLegacyResumeParallelAndStuckRead(t *testing.T) {
 	t.Parallel()
 	for _, round := range []int{2, 4} {

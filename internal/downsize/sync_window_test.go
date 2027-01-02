@@ -21,7 +21,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-// A window-only sync copies 0 points at the exclusive end of the window and creates 0 metrics with only out-of-window points.
+// spec: A window-only sync copies 0 points at the exclusive end of the window and creates 0 metrics with only out-of-window points.
 func TestPerfSyncCopiesOnlyWindowPoints(t *testing.T) {
 	t.Parallel()
 	f := newFakeSync()
@@ -431,7 +431,7 @@ func TestSyncWindowSharedPinRevisionAndRotation(t *testing.T) {
 	}
 }
 
-// Overlapping copy windows share 1 union interval without joining disjoint ranges.
+// spec: Overlapping copy windows share 1 union interval without joining disjoint ranges.
 func TestPerfSyncCopyWindowsUnion(t *testing.T) {
 	t.Parallel()
 	s := &syncer{o: syncOptions{now: func() time.Time { return time.Unix(1000, 0) }, settle: 100 * time.Second,

@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// The cache governor halves an 8 MiB/s copy ceiling at 75% fill and blocks admission at 95% fill.
+// spec: The cache governor halves an 8 MiB/s copy ceiling at 75% fill and blocks admission at 95% fill.
 func TestPerfCacheGovernorThresholds(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -57,7 +57,7 @@ func TestPerfCacheGovernorThresholds(t *testing.T) {
 	})
 }
 
-// A stalled verification read stops within 10 minutes without canceling its parent or consuming the next read's budget.
+// spec: A stalled verification read stops within 10 minutes without canceling its parent or consuming the next read's budget.
 func TestPerfVerificationReadBudget(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -91,7 +91,7 @@ func TestPerfVerificationReadBudget(t *testing.T) {
 	})
 }
 
-// Four native window range workers start 4 ranges before any range finishes and do not take a fifth.
+// spec: Four native window range workers start 4 ranges before any range finishes and do not take a fifth.
 func TestPerfNativeWindowRangeWorkers(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -120,7 +120,7 @@ func TestPerfNativeWindowRangeWorkers(t *testing.T) {
 	})
 }
 
-// Default full-history verification budgets at most 64 MiB for each multi-name point batch, including all stores and temporary point copies.
+// spec: Default full-history verification budgets at most 64 MiB for each multi-name point batch, including all stores and temporary point copies.
 func TestPerfFullHistoryPointBudget(t *testing.T) {
 	t.Parallel()
 	for _, fixture := range []struct {
@@ -139,7 +139,7 @@ func TestPerfFullHistoryPointBudget(t *testing.T) {
 	}
 }
 
-// A sync CLI shares its 8-stream budget across phases, while the verifier honors an internal 3-stream override.
+// spec: A sync CLI shares its 8-stream budget across phases, while the verifier honors an internal 3-stream override.
 func TestPerfSeparateVerificationStreams(t *testing.T) {
 	t.Parallel()
 	if _, err := parseSyncCommand(syncCLIArgs(t, "--streams", "8", "--verify-streams", "3")); err == nil {
@@ -159,7 +159,7 @@ func TestPerfSeparateVerificationStreams(t *testing.T) {
 	}
 }
 
-// A default sync copy bounds batched transfer payloads to 16 MiB and aborts retries without progress on healthy peers within 30 minutes plus one backoff interval.
+// spec: A default sync copy bounds batched transfer payloads to 16 MiB and aborts retries without progress on healthy peers within 30 minutes plus one backoff interval.
 func TestPerfSyncCopyStallBudget(t *testing.T) {
 	t.Parallel()
 	backend := &syncLiveBackend{}
@@ -184,7 +184,7 @@ func TestPerfSyncCopyStallBudget(t *testing.T) {
 	})
 }
 
-// Downsize guards hold at 98% of either the disk-write or directional NIC capacity.
+// spec: Downsize guards hold at 98% of either the disk-write or directional NIC capacity.
 func TestPerfDownsizeDeviceHeadroom(t *testing.T) {
 	t.Parallel()
 	baseline := hostSample{Time: float64(time.Now().Unix()), StoragePhase: "shared", PhysicalCores: 8, MemoryBytes: 1 << 30, AvailableBytes: 1 << 30, DiskBytes: 1 << 40, DiskFreeBytes: 1 << 40, NICCapacityBytes: 100, DiskWriteCapacity: 100}

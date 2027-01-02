@@ -10,7 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// A restart plan with 2 warm and 2 cold names schedules both warm names first and keeps age order within each group.
+// spec: A restart plan with 2 warm and 2 cold names schedules both warm names first and keeps age order within each group.
 func TestPerfWarmFirstQueuePartitionsByReadinessThenAge(t *testing.T) {
 	c := New()
 	defer c.Stop()
@@ -60,7 +60,7 @@ func TestWarmFirstQueueRefreshFindsLaterWarmArrival(t *testing.T) {
 	})
 }
 
-// A replacement writeout queue blocked on admission leaves 1 eligible cold metric writable from the old queue.
+// spec: A replacement writeout queue blocked on admission leaves 1 eligible cold metric writable from the old queue.
 func TestPerfColdQueueRefresh(t *testing.T) {
 	testRefreshKeepsWritingWhileQueueRebuildWaits(t, false)
 }
@@ -220,7 +220,7 @@ func TestWarmFirstQueuePlansWarmOverlap(t *testing.T) {
 	}
 }
 
-// A replacement writeout scan can start while at least 126 names from a 128-name plan remain unconsumed.
+// spec: A replacement writeout scan can start while at least 126 names from a 128-name plan remain unconsumed.
 func TestPerfQueueStartsReplacementBeforeHalfConsumed(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New()

@@ -12,7 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// A checkpoint using 1 core drops to 0.25 cores under CPU pressure when writeout falls below its floor.
+// spec: A checkpoint using 1 core drops to 0.25 cores under CPU pressure when writeout falls below its floor.
 func TestPerfCheckpointWriteoutAndWarmingSplit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		started := time.Now()
@@ -212,7 +212,7 @@ func TestCheckpointCoalescesTinyDutyDelays(t *testing.T) {
 	})
 }
 
-// Metadata checkpoint workers share at most half the CPU allowance across 2 overlapping loads.
+// spec: Metadata checkpoint workers share at most half the CPU allowance across 2 overlapping loads.
 func TestPerfCheckpointPoolBounds(t *testing.T) {
 	for _, cores := range []float64{.25, 1, 6, 23, 96} {
 		b := NewWithCPU(cores, func() float64 { return 0 })

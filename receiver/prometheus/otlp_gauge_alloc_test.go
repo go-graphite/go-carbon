@@ -18,7 +18,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/pmetric"
 )
 
-// The direct OTLP gauge decoder groups 420 points with reordered attributes into 140 series without falling back to the generic converter.
+// spec: The direct OTLP gauge decoder groups 420 points with reordered attributes into 140 series without falling back to the generic converter.
 func TestPerfOTLPGaugeGroupingWithReorderedAttributes(t *testing.T) {
 	req := otlpFixture(t, "gauge")
 	res := req.Metrics().ResourceMetrics().At(0)

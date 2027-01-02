@@ -81,7 +81,7 @@ func TestSelectRequestWindowVersion(t *testing.T) {
 	}
 }
 
-// Decoding a Prometheus Select request with 8 matchers takes at most 12 heap allocations.
+// spec: Decoding a Prometheus Select request with 8 matchers takes at most 12 heap allocations.
 func TestPerfSelectRequestAllocations(t *testing.T) {
 	want := SelectRequest{Tenant: "demo", Start: 0, End: 64, Mode: publicprom.SelectWindow,
 		EvalStart: 32, EvalEnd: 64, Range: 16, Step: 1, Func: "count_over_time"}

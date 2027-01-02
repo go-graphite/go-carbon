@@ -31,7 +31,7 @@ func (iteratorDigestCodec) SumDigest(_ context.Context, io ContinuationIO, _ Met
 	return []SumArchive{{Sum: "exact", Count: 1}}, nil
 }
 
-// Three classic digest probes in one snapshot use 1 shared iterator.
+// spec: Three classic digest probes in one snapshot use 1 shared iterator.
 func TestPerfSumDigestSnapshotIterator(t *testing.T) {
 	s, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, Continuation: iteratorDigestCodec{}})
 	defer closeTestStore(t, s)

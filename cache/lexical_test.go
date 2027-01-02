@@ -53,7 +53,7 @@ func TestLexicalQueueRetainsEligibilityAndPerMetricPointOrder(t *testing.T) {
 	requireMetric(t, q, "deferred")
 }
 
-// A recovery drain visits 2 metrics in key order instead of timestamp order without reordering each metric's points.
+// spec: A recovery drain visits 2 metrics in key order instead of timestamp order without reordering each metric's points.
 func TestPerfRecoveryDrainUsesLexical(t *testing.T) {
 	c := New()
 	defer c.Stop()

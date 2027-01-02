@@ -22,7 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// A 10-minute cache-only window at a 60-second archive step materializes 10 slots.
+// spec: A 10-minute cache-only window at a 60-second archive step materializes 10 slots.
 func TestPerfCacheOnlyArchiveSlots(t *testing.T) {
 	retentions := whisper.NewRetentionsNoPointer([]whisper.Retention{whisper.NewRetention(1, 60), whisper.NewRetention(60, 60)})
 	series, err := cacheOnlySeries([]points.Point{{Timestamp: 360, Value: 42}}, retentions, whisper.Last, 0, 300, 900, 1000)
@@ -31,7 +31,7 @@ func TestPerfCacheOnlyArchiveSlots(t *testing.T) {
 	}
 }
 
-// Two distinct render aliases use 2 cache keys in both key modes.
+// spec: Two distinct render aliases use 2 cache keys in both key modes.
 func TestPerfRenderAliasKeys(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	window := timeRange{100, 200}
@@ -45,7 +45,7 @@ func TestPerfRenderAliasKeys(t *testing.T) {
 	}
 }
 
-// A filled query-cache item takes 0 pending-query locks to read.
+// spec: A filled query-cache item takes 0 pending-query locks to read.
 func TestPerfQueryCacheHotHit(t *testing.T) {
 	item := &QueryItem{QueryFinished: make(chan struct{})}
 	item.StoreAndUnlock("result")
@@ -70,7 +70,7 @@ func TestPerfQueryCacheHotHit(t *testing.T) {
 	}
 }
 
-// Two identical streaming renders use 1 fetch per metric with the query cache enabled.
+// spec: Two identical streaming renders use 1 fetch per metric with the query cache enabled.
 func TestPerfStreamingRenderCache(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	listener.SetStreamingQueryCacheEnabled(true)
@@ -104,7 +104,7 @@ func TestPerfStreamingRenderCache(t *testing.T) {
 	}
 }
 
-// A cached gRPC render of 101 series uses at most 100 response slots.
+// spec: A cached gRPC render of 101 series uses at most 100 response slots.
 func TestPerfCachedGRPCBuffer(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	responses := make([]response, 101)
@@ -121,7 +121,7 @@ func TestPerfCachedGRPCBuffer(t *testing.T) {
 	}
 }
 
-// A stored series fetch calls the point cache 1 time.
+// spec: A stored series fetch calls the point cache 1 time.
 func TestPerfCachePointReads(t *testing.T) {
 	root := t.TempDir()
 	const name = "metric"
@@ -148,7 +148,7 @@ func TestPerfCachePointReads(t *testing.T) {
 	}
 }
 
-// Two negative HTTP finds reuse 1 encoded result and 1 expansion, in separate caches.
+// spec: Two negative HTTP finds reuse 1 encoded result and 1 expansion, in separate caches.
 func TestPerfDiscoveryReuse(t *testing.T) {
 	listener := newDiscoveryCacheTestListener(t)
 	query := []string{"absent.*"}
@@ -164,7 +164,7 @@ func TestPerfDiscoveryReuse(t *testing.T) {
 	}
 }
 
-// Two negative gRPC finds populate 1 response cache entry and report 1 response cache hit.
+// spec: Two negative gRPC finds populate 1 response cache entry and report 1 response cache hit.
 func TestPerfGRPCDiscoveryReuse(t *testing.T) {
 	listener := newDiscoveryCacheTestListener(t)
 	for range 2 {
@@ -177,7 +177,7 @@ func TestPerfGRPCDiscoveryReuse(t *testing.T) {
 	}
 }
 
-// A shorter discovery TTL makes a newly indexed metric visible by the overridden cache expiry without expiring unrelated misses before their ordinary TTL.
+// spec: A shorter discovery TTL makes a newly indexed metric visible by the overridden cache expiry without expiring unrelated misses before their ordinary TTL.
 func TestPerfDiscoveryExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		listener := newDiscoveryCacheTestListener(t)
@@ -214,7 +214,7 @@ func TestPerfDiscoveryExpiry(t *testing.T) {
 	})
 }
 
-// Two identical sealed Prometheus Selects at the same generation return 1 reusable cache version.
+// spec: Two identical sealed Prometheus Selects at the same generation return 1 reusable cache version.
 func TestPerfPromCacheEligibility(t *testing.T) {
 	listener, _, _, _ := newSelectFixtureSources(t, promwire.QueryLimits{})
 	handler := listener.newHTTPMux()
@@ -226,7 +226,7 @@ func TestPerfPromCacheEligibility(t *testing.T) {
 	checkCacheStatus(t, handler, http.MethodPost, selectFixtureTenant, cacheFixtureBody(t, first), http.StatusNoContent)
 }
 
-// One sparse metadata request returns the 1 present series without splitting the request.
+// spec: One sparse metadata request returns the 1 present series without splitting the request.
 func TestPerfSparseMetadataBatch(t *testing.T) {
 	listener := newQueryCacheTestListener(t, []string{"present"}, 60, renderSampleMixed)
 	body, err := (&protov3.MultiGlobRequest{Metrics: []string{"absent", "present"}}).MarshalVT()
@@ -242,7 +242,7 @@ func TestPerfSparseMetadataBatch(t *testing.T) {
 	}
 }
 
-// Overlaying 2 cached points on a stored response makes 0 heap allocations for intermediate slots.
+// spec: Overlaying 2 cached points on a stored response makes 0 heap allocations for intermediate slots.
 func TestPerfCacheGapWork(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	values := make([]float64, 64)
@@ -253,7 +253,7 @@ func TestPerfCacheGapWork(t *testing.T) {
 	}
 }
 
-// A disabled request log performs 0 structured field encodes.
+// spec: A disabled request log performs 0 structured field encodes.
 func TestPerfDroppedRequestLog(t *testing.T) {
 	var output bytes.Buffer
 	logger := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&output), zap.WarnLevel))
@@ -273,7 +273,7 @@ func TestPerfDroppedRequestLog(t *testing.T) {
 	}
 }
 
-// A query-cache budget of 1 MiB holds one 768 KiB entry but not two.
+// spec: A query-cache budget of 1 MiB holds one 768 KiB entry but not two.
 func TestPerfQueryCacheBudget(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	listener.SetQueryCacheSizeMB(1)

@@ -57,7 +57,7 @@ func TestQueryCacheCanonicalKeysConfig(t *testing.T) {
 	}
 }
 
-// The built-in and example render range cache profiles budget at most 64 MiB of retained entries and exclude recent data for at least the configured writeout delay.
+// spec: The built-in and example render range cache profiles budget at most 64 MiB of retained entries and exclude recent data for at least the configured writeout delay.
 func TestPerfQueryRangeCacheConfig(t *testing.T) {
 	cfg := NewConfig()
 	check := func(profile string) {

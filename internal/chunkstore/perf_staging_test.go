@@ -11,7 +11,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// The first ordered SST read warms the ordinary block cache, adding more than 0 bytes without a separate enable step.
+// spec: The first ordered SST read warms the ordinary block cache, adding more than 0 bytes without a separate enable step.
 func TestPerfRecoveryWarmsBlockCache(t *testing.T) {
 	store, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), CacheSize: 1 << 20, MemTableSize: 1 << 20})
 	defer closeTestStore(t, store)
@@ -37,7 +37,7 @@ func TestPerfRecoveryWarmsBlockCache(t *testing.T) {
 	}
 }
 
-// Native history staging splits 4 KiB entries into WAL batches of at most 16 KiB, without ingesting an SST.
+// spec: Native history staging splits 4 KiB entries into WAL batches of at most 16 KiB, without ingesting an SST.
 func TestPerfNativeStageWALBytes(t *testing.T) {
 	store, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20})
 	defer closeTestStore(t, store)
@@ -81,7 +81,7 @@ func TestPerfNativeStageWALBytes(t *testing.T) {
 	}
 }
 
-// Bulk history staging uses 1 WAL commit for 2 two-KiB values and 2 commits for 6, with an 8 KiB batch limit and 0 SST ingests.
+// spec: Bulk history staging uses 1 WAL commit for 2 two-KiB values and 2 commits for 6, with an 8 KiB batch limit and 0 SST ingests.
 func TestPerfTransferStageWALBytes(t *testing.T) {
 	for _, fixture := range []struct{ entries, commits int }{{2, 1}, {6, 2}} {
 		store, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), MemTableSize: 1 << 20})
@@ -112,7 +112,7 @@ func TestPerfTransferStageWALBytes(t *testing.T) {
 	}
 }
 
-// Online orphan reclamation pauses at 1 GiB of compaction debt on an empty LSM, not at 1 GiB minus 1 byte.
+// spec: Online orphan reclamation pauses at 1 GiB of compaction debt on an empty LSM, not at 1 GiB minus 1 byte.
 func TestPerfOnlineReclaimDebtFloor(t *testing.T) {
 	metrics := &pebble.Metrics{}
 	metrics.Compact.EstimatedDebt = (1 << 30) - 1

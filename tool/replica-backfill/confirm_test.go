@@ -288,7 +288,7 @@ func TestConfirmationRequiresExactValues(t *testing.T) {
 	}
 }
 
-// Replica backfill confirmation halves the shared write rate on throttling down to a floor of 1 point per second.
+// spec: Replica backfill confirmation halves the shared write rate on throttling down to a floor of 1 point per second.
 func TestPerfConfirmationBackoffReducesSharedRate(t *testing.T) {
 	w := newWriter("unused", 400, 1, nil, 0, 0, 0)
 	if got := w.reduceRate(); got != 200 {

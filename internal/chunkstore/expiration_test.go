@@ -99,7 +99,7 @@ func TestExpirationPointDeletesMatchAdministrativeDelete(t *testing.T) {
 	}
 }
 
-// A stored metric's metadata remains readable while 1 mutation stripe is held.
+// spec: A stored metric's metadata remains readable while 1 mutation stripe is held.
 func TestPerfMetadataDuringMutation(t *testing.T) {
 	for _, cached := range []bool{false, true} {
 		testMetadataDuringMutation(t, cached)

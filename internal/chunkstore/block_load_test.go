@@ -82,8 +82,8 @@ func TestBlockLoadConcurrency(t *testing.T) {
 	}
 }
 
-// Automatic chunk block loading provides at least one slot per two execution threads up to its 256-load ceiling, without oversubscribing threads on hosts with at least 16 execution threads.
 // GOMAXPROCS is process-wide, so these cases must remain sequential.
+// spec: Automatic chunk block loading provides at least one slot per two execution threads up to its 256-load ceiling, without oversubscribing threads on hosts with at least 16 execution threads.
 func TestPerfBlockLoadAutomaticConcurrency(t *testing.T) {
 	previous := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(previous)

@@ -36,7 +36,7 @@ func (f *mixedDigestHarness) SumDigest(ctx context.Context, store string, names 
 	return got, err
 }
 
-// Within a verification batch an absence-probe digest is requested at most 1 time per store, name and range.
+// spec: Within a verification batch an absence-probe digest is requested at most 1 time per store, name and range.
 func TestPerfSyncReusesAbsenceProbeDigests(t *testing.T) {
 	t.Parallel()
 	f, o := newRedoHarness(t, unsyncedStateDir(t))

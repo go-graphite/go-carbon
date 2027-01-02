@@ -7,7 +7,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/phasecpu"
 )
 
-// Reloading an unchanged 120-second phase CPU sampling interval keeps the existing sampler.
+// spec: Reloading an unchanged 120-second phase CPU sampling interval keeps the existing sampler.
 func TestPerfPhaseCPUReloadKeepsSampler(t *testing.T) {
 	app := New("")
 	app.PromRegisterer = app.PromRegistry

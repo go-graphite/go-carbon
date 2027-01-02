@@ -41,6 +41,12 @@ linters:
       - third_party$
       - builtin$
       - examples$
+    rules:
+      # The vendored checker keeps the shared template's spelling.
+      - path: '^spec_pairing_test\.go$'
+        linters:
+          - misspell
+        text: behaviour
 formatters:
   enable:
     - gofmt

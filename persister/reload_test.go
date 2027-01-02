@@ -320,7 +320,7 @@ func TestReloadEnforcesSmallAutomaticLimitChanges(t *testing.T) {
 	}
 }
 
-// Lowering the live conversion I/O limit from 2 slots to 1 grants no additional slot until both existing holders release.
+// spec: Lowering the live conversion I/O limit from 2 slots to 1 grants no additional slot until both existing holders release.
 func TestPerfReloadConversionSlotsRetainsActiveGrants(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := &Whisper{}

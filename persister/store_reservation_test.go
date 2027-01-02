@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// A late write reserves 1 metric name and leaves the same stripe available to another name.
+// spec: A late write reserves 1 metric name and leaves the same stripe available to another name.
 func TestPerfStoreReservationsSeparateCollidingNames(t *testing.T) {
 	p := &Whisper{}
 	name := "held"

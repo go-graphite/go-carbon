@@ -76,7 +76,7 @@ func (s *syncer) checkFullReference(ctx context.Context, row *syncRow, names []s
 	return nil
 }
 
-// Full-history verification makes 0 additional point fetches for equal history on digest-capable peers.
+// spec: Full-history verification makes 0 additional point fetches for equal history on digest-capable peers.
 func TestPerfSyncFullDigestParity(t *testing.T) {
 	t.Parallel()
 	for _, fallback := range []bool{false, true} {

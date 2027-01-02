@@ -178,7 +178,7 @@ func TestOTLPRecordedGaugeDifferential(t *testing.T) {
 	}
 }
 
-// The direct OTLP gauge decoder handles 2 points with 4 configured resource promotions without falling back to the generic converter.
+// spec: The direct OTLP gauge decoder handles 2 points with 4 configured resource promotions without falling back to the generic converter.
 func TestPerfOTLPGaugeResourcePromotionDifferential(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

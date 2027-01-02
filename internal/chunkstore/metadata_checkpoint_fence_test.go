@@ -8,12 +8,12 @@ import (
 	"testing"
 )
 
-// A metadata checkpoint of 300 names completed during writes reloads every untouched stripe without rebuilding it.
 // A stop saves the checkpoint while reads stay up and stop-time writers still
 // commit. The save used to fail with "store changed during/after metadata
 // checkpoint", so the successor started with a cold metadata cache. It must
 // now save, and the successor must never trust a record mutated after the
 // save fence.
+// spec: A metadata checkpoint of 300 names completed during writes reloads every untouched stripe without rebuilding it.
 func TestPerfMetadataCheckpointSavesWhileStoreChanges(t *testing.T) {
 	const dir = "/store"
 	opts := memoryCheckpointOptions()

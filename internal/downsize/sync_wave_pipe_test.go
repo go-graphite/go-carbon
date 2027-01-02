@@ -74,7 +74,7 @@ func putPipedSeries(f *fakeSync, host, name string) {
 	}
 }
 
-// A sync copy of 17 missing names overlaps at least 2 and at most 4 waves.
+// spec: A sync copy of 17 missing names overlaps at least 2 and at most 4 waves.
 func TestPerfSyncCopyWavesOverlap(t *testing.T) {
 	t.Parallel()
 	p, o, missing := pipedSyncFixture(t, 17) // four full waves and a tail

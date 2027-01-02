@@ -91,7 +91,7 @@ func TestCacheMaxSizeAutoOnlyWhenUnset(t *testing.T) {
 	}
 }
 
-// Automatically sized write caches with a usable memory sample budget at most 15% of available memory at the estimated bytes per point.
+// spec: Automatically sized write caches with a usable memory sample budget at most 15% of available memory at the estimated bytes per point.
 func TestPerfAutoCacheLimitBounds(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		for _, available := range []uint64{8 << 30, 512 << 30, 1 << 40} {

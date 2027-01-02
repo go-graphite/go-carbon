@@ -132,7 +132,7 @@ func TestCacheByteAccountingConcurrent(t *testing.T) {
 	}
 }
 
-// Planning writeout for 4,096 deferred metrics retains scratch for at most 1,024 entries.
+// spec: Planning writeout for 4,096 deferred metrics retains scratch for at most 1,024 entries.
 func TestPerfDeferredQueueRetainsOnlyReadyScratch(t *testing.T) {
 	c := New()
 	c.SetMaxSize(0)

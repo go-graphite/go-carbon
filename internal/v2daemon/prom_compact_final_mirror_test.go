@@ -13,7 +13,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-// An unfinished two-seal compact archive makes 0 changes to the mirror inventory before its replacement is finalized.
+// spec: An unfinished two-seal compact archive makes 0 changes to the mirror inventory before its replacement is finalized.
 func TestPerfPrometheusCompactFinalMirror(t *testing.T) {
 	testPrometheusCompactFinalMirror(t, false)
 }

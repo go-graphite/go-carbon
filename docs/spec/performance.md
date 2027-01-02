@@ -14,7 +14,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - A mutation-history miss cache funded for 2 slots per shard never grows a shard beyond 2 slots.
 - Automatic chunk block loading provides at least one slot per two execution threads up to its 256-load ceiling, without oversubscribing threads on hosts with at least 16 execution threads.
 - Automatic chunk read admission permits at least two outstanding reads per execution thread up to its 1024-read ceiling, without exceeding the larger of 32 reads and four per thread.
-- By default, an exact chunk store with a 2–3 GiB memtable targets at most 192 SSTs per memtable of data at levels 0 and 1, with no target larger than one thirty-second of the memtable.
+- Exact chunk stores with 2–3 GiB memtables default to targets of at most 192 SSTs per memtable at L0 and L1 and at most 1/32 of the memtable per SST.
 - An 89 GiB chunk block cache leaves room for a 158 MiB ingest index in each shard at 16–256 execution threads.
 - By default, the exact chunk store caps unflushed memtable capacity at 8 GiB to bound the amount of WAL data replayed on restart.
 - Concurrent expiration workers share 1 disk pressure sample per 2-second sampling interval.
@@ -24,7 +24,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - A reused sealed block decoder holds at most 8192 points and 160 KiB of decoded bytes.
 - Transfer revision validation leaves a colliding stripe available for 1 unrelated foreground write.
 - Legacy import preparation allows 1 colliding foreground write to finish and re-prepares only once.
-- Automatic native export admission keeps at least one stream available, with a total scratch planning charge of at most 272 GiB and at most one stream per eight execution threads on larger hosts.
+- Automatic native export admission allows at least one stream, charges at most 272 GiB total scratch, and caps concurrency at one stream per eight execution threads on larger hosts.
 - After learning steady ingress, automatic flush pacing leaves at least 50% throughput headroom without exceeding four times the measured ingress or 4 MiB/s, whichever is greater.
 - When learned compaction output dominates estimated ingress and debt is steady, automatic pacing tracks configured headroom; fixed budgets do not change.
 - Scratch allowances for all workers across concurrent native imports fit within one configured store memory budget.
@@ -91,7 +91,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Decoding cached continuation state holds 0 mutation stripes for the reserved metric.
 - By default, mutation-proof scopes survive a 24-hour interruption but are reclaimed on the next write after 72 hours idle.
 - Releasing the last 2 mutation-proof scopes in one batch leaves 0 history keys for the metric.
-- Default online orphan reclamation paces estimated bytes at no more than 32 MiB/s, caps each tombstone at 8,589,934,592 IDs and 1 TiB of estimated bytes except for a single oversized ID, and pauses by 12 L0 sublevels.
+- Default online orphan reclamation limits estimated-byte pacing to 32 MiB/s and tombstones to 8,589,934,592 IDs and 1 TiB of estimated bytes (except one oversized ID), pausing by 12 L0 sublevels.
 - A stored metric's metadata remains readable while 1 mutation stripe is held.
 - A catalog page with 2 names reads 0 metric revisions.
 - An online cold-pack pass with 1 failed metric still packs all 3 blocks of the next metric before the retry interval.
@@ -472,14 +472,14 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Without an explicit memory budget or GOMEMLIMIT, the Go soft limit leaves at least half of detected available memory for native allocations and filesystem cache.
 - Automatically sized Go, block-cache and metadata-cache limits together leave at least 4% of an explicit memory budget for other consumers.
 - Automatically sized write caches with a usable memory sample budget at most 15% of available memory at the estimated bytes per point.
-- Automatic compaction allocates at most half of execution threads on hosts with at least 8 threads, at most 4 workers on smaller hosts, and never more than the store can support.
+- Automatic compaction uses at most half the execution threads on hosts with 8 or more, at most 4 workers on smaller hosts, and never exceeds store capacity.
 - Automatic compaction pacing covers modeled demand without exceeding twice that demand, and begins within an hour of startup.
 - Under continuous point updates, the shared-store WAL schedules between one and four sync opportunities per second.
 - Time-bucket relayout protects a 200 GiB free-space reserve, budgets at most 32 GiB each for unreclaimed data and compaction debt, and leaves foreground CPU capacity on a four-thread host.
 - Without a memory sample, concurrent native imports share at most 2 GiB of combine scratch and fund at least 1 GiB for every admitted combine worker.
 - Automatic native export admits up to 16 streams while leaving execution threads for ingestion and reserving at least three quarters of detected RAM outside transfer scratch, with a single-stream fallback.
 - Concurrent Buckyd maintenance leaves at least half of a 32-thread host available to foreground work even when every admitted request uses its full worker allowance.
-- Opt-in cold packing budgets at most 1 MiB/s and 2% of one CPU across its workers, reserves at least 1 GiB of free disk, and starts no more than one full sweep per hour.
+- Opt-in cold packing caps workers collectively at 1 MiB/s and 2% of one CPU, reserves at least 1 GiB of free disk, and starts at most one full sweep hourly.
 - Mutex profiling samples at most 100 events per million contentions while still collecting samples.
 - Submitting a warm burst of 64 startup capture records makes 0 heap allocations per record.
 - Incremental migration reuses 1 free-space probe for admissions within 100 milliseconds.
@@ -554,7 +554,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - A read of 1 saved point succeeds before the pending recovery item has been claimed for writeout.
 - Sorted writeout serves the earlier of 2 nonempty metrics before the longer series.
 - A recovery drain visits 2 metrics in key order instead of timestamp order without reordering each metric's points.
-- Capture replay charges no extra name bytes for an active metric and covers the headers and name of a missing metric with at most 1 KiB of overhead beyond its name length.
+- Capture replay charges no extra name bytes for active metrics and covers missing metrics' headers and names with at most 1 KiB beyond name length.
 - With 1 captured point for a name refused by creation quota, shutdown writes 0 records for that name to the WAL.
 - Cache statistics report the size of 1 busy shard without waiting for its writer to release the lock.
 
@@ -578,7 +578,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Three notifications for the same index name before acknowledgement yield 1 queued item.
 - Default saved-index Whisper scans use parallel workers but leave at least half the execution threads free above 4 threads and use at most 16 workers on any host.
 - In the unchanged-tree fixture, the 4-worker index scan lists at most 1 directory per work range.
-- For a 159-million-point quota, single-point traffic to one stripe updates shared usage at most once per 256 points on average, and unfolded usage across all stripes stays within 1% of the quota.
+- For a 159-million-point quota, one stripe's single-point traffic averages at most one shared usage update per 256 points, and unfolded usage across all stripes stays within 1% of quota.
 - Five admissions of one metric use the supplied hashes to reach 3 throughput stripes, including the stripe for hash zero.
 - A newly imported metric queues 1 realtime discovery item without requiring a catalog scan.
 - Validating a 4 MiB mapped snapshot file allocates less than 1 MiB on the Go heap.
@@ -739,7 +739,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - Checking the 3 replay cancellation channels never enters a select that locks multiple channels.
 - With 1 unfinished input tail, background checkpoint recovery stays gated until intake opens and the tail is ready.
 - With 1 orphaned capture epoch, startup opens its capture receiver before opening storage, even without a handoff claim.
-- Startup capture leaves at least two thirds of available memory outside recovery and per-shard buffers, at least three quarters of free disk outside its spool, and bounds append and replay fanout to 64 partitions.
+- Startup capture leaves at least 2/3 of available memory outside recovery and per-shard buffers and 3/4 of free disk outside its spool, limiting append and replay fanout to 64 partitions.
 - A nonpositive capture convergence margin imposes 0 time limits on continued intake.
 - The direct capture fence waits at most 251 milliseconds for an unapplied reader frontier.
 - An eligible capture must remain caught up for at least 5 seconds before switching to direct journalled input.
@@ -757,7 +757,7 @@ These rules guard shipped runtime budgets and avoidable work in the storage path
 - The restart CPU allowance never drops below a configured 4-core floor, even when fresh history implies a smaller allowance.
 - Mandatory restart writeout under CPU debt can use its measured floor; optional warming gets 0 grants while debt remains.
 - Metadata checkpoint loading has a 10-minute deadline independent of catalog warming.
-- Automatic catalog warming leaves at least three quarters of execution threads for other work on hosts with eight or more threads, with at most two workers on smaller hosts and sixteen in total.
+- Automatic catalog warming leaves at least 3/4 of execution threads for other work on hosts with 8 or more, with at most 2 workers on smaller hosts and 16 overall.
 - Warming a batch of 8 stored catalog names and their revisions makes 0 SST Bloom filter probes.
 - A 1-metric saved metadata checkpoint loads while writeout, prefetch or the measured writeout floor is under pressure.
 - A diverted shutdown WAL writes a 64-point record in 1 write with 0 heap allocations after warmup.

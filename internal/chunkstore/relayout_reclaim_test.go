@@ -129,7 +129,7 @@ func (f *reclaimBudgetFS) GetDiskUsage(string) (vfs.DiskUsage, error) {
 	return vfs.DiskUsage{AvailBytes: free}, nil
 }
 
-// Relayout admits at most 320 bytes of new reclaim work with 740 bytes free and a 100-byte reserve.
+// spec: Relayout admits at most 320 bytes of new reclaim work with 740 bytes free and a 100-byte reserve.
 func TestPerfRelayoutReclaimHalfHeadroom(t *testing.T) {
 	fs := &reclaimBudgetFS{FS: vfs.NewMem()}
 	store, _ := openTestStore(t, "/store", Options{fs: fs, RelayoutMinFreeBytes: 100, RelayoutReclaimBytes: 500})

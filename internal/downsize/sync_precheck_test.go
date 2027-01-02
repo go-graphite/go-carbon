@@ -61,7 +61,7 @@ func (b *precheckBackend) Copy(ctx context.Context, source, target string, names
 	return b.fakeSync.Copy(ctx, source, target, names, journal)
 }
 
-// Retention precheck starts 2 workers and makes 2 metadata reads for the 2 unchecked names after resume.
+// spec: Retention precheck starts 2 workers and makes 2 metadata reads for the 2 unchecked names after resume.
 func TestPerfRetentionPrecheckCheckpoint(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, perfRetentionPrecheckCheckpoint)

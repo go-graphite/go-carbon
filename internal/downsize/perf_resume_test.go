@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// Redo history stores an eight-million-name range in one entry and invalidating one ordinal preserves its neighbors.
+// spec: Redo history stores an eight-million-name range in one entry and invalidating one ordinal preserves its neighbors.
 func TestPerfRedoOrdinalIndex(t *testing.T) {
 	t.Parallel()
 	var history syncRedoHistory
@@ -32,7 +32,7 @@ func TestPerfRedoOrdinalIndex(t *testing.T) {
 	}
 }
 
-// A clean redo batch records its receipt without taking the history mutex even with 1 older scope present.
+// spec: A clean redo batch records its receipt without taking the history mutex even with 1 older scope present.
 func TestPerfCleanRedoSkipsHistory(t *testing.T) {
 	t.Parallel()
 	guard := newSyncRedoGuard(&syncJournal{})
@@ -56,7 +56,7 @@ func TestPerfCleanRedoSkipsHistory(t *testing.T) {
 	}
 }
 
-// Reopening 64 represented wave journals with 512 extra source rows needs at most 16 extra allocations.
+// spec: Reopening 64 represented wave journals with 512 extra source rows needs at most 16 extra allocations.
 func TestPerfRepresentedWaveScan(t *testing.T) {
 	state := t.TempDir()
 	rows := make([]syncRow, 64)
@@ -85,7 +85,7 @@ func TestPerfRepresentedWaveScan(t *testing.T) {
 	}
 }
 
-// A running sync adopts a 200-byte-per-second ceiling on its first 5-second rate poll without restarting.
+// spec: A running sync adopts a 200-byte-per-second ceiling on its first 5-second rate poll without restarting.
 func TestPerfLiveRatePoll(t *testing.T) {
 	t.Parallel()
 	state := t.TempDir()
@@ -114,7 +114,7 @@ func TestPerfLiveRatePoll(t *testing.T) {
 	})
 }
 
-// Sync journal replay can use at least half the execution threads up to its ceiling of 32 decoding workers, without oversubscribing threads.
+// spec: Sync journal replay can use at least half the execution threads up to its ceiling of 32 decoding workers, without oversubscribing threads.
 func TestPerfSyncJournalReplayWorkers(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "journal")
 	const replayRows = 128
@@ -159,7 +159,7 @@ func TestPerfSyncJournalReplayWorkers(t *testing.T) {
 	}
 }
 
-// Replay of 262144 duplicate redo ranges allocates less than 8 MiB of merge scratch.
+// spec: Replay of 262144 duplicate redo ranges allocates less than 8 MiB of merge scratch.
 func TestPerfRedoReplayMergeScratch(t *testing.T) {
 	ranges := make([]syncRedoRange, 1<<16)
 	for index := range ranges {

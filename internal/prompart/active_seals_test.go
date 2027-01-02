@@ -133,7 +133,7 @@ func TestActiveSealSelectMatchesPartScan(t *testing.T) {
 	}
 }
 
-// Appending 1 writable Prometheus seal reuses the preceding seal's cached selector postings.
+// spec: Appending 1 writable Prometheus seal reuses the preceding seal's cached selector postings.
 func TestPerfActivePostingsFollowRecoveryAppendAndRetirement(t *testing.T) {
 	t.Parallel()
 	opts := ReaderOptions{BlocksCacheBytes: 1 << 20, PostingsCacheBytes: 1 << 20}

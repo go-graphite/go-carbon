@@ -37,7 +37,7 @@ type sparsePerfFixture struct {
 	before func(*http.Request)
 }
 
-// Restoring 8,192 retained Mimir disk pages starts 2 metadata workers when 2 logical processors are available.
+// spec: Restoring 8,192 retained Mimir disk pages starts 2 metadata workers when 2 logical processors are available.
 func TestPerfDiskPageRestoreWorkers(t *testing.T) {
 	const pages = 8192
 	dir := t.TempDir()
@@ -121,7 +121,7 @@ func (fixture *sparsePerfFixture) sparseIndex(t *testing.T) *sparseIndex {
 	return sparse
 }
 
-// A mounted index with 65 values retains 3 four-byte posting anchor offsets for the label and no copied anchor values.
+// spec: A mounted index with 65 values retains 3 four-byte posting anchor offsets for the label and no copied anchor values.
 func TestPerfMappedPostingAnchorOffsets(t *testing.T) {
 	fixture := makeSparsePerfFixture(t, 65)
 	reader, err := newFileBlockIndex(mappedBytes(fixture.raw))
@@ -142,7 +142,7 @@ func TestPerfMappedPostingAnchorOffsets(t *testing.T) {
 	}
 }
 
-// Cold mount with 1 advertised native Mimir sparse header makes 0 raw index scan requests.
+// spec: Cold mount with 1 advertised native Mimir sparse header makes 0 raw index scan requests.
 func TestPerfMimirSparseHeaderAvoidsScan(t *testing.T) {
 	fixture := makeSparsePerfFixture(t, 270)
 	fixture.header = gzipMimirFixture(t, mimirWireFixture(t, fixture.object, 32))
@@ -157,8 +157,8 @@ func TestPerfMimirSparseHeaderAvoidsScan(t *testing.T) {
 	}
 }
 
-// A Mimir sparse header using the upstream default sampling rate is decoded in one gzip pass.
 // Each gzip header read, including Reset, allocates the optional Extra field anew.
+// spec: A Mimir sparse header using the upstream default sampling rate is decoded in one gzip pass.
 func TestPerfMimirDefaultSamplingOnePass(t *testing.T) {
 	fixture := makeSparsePerfFixture(t, 270)
 	const upstreamDefaultSampling = 32
@@ -189,7 +189,7 @@ func TestPerfMimirDefaultSamplingOnePass(t *testing.T) {
 	}
 }
 
-// Mimir streams a sparse header field larger than 64 MiB when it fits the index-derived bound.
+// spec: Mimir streams a sparse header field larger than 64 MiB when it fits the index-derived bound.
 func TestPerfMimirHeaderStreamsPastOldCap(t *testing.T) {
 	const size = 65 << 20
 	var compressed bytes.Buffer
@@ -230,7 +230,7 @@ func TestPerfMimirHeaderStreamsPastOldCap(t *testing.T) {
 	}
 }
 
-// A finite same-label intersection of 3 values with 2 exclusions opens only 1 candidate postings list.
+// spec: A finite same-label intersection of 3 values with 2 exclusions opens only 1 candidate postings list.
 func TestPerfSparseFiniteSameLabelReads(t *testing.T) {
 	fixture := makeSparsePerfFixture(t, 16)
 	sparse := fixture.sparseIndex(t)
@@ -249,7 +249,7 @@ func TestPerfSparseFiniteSameLabelReads(t *testing.T) {
 	}
 }
 
-// A sparse regex postings scan stops at 4 MiB of measured postings instead of opening the remaining lists.
+// spec: A sparse regex postings scan stops at 4 MiB of measured postings instead of opening the remaining lists.
 func TestPerfSparseRegexPostingBudget(t *testing.T) {
 	fixture := makeSparsePerfFixture(t, 4)
 	header, err := buildSparseHeader(t.Context(), fixture.object, 1<<20)
@@ -293,7 +293,7 @@ func TestPerfSparseRegexPostingBudget(t *testing.T) {
 	}
 }
 
-// An interrupted sparse history lookup caches 0 candidate postings, and a complete lookup retains only its 1 verified reference.
+// spec: An interrupted sparse history lookup caches 0 candidate postings, and a complete lookup retains only its 1 verified reference.
 func TestPerfSparseCacheVerifiedRefs(t *testing.T) {
 	fixture := makeSparsePerfFixture(t, 16)
 	block := &Block{index: fixture.sparseIndex(t), stones: tombstones.NewMemTombstones()}
@@ -319,7 +319,7 @@ func TestPerfSparseCacheVerifiedRefs(t *testing.T) {
 	}
 }
 
-// A repeated Mimir sparse symbol lookup takes 0 heap allocations after the first decode.
+// spec: A repeated Mimir sparse symbol lookup takes 0 heap allocations after the first decode.
 func TestPerfSparseSymbolDecodeCache(t *testing.T) {
 	fixture := makeSparsePerfFixture(t, 16)
 	sparse := fixture.sparseIndex(t)
@@ -335,7 +335,7 @@ func TestPerfSparseSymbolDecodeCache(t *testing.T) {
 	}
 }
 
-// Mimir starts 1 background index-sections materialization without waiting for its first checksum read.
+// spec: Mimir starts 1 background index-sections materialization without waiting for its first checksum read.
 func TestPerfIndexSectionsStartAsync(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture := makeSparsePerfFixture(t, 16)

@@ -15,7 +15,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// A closed recovery writer retains 0 checkpoint builders.
+// spec: A closed recovery writer retains 0 checkpoint builders.
 func TestPerfClosedWriterReleasesBuilder(t *testing.T) {
 	t.Parallel()
 	writer, err := NewWriter(filepath.Join(t.TempDir(), "recovery"), 0, 4096, NewBuilder(nil))
@@ -30,7 +30,7 @@ func TestPerfClosedWriterReleasesBuilder(t *testing.T) {
 	}
 }
 
-// Opening a saved arrival file for 4096 names allocates less than 256 KiB beyond the mapping.
+// spec: Opening a saved arrival file for 4096 names allocates less than 256 KiB beyond the mapping.
 func TestPerfMappedArrivalHeap(t *testing.T) {
 	path := arrivalFixture(t, 4096)
 	var before, after runtime.MemStats
@@ -49,7 +49,7 @@ func TestPerfMappedArrivalHeap(t *testing.T) {
 	}
 }
 
-// Ordered capture replay prepares 1 frame ahead without preparing a third frame while the first append is blocked.
+// spec: Ordered capture replay prepares 1 frame ahead without preparing a third frame while the first append is blocked.
 func TestPerfCaptureReplayLookahead(t *testing.T) {
 	t.Parallel()
 	encoded, _ := pipelineFixture(t)
@@ -86,7 +86,7 @@ func (write perfWriteAt) WriteAt(data []byte, offset int64) (int, error) {
 	return write(data, offset)
 }
 
-// A recovery sink starts exactly 2 writes while the first write at offset 0 is blocked.
+// spec: A recovery sink starts exactly 2 writes while the first write at offset 0 is blocked.
 func TestPerfCheckpointSinkWriters(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -113,7 +113,7 @@ func TestPerfCheckpointSinkWriters(t *testing.T) {
 	})
 }
 
-// A recovery sink covering 2 checksum chunks emits 0 redundant whole-file digests.
+// spec: A recovery sink covering 2 checksum chunks emits 0 redundant whole-file digests.
 func TestPerfCheckpointSinkChunkDigests(t *testing.T) {
 	t.Parallel()
 	writer := newSink(perfWriteAt(func(data []byte, _ int64) (int, error) { return len(data), nil }), 4096)
@@ -131,7 +131,7 @@ func TestPerfCheckpointSinkChunkDigests(t *testing.T) {
 	}
 }
 
-// Checkpoint verification covers a 16 MiB file plus 1 byte with 2 independent checksum chunks.
+// spec: Checkpoint verification covers a 16 MiB file plus 1 byte with 2 independent checksum chunks.
 func TestPerfCheckpointChecksumChunks(t *testing.T) {
 	t.Parallel()
 	const boundary = 16 << 20
@@ -146,7 +146,7 @@ func TestPerfCheckpointChecksumChunks(t *testing.T) {
 	}
 }
 
-// Checkpoint construction starts 2 independent lookup readers before either finishes and classifies 8192 names once.
+// spec: Checkpoint construction starts 2 independent lookup readers before either finishes and classifies 8192 names once.
 func TestPerfCheckpointClassificationReaders(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -178,7 +178,7 @@ func TestPerfCheckpointClassificationReaders(t *testing.T) {
 	})
 }
 
-// Checkpoint finalization classifies only the 1 newly registered metric after preparing a snapshot of 8 names.
+// spec: Checkpoint finalization classifies only the 1 newly registered metric after preparing a snapshot of 8 names.
 func TestPerfCheckpointPrepareOnce(t *testing.T) {
 	t.Parallel()
 	var lookups atomic.Int64
@@ -206,7 +206,7 @@ func TestPerfCheckpointPrepareOnce(t *testing.T) {
 	}
 }
 
-// When registering 4096 distinct checkpoint names, no single registration lock owns more than one sixty-fourth of the names.
+// spec: When registering 4096 distinct checkpoint names, no single registration lock owns more than one sixty-fourth of the names.
 func TestPerfCheckpointIDShards(t *testing.T) {
 	t.Parallel()
 	builder := NewBuilder(nil)
@@ -229,7 +229,7 @@ func TestPerfCheckpointIDShards(t *testing.T) {
 	}
 }
 
-// Pending-name preparation with 4 execution threads inspects at most 2048 names before publishing its first result.
+// spec: Pending-name preparation with 4 execution threads inspects at most 2048 names before publishing its first result.
 func TestPerfPendingNamePreparationWave(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	index, _, _ := filteredNamesFixture(t)
@@ -241,7 +241,7 @@ func TestPerfPendingNamePreparationWave(t *testing.T) {
 	}
 }
 
-// Reading 1 metric for write leaves space for 17 live points without a second data allocation.
+// spec: Reading 1 metric for write leaves space for 17 live points without a second data allocation.
 func TestPerfRestoreWriteCapacity(t *testing.T) {
 	t.Parallel()
 	builder := NewBuilder(nil)

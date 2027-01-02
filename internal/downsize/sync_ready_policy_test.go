@@ -19,7 +19,7 @@ func (b readyPolicyProbe) Policies(ctx context.Context, store string, names []st
 	return b.read(ctx, store, names)
 }
 
-// Standalone READY reads 4 single-name policy batches concurrently while applying the results in catalog order.
+// spec: Standalone READY reads 4 single-name policy batches concurrently while applying the results in catalog order.
 func TestPerfReadyPolicyWalkAppliesInCatalogOrder(t *testing.T) {
 	t.Parallel()
 	const workers = 4

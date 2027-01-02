@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// A hard throttle with 4 permits emits 0 extra permits between refills and blocks rather than polling while idle.
+// spec: A hard throttle with 4 permits emits 0 extra permits between refills and blocks rather than polling while idle.
 func TestPerfHardThrottleDoesNotPoll(t *testing.T) {
 	source, err := parser.ParseFile(token.NewFileSet(), "throttle.go", nil, 0)
 	if err != nil {

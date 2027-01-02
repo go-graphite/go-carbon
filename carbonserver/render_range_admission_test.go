@@ -13,7 +13,7 @@ func admissionSeries(name string, n int) *store.Series {
 		FromTime: 1699800000, UntilTime: 1699800000 + n, Step: 1, Values: make([]float64, n)}
 }
 
-// Render range admission stays within 64 MiB and allocates nothing for an already covered prefix or a rejected oversized admission.
+// spec: Render range admission stays within 64 MiB and allocates nothing for an already covered prefix or a rejected oversized admission.
 func TestPerfRenderRangeAdmissionBounded(t *testing.T) {
 	l := NewCarbonserverListener(nil)
 	if err := l.SetQueryRangeCache(true, 64, time.Second); err != nil {

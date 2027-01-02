@@ -359,7 +359,7 @@ func TestS3CatalogMigratesLooseReaderPin(t *testing.T) {
 	}
 }
 
-// A catalog fence with a 5-second request timeout allows a startup retry delay of at most 41 seconds.
+// spec: A catalog fence with a 5-second request timeout allows a startup retry delay of at most 41 seconds.
 func TestPerfCatalogFenceWaitBound(t *testing.T) {
 	source := s3ReadSource{timeout: 5 * time.Second}
 	now := time.Unix(1_800_000_000, 0)

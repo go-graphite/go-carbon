@@ -17,7 +17,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-// An empty managed compact expiry tick needs 3 listings and 0 archive HEADs or body reads across both endpoints.
+// spec: An empty managed compact expiry tick needs 3 listings and 0 archive HEADs or body reads across both endpoints.
 func TestPerfPrometheusManagedCompactOrphanInventory(t *testing.T) {
 	testPrometheusManagedCompactOrphanInventory(t, true)
 }

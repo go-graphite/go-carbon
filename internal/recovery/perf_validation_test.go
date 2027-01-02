@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// Recovery record validation fans out work on a million-record input without starting more workers than execution threads, nonempty ranges, or its 32-worker CPU budget.
+// spec: Recovery record validation fans out work on a million-record input without starting more workers than execution threads, nonempty ranges, or its 32-worker CPU budget.
 func TestPerfRecoveryValidationWorkers(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
 	counts := []metrics.Sample{{Name: "/sched/goroutines-created:goroutines"}}

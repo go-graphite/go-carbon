@@ -11,7 +11,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/s3store"
 )
 
-// Mimir history gives foreground demand at least half a second after publication before starting background warming, and starts warming within 2 seconds.
+// spec: Mimir history gives foreground demand at least half a second after publication before starting background warming, and starts warming within 2 seconds.
 func TestPerfLazyWarmDelay(t *testing.T) {
 	cacheDir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"github.com/go-graphite/go-carbon/cache"
 )
 
-// Automatic writeout funds at least 1,440 updates per second for the replay-only fixture unless capped lower.
+// spec: Automatic writeout funds at least 1,440 updates per second for the replay-only fixture unless capped lower.
 func TestPerfAutomaticRateFundsCaptureReplay(t *testing.T) {
 	for _, ceiling := range []int{-1, 0, 1000, 2000} {
 		t.Run(fmt.Sprint(ceiling), func(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// A plaintext line with space and CRLF boundaries uses 0 generic trim calls and 0 heap allocations.
+// spec: A plaintext line with space and CRLF boundaries uses 0 generic trim calls and 0 heap allocations.
 func TestPerfPlainBoundaries(t *testing.T) {
 	source, err := parser.ParseFile(token.NewFileSet(), "plain.go", nil, 0)
 	if err != nil {
@@ -42,7 +42,7 @@ func TestPerfPlainBoundaries(t *testing.T) {
 	}
 }
 
-// Parsing the value and timestamp of 1 plaintext line creates 0 heap copies of the number fields.
+// spec: Parsing the value and timestamp of 1 plaintext line creates 0 heap copies of the number fields.
 func TestPerfPlainNumbersDoNotAllocate(t *testing.T) {
 	line := []byte("metric.path 0." + strings.Repeat("0", 60) + "1 " + strings.Repeat("0", 60) + "7")
 	if allocations := testing.AllocsPerRun(100, func() {
