@@ -13,7 +13,7 @@ import (
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
 )
 
-// Looking up metadata for 1 present and 3 absent series takes 1 replica request.
+// spec: Looking up metadata for 1 present and 3 absent series takes 1 replica request.
 func TestPerfSparseReplicaRequests(t *testing.T) {
 	backend := newSyncLiveBackend(syncLiveOptions{carbonPort: 8080})
 	calls := 0

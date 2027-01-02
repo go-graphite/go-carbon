@@ -229,7 +229,7 @@ func TestBatchPartitionIncludesEveryInterval(t *testing.T) {
 	})
 }
 
-// Recording persister batch stages with worker-owned scratch makes 0 heap allocations per batch.
+// spec: Recording persister batch stages with worker-owned scratch makes 0 heap allocations per batch.
 func TestPerfReusableStageTimer(t *testing.T) {
 	var scratch Update
 	ctx := context.Background()

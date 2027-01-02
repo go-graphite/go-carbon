@@ -23,7 +23,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// Recovery warms 19 recent checkpoint indexes and opens 0 indexes outside the two-hour window in a fixture with 20 seals.
+// spec: Recovery warms 19 recent checkpoint indexes and opens 0 indexes outside the two-hour window in a fixture with 20 seals.
 func TestPerfWarmRecentFloatSeals(t *testing.T) {
 	t.Parallel()
 	root := t.TempDir()

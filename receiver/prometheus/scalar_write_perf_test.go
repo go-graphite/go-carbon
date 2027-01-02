@@ -9,7 +9,7 @@ import (
 	"github.com/prometheus/common/model"
 )
 
-// A scalar remote write reuses the 2 validated label-name slots at the same sorted positions.
+// spec: A scalar remote write reuses the 2 validated label-name slots at the same sorted positions.
 func TestPerfScalarWriteReusesNameValidation(t *testing.T) {
 	input := []prom.Label{{Name: "__name__", Value: "metric"}, {Name: "zone.name", Value: "west"}}
 	bounds := writeLabelBounds{names: 4, nameLength: 1024, valueLength: 2048}
@@ -29,7 +29,7 @@ func TestPerfScalarWriteReusesNameValidation(t *testing.T) {
 	}
 }
 
-// After 16 scalar series, copying the next sample into a request-owned point span takes 0 heap allocations.
+// spec: After 16 scalar series, copying the next sample into a request-owned point span takes 0 heap allocations.
 func TestPerfScalarWriteOwnedSampleSpan(t *testing.T) {
 	collector := newWriteCollector("one", time.Unix(100, 0), 10, false, nil)
 	collector.batch = make([]prom.WriteSeries, 16)

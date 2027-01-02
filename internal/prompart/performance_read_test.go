@@ -52,7 +52,7 @@ func perfFrame(t *testing.T) (*partFrameReader, *perfFrameReader, []byte, int64)
 	return reader, &perfFrameReader{Reader: bytes.NewReader(encoded.Bytes())}, raw, size
 }
 
-// A warmed verified Prometheus frame decoder borrows its output with 0 heap allocations.
+// spec: A warmed verified Prometheus frame decoder borrows its output with 0 heap allocations.
 func TestPerfVerifiedFrameScratch(t *testing.T) {
 	reader, input, raw, end := perfFrame(t)
 	if allocs := testing.AllocsPerRun(10, func() {
@@ -65,7 +65,7 @@ func TestPerfVerifiedFrameScratch(t *testing.T) {
 	}
 }
 
-// Reading a verified local Prometheus frame uses 1 positional read for its header and payload.
+// spec: Reading a verified local Prometheus frame uses 1 positional read for its header and payload.
 func TestPerfVerifiedFrameRead(t *testing.T) {
 	reader, input, raw, end := perfFrame(t)
 	got, err := reader.decodeVerifiedLocalFrame(input, 0, end, uint32(len(raw)), false)
@@ -74,7 +74,7 @@ func TestPerfVerifiedFrameRead(t *testing.T) {
 	require.Equal(t, 1, input.reads)
 }
 
-// Prometheus intake index encoding takes at most 90% of ordinary part encoding time on the multi-frame fixture and preserves every index byte on readback.
+// spec: Prometheus intake index encoding takes at most 90% of ordinary part encoding time on the multi-frame fixture and preserves every index byte on readback.
 func TestPerfIntakeIndexEncoder(t *testing.T) {
 	var raw []byte
 	for row := 0; len(raw) < dataBlockSize+4096; row++ {
@@ -126,7 +126,7 @@ func TestPerfIntakeIndexEncoder(t *testing.T) {
 	}
 }
 
-// A warmed compressed Prometheus checkpoint reuses both buffers for a second index and takes at most 36 heap allocations.
+// spec: A warmed compressed Prometheus checkpoint reuses both buffers for a second index and takes at most 36 heap allocations.
 func TestPerfCompressedCheckpointScratch(t *testing.T) {
 	keys := sealIndexKeys(256)
 	part := sealedPart{index: compactFloatIndex(buildSealTestIndex(t.Context(), keys)), runs: make([]run, len(keys))}
@@ -149,7 +149,7 @@ func TestPerfCompressedCheckpointScratch(t *testing.T) {
 	}
 }
 
-// Scanning a fully buffered Prometheus sparse row key copies 0 label bytes and takes 0 warmed heap allocations.
+// spec: Scanning a fully buffered Prometheus sparse row key copies 0 label bytes and takes 0 warmed heap allocations.
 func TestPerfBufferedSparseRowKeys(t *testing.T) {
 	key := appendSourceRowKey(nil, []prom.Label{{Name: "metric", Value: "network"}, {Name: "zone", Value: "north"}})
 	var source bytes.Reader
@@ -168,7 +168,7 @@ func TestPerfBufferedSparseRowKeys(t *testing.T) {
 	require.Equal(t, key, scratch.text)
 }
 
-// Adjacent Prometheus seal rows reuse 2 symbol IDs for an unchanged label pair without looking them up again.
+// spec: Adjacent Prometheus seal rows reuse 2 symbol IDs for an unchanged label pair without looking them up again.
 func TestPerfAdjacentSealSymbols(t *testing.T) {
 	builder, err := newCountedSealQueryIndexBuilder(t.Context(), 2, 2)
 	require.NoError(t, err)
@@ -191,7 +191,7 @@ func (s *perfLabelSeries) Labels() labels.Labels {
 	return s.Series.Labels()
 }
 
-// Merging repeated Prometheus float seal labels uses 1 label materialization per input row for heap comparisons.
+// spec: Merging repeated Prometheus float seal labels uses 1 label materialization per input row for heap comparisons.
 func TestPerfImportedMergeLabelReads(t *testing.T) {
 	var sets []storage.SeriesSet
 	var rows []*perfLabelSeries
@@ -212,7 +212,7 @@ func TestPerfImportedMergeLabelReads(t *testing.T) {
 	}
 }
 
-// A streamed Prometheus history merge borrows at most 1 row per overlapping block.
+// spec: A streamed Prometheus history merge borrows at most 1 row per overlapping block.
 func TestPerfHistoryBorrowedRows(t *testing.T) {
 	blocks := []*mimirblocks.Block{{}, {}, {}}
 	var borrowed, peak, produced int
@@ -267,7 +267,7 @@ func perfImportedRowsDir(t *testing.T, rows, perRow int) string {
 	return report.Inventory
 }
 
-// A pushed Prometheus sample range spanning 6 hours uses 0 background decode lanes.
+// spec: A pushed Prometheus sample range spanning 6 hours uses 0 background decode lanes.
 func TestPerfLongPushedRangeLanes(t *testing.T) {
 	previous := runtime.GOMAXPROCS(4)
 	t.Cleanup(func() { runtime.GOMAXPROCS(previous) })
@@ -284,7 +284,7 @@ func TestPerfLongPushedRangeLanes(t *testing.T) {
 	require.Equal(t, 1024, count)
 }
 
-// A single local Prometheus Select batch delivers its 1 pushed row with at most 14 heap allocations.
+// spec: A single local Prometheus Select batch delivers its 1 pushed row with at most 14 heap allocations.
 func TestPerfSinglePushedBatchScratch(t *testing.T) {
 	reader, plan := perfImportedRows(t, 1, 1)
 	parts := reader.blocks[0].parts
@@ -304,7 +304,7 @@ func TestPerfSinglePushedBatchScratch(t *testing.T) {
 	}
 }
 
-// A pushed Prometheus Select lane buffers at most 8,192 points across ordinary rows in a 512-row batch.
+// spec: A pushed Prometheus Select lane buffers at most 8,192 points across ordinary rows in a 512-row batch.
 func TestPerfPushedLaneBuffer(t *testing.T) {
 	reader, plan := perfImportedRows(t, 33, 256)
 	part := reader.blocks[0].parts[0]
@@ -330,7 +330,7 @@ func TestPerfPushedLaneBuffer(t *testing.T) {
 	require.Equal(t, 512, selectBatchRows)
 }
 
-// A grouped Prometheus range stream stops reading after 1 row when the consumer rejects it.
+// spec: A grouped Prometheus range stream stops reading after 1 row when the consumer rejects it.
 func TestPerfGroupedStreamStopsAtRow(t *testing.T) {
 	reader, plan := perfImportedRows(t, 8, 3)
 	var count int
@@ -342,7 +342,7 @@ func TestPerfGroupedStreamStopsAtRow(t *testing.T) {
 	}
 }
 
-// A batch Prometheus import holds 0 source chunk readers between batches when descriptors permit it.
+// spec: A batch Prometheus import holds 0 source chunk readers between batches when descriptors permit it.
 func TestPerfBatchImportChunkResidency(t *testing.T) {
 	dir := importFixture(t)
 	if !batchChunkReadersFit(filepath.Join(dir, "chunks")) {
@@ -360,7 +360,7 @@ func TestPerfBatchImportChunkResidency(t *testing.T) {
 	}
 }
 
-// Encoding a singleton Prometheus scalar sample into reserved storage takes 0 heap allocations.
+// spec: Encoding a singleton Prometheus scalar sample into reserved storage takes 0 heap allocations.
 func TestPerfScalarSealSingleton(t *testing.T) {
 	floats := []points.Point{{Timestamp: 1000, Value: 2.5}}
 	dst := make([]byte, 0, 128)

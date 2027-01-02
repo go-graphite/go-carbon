@@ -118,7 +118,7 @@ func TestDiskPageRestoreOrderAndAccounting(t *testing.T) {
 	check(cache.release())
 }
 
-// Reopening the Mimir disk page cache serves a retained index page with 0 S3 index GETs.
+// spec: Reopening the Mimir disk page cache serves a retained index page with 0 S3 index GETs.
 func TestPerfDiskPageCache(t *testing.T) {
 	payload := make([]byte, 3*pageBytes+7)
 	for i := range payload {
@@ -252,7 +252,7 @@ func TestDiskPageBatchFitsBudget(t *testing.T) {
 	}
 }
 
-// Concurrent Mimir disk-page writers fill a 2-page cache without retaining extra pages or reservations.
+// spec: Concurrent Mimir disk-page writers fill a 2-page cache without retaining extra pages or reservations.
 func TestPerfDiskPageConcurrentWritesFitBudget(t *testing.T) {
 	size := int64(pageBytes)
 	cost := diskPageCost(size + diskPageChecksum)

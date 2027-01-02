@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// The chunk header decoder returns 0 chunk values by value, filling a caller-owned chunk instead.
+// spec: The chunk header decoder returns 0 chunk values by value, filling a caller-owned chunk instead.
 func TestPerfChunkHeaderAvoidsStackCopy(t *testing.T) {
 	signature := reflect.TypeOf(decodeChunkHeader)
 	if signature.NumIn() != 2 || signature.In(1) != reflect.TypeFor[*chunk]() || signature.NumOut() != 2 || signature.Out(0).Kind() != reflect.Int {
@@ -14,7 +14,7 @@ func TestPerfChunkHeaderAvoidsStackCopy(t *testing.T) {
 	}
 }
 
-// A canonical proof of 128 scalar points performs 0 heap allocations for the uncompressed run.
+// spec: A canonical proof of 128 scalar points performs 0 heap allocations for the uncompressed run.
 func TestPerfCanonicalScalarRunAllocations(t *testing.T) {
 	points := make([]Point, 128)
 	for index := range points {
@@ -34,7 +34,7 @@ func TestPerfCanonicalScalarRunAllocations(t *testing.T) {
 	}
 }
 
-// Adaptive sealed encoding fits 512 points drawn from 4 non-integer values in fewer than 80 bytes and preserves their exact bits.
+// spec: Adaptive sealed encoding fits 512 points drawn from 4 non-integer values in fewer than 80 bytes and preserves their exact bits.
 func TestPerfAdaptiveSealedFloatSize(t *testing.T) {
 	points := make([]Point, 512)
 	values := [...]uint64{0x3fb999999999989a, 0x402443a4374eddbb, 0x3de99108cc913ed3, 0xbfc5555555554645}
@@ -52,7 +52,7 @@ func TestPerfAdaptiveSealedFloatSize(t *testing.T) {
 	assertFloatPoints(t, points, decoded)
 }
 
-// Encoding a sealed run of 128 equal integer values allocates at most 2 times.
+// spec: Encoding a sealed run of 128 equal integer values allocates at most 2 times.
 func TestPerfSealedIntegerRunFastPath(t *testing.T) {
 	points := sealedEncodeFixture("constant", 128, 1)
 	if allocations := leastAllocsPerRun(10, func() {
@@ -64,7 +64,7 @@ func TestPerfSealedIntegerRunFastPath(t *testing.T) {
 	}
 }
 
-// Decoding an exact 128-point block uses 0 warm heap allocations and encoding it allocates only its result.
+// spec: Decoding an exact 128-point block uses 0 warm heap allocations and encoding it allocates only its result.
 func TestPerfExactBlockAllocations(t *testing.T) {
 	if raceDetector {
 		t.Skip("the race detector changes heap allocation counts")
@@ -90,7 +90,7 @@ func TestPerfExactBlockAllocations(t *testing.T) {
 	}
 }
 
-// A warm transfer receipt encoder allocates 0 times for the same proof, excluding construction of the proof.
+// spec: A warm transfer receipt encoder allocates 0 times for the same proof, excluding construction of the proof.
 func TestPerfTransferReceiptEncoderAllocations(t *testing.T) {
 	if raceDetector {
 		t.Skip("the race detector changes heap allocation counts")

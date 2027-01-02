@@ -15,7 +15,7 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-// Store maintenance waits for restart warm-up and pacing, with a 35-minute maximum wait.
+// spec: Store maintenance waits for restart warm-up and pacing, with a 35-minute maximum wait.
 func TestPerfStoreMaintenanceWarmup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, waitForBound := range []bool{false, true} {
@@ -48,7 +48,7 @@ func TestPerfStoreMaintenanceWarmup(t *testing.T) {
 	})
 }
 
-// Without automatic budgeting the shared store budgets at most 320 MiB for its block cache and one memtable combined.
+// spec: Without automatic budgeting the shared store budgets at most 320 MiB for its block cache and one memtable combined.
 func TestPerfSharedStoreCacheDefaults(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		cache, memtable := cfg.Whisper.StoreCacheSize, cfg.Whisper.StoreMemTableSize
@@ -58,7 +58,7 @@ func TestPerfSharedStoreCacheDefaults(t *testing.T) {
 	})
 }
 
-// Metric-store index mutations trigger at most two refreshes per minute under sustained changes; a pending mutation is refreshed within a minute.
+// spec: Metric-store index mutations trigger at most two refreshes per minute under sustained changes; a pending mutation is refreshed within a minute.
 func TestPerfStoreIndexRefreshInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var refreshes atomic.Int64
@@ -85,7 +85,7 @@ func TestPerfStoreIndexRefreshInterval(t *testing.T) {
 	})
 }
 
-// Default Buckyd transfer admission offers at least one slot per host CPU when transfers are otherwise unblocked.
+// spec: Default Buckyd transfer admission offers at least one slot per host CPU when transfers are otherwise unblocked.
 func TestPerfBuckydAutomaticTransferConcurrency(t *testing.T) {
 	db, err := store.Open("/store", store.Options{CacheSize: 1 << 20, MemTableSize: 1 << 20}.WithFS(vfs.NewMem()))
 	if err != nil {
@@ -109,7 +109,7 @@ func TestPerfBuckydAutomaticTransferConcurrency(t *testing.T) {
 	})
 }
 
-// Prometheus reader cache budgets warn above 85% of the Go memory limit.
+// spec: Prometheus reader cache budgets warn above 85% of the Go memory limit.
 func TestPerfPromReadCacheWarningThreshold(t *testing.T) {
 	app := New("")
 	app.Config.Prometheus.Enabled = false

@@ -258,7 +258,7 @@ func TestNativeMaintainPinsAndRetention(t *testing.T) {
 	}
 }
 
-// Sealed replay maintenance with a 1-byte output quota publishes 0 replacement parts and keeps the old inventory.
+// spec: Sealed replay maintenance with a 1-byte output quota publishes 0 replacement parts and keeps the old inventory.
 func TestPerfNativeMaintainQuota(t *testing.T) {
 	root := replayFixture(t)
 	base, _, _ := maintenanceView(t, root)

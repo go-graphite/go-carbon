@@ -46,7 +46,7 @@ func (f *journalPerfTransport) takeCalls() []string {
 	return calls
 }
 
-// S3 intake writes 1 journal object per acknowledgment and updates the owner only on the first of 2 acknowledgments.
+// spec: S3 intake writes 1 journal object per acknowledgment and updates the owner only on the first of 2 acknowledgments.
 func TestPerfJournalAckRequests(t *testing.T) {
 	objects := &journalObjectTestServer{objects: make(map[string]journalObject), serverTime: time.Now()}
 	transport := &journalPerfTransport{Handler: objects}
@@ -65,7 +65,7 @@ func TestPerfJournalAckRequests(t *testing.T) {
 	}
 }
 
-// A 1 MiB checkpoint image uses at most 128 KiB of heap allocation while encoding its already-owned payload.
+// spec: A 1 MiB checkpoint image uses at most 128 KiB of heap allocation while encoding its already-owned payload.
 func TestPerfFullCheckpointImageHeap(t *testing.T) {
 	store := checkpointBlockStore(t.TempDir())
 	text := strings.Repeat("x", 1020)
@@ -83,7 +83,7 @@ func TestPerfFullCheckpointImageHeap(t *testing.T) {
 	}
 }
 
-// A retired local owner checkpoint stores a 64 KiB repetitive link in at most 1 KiB.
+// spec: A retired local owner checkpoint stores a 64 KiB repetitive link in at most 1 KiB.
 func TestPerfRetiredCheckpointBytes(t *testing.T) {
 	dir := t.TempDir()
 	store := &PrometheusStore{checkpoints: dir, retireJournal: true}

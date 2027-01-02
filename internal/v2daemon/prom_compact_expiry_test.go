@@ -291,7 +291,7 @@ func compactExpiryReplies(t *testing.T, r *prompart.Reader, tail bool) []sealRet
 	return out
 }
 
-// Managed compact expiry discovery reads 0 archive body bytes from the primary and mirror for an already verified generation.
+// spec: Managed compact expiry discovery reads 0 archive body bytes from the primary and mirror for an already verified generation.
 func TestPerfPrometheusManagedCompactExpiryUsesCoverage(t *testing.T) {
 	x := makeCompactExpiryFixture(t, true, "", true, true)
 	before := compactExpiryReplies(t, x.p.Reader(), true)
@@ -624,7 +624,7 @@ func TestPrometheusManagedCompactExpiryQuarantinesChangedGeneration(t *testing.T
 	t.Fatal("identity drift was not recorded durably")
 }
 
-// Managed compact expiry replaces the compact root without absorbing 1 live checkpoint and 1 journal group.
+// spec: Managed compact expiry replaces the compact root without absorbing 1 live checkpoint and 1 journal group.
 func TestPerfPrometheusManagedCompactExpiryPreservesLiveSuffix(t *testing.T) {
 	testPrometheusManagedCompactExpiryPreservesLiveSuffix(t, false)
 }

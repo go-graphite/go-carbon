@@ -16,7 +16,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/v2part"
 )
 
-// Prometheus compact publication reads back 0 object bodies when S3 acknowledges their checksums.
+// spec: Prometheus compact publication reads back 0 object bodies when S3 acknowledges their checksums.
 func TestPerfCompactPublicationAcknowledgements(t *testing.T) {
 	owner := v2part.PartID{1}
 	dir := compactReceiptArchive(t, newCatalogFixture(t), owner, 1)

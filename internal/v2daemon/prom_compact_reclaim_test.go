@@ -249,7 +249,7 @@ func drainCompactReclaim(t *testing.T, objects *journalObjectTestServer, p *Prom
 	t.Fatal("proof cohort did not drain")
 }
 
-// One ready proof sweep deletes all 8 eligible journal and checkpoint objects after hold release and grace.
+// spec: One ready proof sweep deletes all 8 eligible journal and checkpoint objects after hold release and grace.
 func TestPerfPrometheusCompactProofSweepBatch(t *testing.T) {
 	objects, mirror, cfg := compactReclaimMirrorFixture(t, 0)
 	advance := func() {

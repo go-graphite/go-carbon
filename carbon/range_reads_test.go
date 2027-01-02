@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-// Switching native sealed-group range pruning on or off keeps the existing store open.
+// spec: Switching native sealed-group range pruning on or off keeps the existing store open.
 func TestPerfStoreRangeReadsConfig(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "go-carbon.conf")
 	defaultPolicy := NewConfig().Whisper.StoreRangeReads

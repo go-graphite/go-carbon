@@ -10,7 +10,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-// A ranked overwrite of a full 128-slot copy group needs 0 per-slot winner tables.
+// spec: A ranked overwrite of a full 128-slot copy group needs 0 per-slot winner tables.
 func TestPerfRankedSpliceOverwrite(t *testing.T) {
 	retention := store.Retention{Step: 1, Count: 256}
 	donor := spliceFragment{first: 256, count: 128}
@@ -22,7 +22,7 @@ func TestPerfRankedSpliceOverwrite(t *testing.T) {
 	}
 }
 
-// A conflicting copy group retains at most 2 KiB for its 128 slot winners.
+// spec: A conflicting copy group retains at most 2 KiB for its 128 slot winners.
 func TestPerfSpliceWinnerScratch(t *testing.T) {
 	retention := store.Retention{Step: 1, Count: 256}
 	donor := spliceFragment{first: 256, count: 128}
@@ -57,7 +57,7 @@ func perfClassicImage(t *testing.T) (mapContinuationIO, store.Snapshot, func() t
 	return kv, snapshot, clock
 }
 
-// Merging one missing point into the dense classic target decodes at most 2 target point groups.
+// spec: Merging one missing point into the dense classic target decodes at most 2 target point groups.
 func TestPerfClassicTargetMergeGroups(t *testing.T) {
 	_, want, clock := perfClassicImage(t)
 	kv := mapContinuationIO{}
@@ -104,7 +104,7 @@ func TestPerfClassicTargetMergeGroups(t *testing.T) {
 	}
 }
 
-// A 2-point indexed native window reads at most 2 classic point groups and patches only 1 group for a single correction.
+// spec: A 2-point indexed native window reads at most 2 classic point groups and patches only 1 group for a single correction.
 func TestPerfNativeWindowSeekAndPatch(t *testing.T) {
 	_, snapshot, clock := perfClassicImage(t)
 	counted := &windowCountingIO{mapContinuationIO: mapContinuationIO{}, revision: 7}
@@ -141,7 +141,7 @@ func TestPerfNativeWindowSeekAndPatch(t *testing.T) {
 	}
 }
 
-// A native union of 2 overlapping classic inputs copies at least 1 encoded block and materializes 0 point groups.
+// spec: A native union of 2 overlapping classic inputs copies at least 1 encoded block and materializes 0 point groups.
 func TestPerfNativeUnionCopiesEncodedGroups(t *testing.T) {
 	donor, snapshot, clock := perfClassicImage(t)
 	target := mapContinuationIO{}
@@ -167,7 +167,7 @@ func TestPerfNativeUnionCopiesEncodedGroups(t *testing.T) {
 	}
 }
 
-// Native copy validation keeps a 5-point classic tail as 1 encoded run with 0 reconstructed points.
+// spec: Native copy validation keeps a 5-point classic tail as 1 encoded run with 0 reconstructed points.
 func TestPerfNativeClassicEncodedTail(t *testing.T) {
 	_, snapshot, clock := perfClassicImage(t)
 	const tailStart, tailCount = 128, 5

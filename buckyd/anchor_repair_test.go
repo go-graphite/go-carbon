@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-// An archive-anchor maintenance request accepts at most 32 metric names.
+// spec: An archive-anchor maintenance request accepts at most 32 metric names.
 func TestPerfArchiveAnchorRequestNameLimit(t *testing.T) {
 	service, _ := testService(t)
 	service.secret = []byte("anchor-secret")
@@ -35,7 +35,7 @@ func TestPerfArchiveAnchorRequestNameLimit(t *testing.T) {
 	}
 }
 
-// An archive-anchor maintenance request reads at most 128 KiB of JSON.
+// spec: An archive-anchor maintenance request reads at most 128 KiB of JSON.
 func TestPerfArchiveAnchorRequestBodyLimit(t *testing.T) {
 	service, _ := testService(t)
 	service.secret = []byte("anchor-secret")

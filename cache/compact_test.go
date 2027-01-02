@@ -141,9 +141,8 @@ func TestCompactRoundTripRandom(t *testing.T) {
 	}
 }
 
-// The compact write cache encodes 100 equal points spaced 1 minute apart in at most 40 bytes.
-//
 // Repeated values at a regular step cost two bits after the first step.
+// spec: The compact write cache encodes 100 equal points spaced 1 minute apart in at most 40 bytes.
 func TestPerfCompactSize(t *testing.T) {
 	data := make([]points.Point, 100)
 	for i := range data {

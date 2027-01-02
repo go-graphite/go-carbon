@@ -71,7 +71,7 @@ func pinnedMetricFixture(t *testing.T) (func(string, uint64) (*PinnedPart, []Row
 	return makePart, scan, root.Rename
 }
 
-// Repeated scans of a pinned metric reuse cached blocks within a shared 1 MiB cache.
+// spec: Repeated scans of a pinned metric reuse cached blocks within a shared 1 MiB cache.
 func TestPerfPinnedMetricCachePreservesArchiveRows(t *testing.T) {
 	makePart, scan, rename := pinnedMetricFixture(t)
 	const path = "rollup.sst"
@@ -97,7 +97,7 @@ func TestPerfPinnedMetricCachePreservesArchiveRows(t *testing.T) {
 	scan(current, currentRows)
 }
 
-// Two scans of the same pinned metric use 1 table reader.
+// spec: Two scans of the same pinned metric use 1 table reader.
 func TestPerfPinnedMetricReaderReuse(t *testing.T) {
 	makePart, scan, _ := pinnedMetricFixture(t)
 	pin, rows := makePart("rollup.sst", 0x7ff8000000000042)

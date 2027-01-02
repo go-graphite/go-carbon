@@ -98,7 +98,7 @@ func TestFloatArchiveCompactionRefusals(t *testing.T) {
 	}
 }
 
-// Compacting 2 closed Prometheus fragments for one block produces 1 replacement part.
+// spec: Compacting 2 closed Prometheus fragments for one block produces 1 replacement part.
 func TestPerfClosedFragmentCompaction(t *testing.T) {
 	root := t.TempDir()
 	name := string(prom.AppendValidatedName(nil, testTenant, "counter", nil))

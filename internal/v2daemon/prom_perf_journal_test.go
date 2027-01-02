@@ -21,7 +21,7 @@ func perfJournalStore(t *testing.T) (*journalObjectTestServer, *PrometheusStore)
 	return objects, openJournalTestStore(t, cfg)
 }
 
-// A group prepares 1 immutable head while its journal write is blocked and publishes 0 heads before the receipt.
+// spec: A group prepares 1 immutable head while its journal write is blocked and publishes 0 heads before the receipt.
 func TestPerfPrometheusJournalHeadOverlap(t *testing.T) {
 	objects, store := perfJournalStore(t)
 	name := string(prom.AppendValidatedName(nil, "one", "metric", nil))
@@ -68,7 +68,7 @@ func TestPerfPrometheusJournalHeadOverlap(t *testing.T) {
 	})
 }
 
-// Overlapped journal compression recycles 2 raw buffers across admitted requests.
+// spec: Overlapped journal compression recycles 2 raw buffers across admitted requests.
 func TestPerfPrometheusJournalCompressionBuffers(t *testing.T) {
 	zstd, err := newPromJournalZstd()
 	require(t, err)
@@ -93,7 +93,7 @@ func TestPerfPrometheusJournalCompressionBuffers(t *testing.T) {
 	}
 }
 
-// An unchanged wide scalar request reuses 1 speculative compressed payload during admission.
+// spec: An unchanged wide scalar request reuses 1 speculative compressed payload during admission.
 func TestPerfPrometheusSpeculativeJournalReuse(t *testing.T) {
 	worker, err := newPromJournalZstd()
 	require(t, err)

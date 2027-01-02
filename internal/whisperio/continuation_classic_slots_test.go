@@ -74,7 +74,7 @@ func TestClassicTailSlotsStoreParity(t *testing.T) {
 	}
 }
 
-// The classic state cache uses 2 distinct point-group slots per archive, one for the base and one for the current group.
+// spec: The classic state cache uses 2 distinct point-group slots per archive, one for the base and one for the current group.
 func TestPerfClassicTailSlotIdentity(t *testing.T) {
 	c := &ContinuationCodec{}
 	base := continuationBodyKey(1, 'p', 0, 0, 0)

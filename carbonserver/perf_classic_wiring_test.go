@@ -33,7 +33,7 @@ func perfMethod(t *testing.T, path, name string) *ast.FuncDecl {
 	return nil
 }
 
-// Opening a mapped index validates its 2 required files concurrently, plus the directory file when present.
+// spec: Opening a mapped index validates its 2 required files concurrently, plus the directory file when present.
 func TestPerfMappedFileValidation(t *testing.T) {
 	parallel := 0
 	ast.Inspect(perfMethod(t, "snapshot_fst.go", "openIndexSnapshot").Body, func(node ast.Node) bool {
@@ -58,7 +58,7 @@ func TestPerfMappedFileValidation(t *testing.T) {
 	}
 }
 
-// A gRPC client can send the first 4 MiB of DATA on a fresh stream without waiting for the server to replenish flow-control credit.
+// spec: A gRPC client can send the first 4 MiB of DATA on a fresh stream without waiting for the server to replenish flow-control credit.
 func TestPerfGRPCWindows(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	if err := listener.ListenGRPC("127.0.0.1:0"); err != nil {
@@ -108,7 +108,7 @@ func TestPerfGRPCWindows(t *testing.T) {
 	}
 }
 
-// Listing a million mapped metrics runs in parallel with at most 4 listing workers and never more workers than execution threads.
+// spec: Listing a million mapped metrics runs in parallel with at most 4 listing workers and never more workers than execution threads.
 func TestPerfParallelMetricListing(t *testing.T) {
 	const rows, prefix = 1_000_000, "\x00metric\x00"
 	var data bytes.Buffer
@@ -153,9 +153,8 @@ func TestPerfParallelMetricListing(t *testing.T) {
 	}
 }
 
-// Checking scan cancellation uses 2 separate nonblocking single-channel polls.
-//
 // The select shape determines whether the compiler calls the multi-channel select runtime.
+// spec: Checking scan cancellation uses 2 separate nonblocking single-channel polls.
 func TestPerfScanCancellationSelects(t *testing.T) {
 	polls := 0
 	ast.Inspect(perfMethod(t, "scan_parallel.go", "stopped").Body, func(node ast.Node) bool {

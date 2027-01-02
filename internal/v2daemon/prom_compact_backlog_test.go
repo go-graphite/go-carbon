@@ -11,7 +11,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prompart"
 )
 
-// A full Prometheus compact proof registry packs 1 pair and stays at 64 entries after publication.
+// spec: A full Prometheus compact proof registry packs 1 pair and stays at 64 entries after publication.
 func TestPerfCompactProofRegistryPacking(t *testing.T) {
 	objects, cfg, _ := compactReclaimFixture(t, 2, false, compactReclaimTestOptions{inProcess: true})
 	p := openJournalTestStore(t, cfg)

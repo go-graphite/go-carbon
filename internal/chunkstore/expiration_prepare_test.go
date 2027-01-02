@@ -35,7 +35,7 @@ func (*pausedExpirationCodec) Update(_ context.Context, io ContinuationIO, _ Met
 	return io.Set(ContinuationBucketKey(7, []byte("new")), []byte("new write"))
 }
 
-// Deleting 1 unchanged expiration candidate opens 0 additional catalog views under its writer stripe.
+// spec: Deleting 1 unchanged expiration candidate opens 0 additional catalog views under its writer stripe.
 func TestPerfExpirationReusesPreparedMetadata(t *testing.T) {
 	readBlocks := func(invalidateEpoch bool) uint64 {
 		store, _ := openTestStore(t, "/store", Options{fs: vfs.NewMem(), ExactBlocks: true, CacheSize: 1 << 20})
@@ -61,9 +61,9 @@ func TestPerfExpirationReusesPreparedMetadata(t *testing.T) {
 	}
 }
 
-// Expiration allows a concurrent write during preparation of a 2-name delete batch and rejects the changed candidate.
 // Finish a mutation while key collection is paused, pinning the optimistic
 // window instead of depending on the scheduler to race the two operations.
+// spec: Expiration allows a concurrent write during preparation of a 2-name delete batch and rejects the changed candidate.
 func TestPerfExpirationPreparationRevalidatesConcurrentMutation(t *testing.T) {
 	for _, action := range []string{"update", "recreate", "saturated-update", "saturated-recreate"} {
 		t.Run(action, func(t *testing.T) {

@@ -138,7 +138,7 @@ func TestBlockedRecoveryReleasesBatchEligibility(t *testing.T) {
 	}
 }
 
-// Capture reservation exhaustion leaves a 1-point batch deferred until the cache occupancy ceiling blocks recovery.
+// spec: Capture reservation exhaustion leaves a 1-point batch deferred until the cache occupancy ceiling blocks recovery.
 func TestPerfCapturePacesThroughReservationExhaustion(t *testing.T) {
 	c := New()
 	c.SetMaxSize(1000)

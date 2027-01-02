@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// When 1 of 2 legacy copy names already has a receipt, a window resume imports only 1 name and a second resume imports 0.
+// spec: When 1 of 2 legacy copy names already has a receipt, a window resume imports only 1 name and a second resume imports 0.
 func TestPerfLegacyWindowCopyReceiptReuse(t *testing.T) {
 	t.Parallel()
 	for _, phase := range []string{"missing", "missing-batch"} {

@@ -19,7 +19,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/prom"
 )
 
-// A verified Prometheus S3 inventory retained across a restart requires 0 GETs for the fixture Select.
+// spec: A verified Prometheus S3 inventory retained across a restart requires 0 GETs for the fixture Select.
 func TestPerfS3CacheVerifiedRestartAndRepair(t *testing.T) {
 	t.Parallel()
 

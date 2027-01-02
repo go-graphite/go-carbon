@@ -57,7 +57,7 @@ func TestBulkReconciliationAuthorization(t *testing.T) {
 	}
 }
 
-// One staged reconciliation verification checks all 3 copied metrics in a single request.
+// spec: One staged reconciliation verification checks all 3 copied metrics in a single request.
 func TestPerfBulkReconciliationRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	source, db := testService(t)

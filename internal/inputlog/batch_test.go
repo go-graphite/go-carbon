@@ -170,7 +170,7 @@ func TestBatchRoundTripAndReuse(t *testing.T) {
 	}
 }
 
-// Input log staging retains 24 bytes per point for a presized array of 128 points and reuses both columns after reset.
+// spec: Input log staging retains 24 bytes per point for a presized array of 128 points and reuses both columns after reset.
 func TestPerfInputLogStagingResidency(t *testing.T) {
 	const count = 128
 	batch := Batch{Refs: make([]*StreamRef, 0, count), Points: make([]points.Point, 0, count)}
@@ -188,7 +188,7 @@ func TestPerfInputLogStagingResidency(t *testing.T) {
 	}
 }
 
-// Recycling a 10,000-point staging burst after a 1-point window retains less than 25% of peak capacity and at most 4,096 bytes.
+// spec: Recycling a 10,000-point staging burst after a 1-point window retains less than 25% of peak capacity and at most 4,096 bytes.
 func TestPerfBatchRecycleReleasesHighWater(t *testing.T) {
 	var b Batch
 	refs := []*StreamRef{NewStreamRef("a"), NewStreamRef("b")}
@@ -212,7 +212,7 @@ func TestPerfBatchRecycleReleasesHighWater(t *testing.T) {
 	}
 }
 
-// A warmed 64-point input log batch stages 24 bytes per point in 2 columns with 0 heap allocations.
+// spec: A warmed 64-point input log batch stages 24 bytes per point in 2 columns with 0 heap allocations.
 func TestPerfBatchRawStaging(t *testing.T) {
 	const count = 64
 	ref := NewStreamRef("staging.raw")
@@ -231,7 +231,7 @@ func TestPerfBatchRawStaging(t *testing.T) {
 	}
 }
 
-// Growing each 1,024-entry input log column by 1 point reserves at most 1,200 entries.
+// spec: Growing each 1,024-entry input log column by 1 point reserves at most 1,200 entries.
 func TestPerfBatchBoundedGrowth(t *testing.T) {
 	const size = 1024
 	batch := Batch{Refs: make([]*StreamRef, size), Points: make([]points.Point, size)}

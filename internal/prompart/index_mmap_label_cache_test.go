@@ -10,7 +10,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// A mapped Prometheus part retains 1 decoded label entry when readers repeatedly select the same row.
+// spec: A mapped Prometheus part retains 1 decoded label entry when readers repeatedly select the same row.
 func TestPerfMappedLabelRowsReuseOwnedLabels(t *testing.T) {
 	report, err := ImportBatch(t.Context(), BatchImportOptions{
 		Source: importFixture(t), Tenant: testTenant, Root: t.TempDir(), BatchSeries: 8,
@@ -87,7 +87,7 @@ func TestPerfMappedLabelRowsReuseOwnedLabels(t *testing.T) {
 	}
 }
 
-// A wide mapped Prometheus part reserves space for at least 1,024 decoded labels with ample headroom and uses a smaller cache when necessary to stay within the shared residency budget.
+// spec: A wide mapped Prometheus part reserves space for at least 1,024 decoded labels with ample headroom and uses a smaller cache when necessary to stay within the shared residency budget.
 func TestPerfMappedLabelRowBudget(t *testing.T) {
 	const slotBytes = mappedLabelRowSlotBytes
 	for _, test := range []struct {

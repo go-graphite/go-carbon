@@ -291,7 +291,7 @@ func TestNativeOversizedMixedRangeAndResume(t *testing.T) {
 	}
 }
 
-// A native combine rejects 1 over-budget record before materializing any archives.
+// spec: A native combine rejects 1 over-budget record before materializing any archives.
 func TestPerfNativeWorkerBudgetSkipsBeforeMaterialization(t *testing.T) {
 	s := &Store{}
 	r := TransferMetric{Config: MetricConfig{Name: "large.irregular", Retentions: []Retention{{Step: 1, Count: 20_000_000}}}}

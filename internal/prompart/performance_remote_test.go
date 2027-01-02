@@ -24,7 +24,7 @@ func perfS3Reader(t *testing.T, client sealTestHTTP) *s3ReadSource {
 	return reader
 }
 
-// A Prometheus sparse lookahead batches 2 matching spans separated by more than the ordinary S3 range gap.
+// spec: A Prometheus sparse lookahead batches 2 matching spans separated by more than the ordinary S3 range gap.
 func TestPerfSparseSeparatedSpans(t *testing.T) {
 	const gap = s3RangeGap + 2
 	digest := sha256.Sum256([]byte("x"))
@@ -55,7 +55,7 @@ func TestPerfSparseSeparatedSpans(t *testing.T) {
 	}
 }
 
-// Prometheus compact expiry keeps 1 live suffix generation when it omits 2 covered generations.
+// spec: Prometheus compact expiry keeps 1 live suffix generation when it omits 2 covered generations.
 func TestPerfCompactExpiryLiveSuffix(t *testing.T) {
 	old := catalogGeneration{First: 1, Last: 2, Manifest: strings.Repeat("1", 64)}
 	covered := catalogGeneration{First: 3, Last: 4, Manifest: strings.Repeat("2", 64)}

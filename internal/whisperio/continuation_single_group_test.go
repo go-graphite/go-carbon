@@ -10,7 +10,7 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-// A continuation block that fits in 1 point group opens 0 group iterators.
+// spec: A continuation block that fits in 1 point group opens 0 group iterators.
 func TestPerfContinuationSingleGroupRead(t *testing.T) {
 	for _, buckets := range []bool{false, true} {
 		for _, count := range []int{1, 35, 127, 128, 129, 240} {

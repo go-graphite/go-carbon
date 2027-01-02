@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-// Popping a queued metric probes the authoritative shard table once, with or without confirmation.
+// spec: Popping a queued metric probes the authoritative shard table once, with or without confirmation.
 func TestPerfCachePopSingleProbe(t *testing.T) {
 	for _, method := range []string{"Pop", "PopNotConfirmed"} {
 		calls := perfCallsOn(t, "cache.go", method, "shard.items")

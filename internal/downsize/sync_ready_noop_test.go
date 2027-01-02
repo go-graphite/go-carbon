@@ -66,7 +66,7 @@ func TestReadyNoopPreservesFinishedVerdict(t *testing.T) {
 	}
 }
 
-// Two reruns of a finished READY attestation make 0 backend data calls.
+// spec: Two reruns of a finished READY attestation make 0 backend data calls.
 func TestPerfFinishedReadyNoDataReplay(t *testing.T) {
 	t.Parallel()
 	fake, options, ready := redoReadyFixture(t)

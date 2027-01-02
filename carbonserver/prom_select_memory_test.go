@@ -32,7 +32,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/index"
 )
 
-// Prepared Select advertises the exact decoded wire byte count for all 3 encodings: identity, gzip and zstd.
+// spec: Prepared Select advertises the exact decoded wire byte count for all 3 encodings: identity, gzip and zstd.
 func TestPerfSelectPreparedDecodedBytes(t *testing.T) {
 	block, _, _ := newSelectFixtureBlock(t)
 	bucket := filepath.Dir(block)
@@ -213,7 +213,7 @@ func writeSelectMemoryBlock(t *testing.T, bucket, id string, seriesCount int, of
 	selectMust(t, cw.Close())
 }
 
-// A stalled Prometheus history Select keeps its staged response charged against the shared budget until the write finishes, and competing requests cannot overcommit the budget.
+// spec: A stalled Prometheus history Select keeps its staged response charged against the shared budget until the write finishes, and competing requests cannot overcommit the budget.
 func TestPerfPromSelectMemoryHoldsBudgetThroughWrite(t *testing.T) {
 	block, _, _ := newSelectFixtureBlock(t)
 	history, err := prompart.OpenHistoryReader(t.Context(), map[string]string{selectFixtureTenant: filepath.Dir(block)})
@@ -274,7 +274,7 @@ func TestPerfPromSelectMemoryHoldsBudgetThroughWrite(t *testing.T) {
 	})
 }
 
-// Eight concurrent Prometheus history Selects reach response writes without exclusive admission under a 2 MiB shared memory budget.
+// spec: Eight concurrent Prometheus history Selects reach response writes without exclusive admission under a 2 MiB shared memory budget.
 func TestPerfConcurrentPromSelectsReachWritesWithinBudget(t *testing.T) {
 	const clients = 8
 	root := t.TempDir()

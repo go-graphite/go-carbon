@@ -14,7 +14,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// An in-process grouped range response carries 0 signatures while its wire counterpart is signed.
+// spec: An in-process grouped range response carries 0 signatures while its wire counterpart is signed.
 func TestPerfInProcessRangeSkipsSignature(t *testing.T) {
 	listener, scalar, _ := newSelectFixtureWithLimits(t, promwire.QueryLimits{})
 	caps := httptest.NewRecorder()

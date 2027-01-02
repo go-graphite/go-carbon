@@ -91,7 +91,7 @@ func TestReadContextParentsDifferential(t *testing.T) {
 	}
 }
 
-// Store shutdown cancels all 128 reads registered across 32 distinct cancellation parents.
+// spec: Store shutdown cancels all 128 reads registered across 32 distinct cancellation parents.
 func TestPerfReadContextParentsCancelEveryPartition(t *testing.T) {
 	var s Store
 	s.initReadContexts()

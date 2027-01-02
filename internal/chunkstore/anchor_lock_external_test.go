@@ -310,7 +310,7 @@ func TestAnchorLockColdMetadata(t *testing.T) {
 	}
 }
 
-// An archive-anchor repair racing a foreground write on every attempt tries at most 4 plans.
+// spec: An archive-anchor repair racing a foreground write on every attempt tries at most 4 plans.
 func TestPerfAnchorLockRetryCapNeverPublishesStalePlan(t *testing.T) {
 	ctx := context.Background()
 	c := &anchorLockCodec{ContinuationCodec: &whisperio.ContinuationCodec{}}

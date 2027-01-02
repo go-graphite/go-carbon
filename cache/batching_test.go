@@ -150,7 +150,7 @@ func queuedMetric(t *testing.T, got <-chan string, want string) {
 	}
 }
 
-// With an 8-point minimum batch, 100 new single-point series trigger no extra queue build before the writeout deadline.
+// spec: With an 8-point minimum batch, 100 new single-point series trigger no extra queue build before the writeout deadline.
 func TestPerfBatchingWaitDoesNotRescanSparseArrivals(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := batchingCache(t, 8, time.Hour)

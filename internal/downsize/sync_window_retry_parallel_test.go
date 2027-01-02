@@ -107,7 +107,7 @@ func TestWindowRetryParallelExactResume(t *testing.T) {
 	}
 }
 
-// Refreshing 1200 pending names makes 3 requests, each bounded by 500 names and 64 KiB of export data.
+// spec: Refreshing 1200 pending names makes 3 requests, each bounded by 500 names and 64 KiB of export data.
 func TestPerfPendingWindowRefreshBatches(t *testing.T) {
 	t.Parallel()
 	calls := 0

@@ -16,7 +16,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/restartcpu"
 )
 
-// Default shared-store table writing issues between 2 and 8 incremental syncs for 256 MiB of output.
+// spec: Default shared-store table writing issues between 2 and 8 incremental syncs for 256 MiB of output.
 func TestPerfSharedStoreTableSyncs(t *testing.T) {
 	sink := &tableSyncCounter{}
 	bytesPerSync := NewConfig().Whisper.StoreBytesPerSync
@@ -47,7 +47,7 @@ func (sink *tableSyncCounter) SyncTo(int64) (bool, error) {
 	return false, nil
 }
 
-// Default shared-store table filters reject at least 98% of absent keys in the point-lookup fixture and never reject a present key.
+// spec: Default shared-store table filters reject at least 98% of absent keys in the point-lookup fixture and never reject a present key.
 func TestPerfSharedStoreTableFilters(t *testing.T) {
 	const names = 8192
 	bits := NewConfig().Whisper.StoreBloomFilterBits
@@ -78,7 +78,7 @@ func TestPerfSharedStoreTableFilters(t *testing.T) {
 	}
 }
 
-// The default shared-store metadata cache uses at least 25% less resident record space than raw storage for a compressible continuation tail.
+// spec: The default shared-store metadata cache uses at least 25% less resident record space than raw storage for a compressible continuation tail.
 func TestPerfSharedStoreMetadataResidency(t *testing.T) {
 	t.Cleanup(func() { chunkstore.SetStatePacking(true) })
 	measure := func(packed bool) int64 {
@@ -118,7 +118,7 @@ func (perfTailCodec) Create(_ context.Context, output chunkstore.ContinuationIO,
 func (perfTailCodec) StateKey([]byte) bool    { return true }
 func (perfTailCodec) StatePrefix([]byte) bool { return true }
 
-// By default, restarting a shared store with CPU history leaves at least 20% more CPU than the previous steady load and does not reserve more than twice that load.
+// spec: By default, restarting a shared store with CPU history leaves at least 20% more CPU than the previous steady load and does not reserve more than twice that load.
 func TestPerfSharedStoreRestartHeadroom(t *testing.T) {
 	const steady = 8.0
 	host, err := os.Hostname()

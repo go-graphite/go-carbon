@@ -10,7 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// A late sample above its series high water probes 0 writable sources and still checks the archived prefix.
+// spec: A late sample above its series high water probes 0 writable sources and still checks the archived prefix.
 func TestPerfPrometheusHighWaterProbe(t *testing.T) {
 	reader := prompart.NewFloatReader(prompart.ReaderOptions{})
 	defer reader.Close()
@@ -43,7 +43,7 @@ func TestPerfPrometheusHighWaterProbe(t *testing.T) {
 	}
 }
 
-// The fifth unordered timestamp lookup over 9 pending points builds 1 index and indexes only the appended suffix thereafter.
+// spec: The fifth unordered timestamp lookup over 9 pending points builds 1 index and indexes only the appended suffix thereafter.
 func TestPerfPrometheusPendingLateTimestampIndex(t *testing.T) {
 	data := make([]points.Point, 9, 10)
 	for index := range data {

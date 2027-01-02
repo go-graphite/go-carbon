@@ -14,7 +14,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/s3store"
 )
 
-// The Prometheus compact retirement verifier checks 28 dense journal keys with 2 S3 LIST calls and no HEAD calls.
+// spec: The Prometheus compact retirement verifier checks 28 dense journal keys with 2 S3 LIST calls and no HEAD calls.
 func TestPerfCompactRetirementListExactIdentities(t *testing.T) {
 	store := &publicationS3{}
 	cfg := store.endpoint(t)

@@ -29,7 +29,7 @@ func auditCompactClosure(ctx context.Context, after, through uint64) context.Con
 	return context.WithValue(ctx, compactClosureAuditKey{}, audit)
 }
 
-// An unchanged compact closure receipt checks 16 object identities with 0 body GETs.
+// spec: An unchanged compact closure receipt checks 16 object identities with 0 body GETs.
 func TestPerfCompactClosureReceipts(t *testing.T) {
 	testCompactClosureReceipts(t, 4, true)
 }

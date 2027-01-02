@@ -44,7 +44,7 @@ func trimTestNames(t *testing.T, db *store.Store, want ...string) {
 	}
 }
 
-// A quota trim pass with a 2-delete budget removes at most 2 of 3 excess metrics.
+// spec: A quota trim pass with a 2-delete budget removes at most 2 of 3 excess metrics.
 func TestPerfQuotaTrimNewestFirstLimitAndReceipts(t *testing.T) {
 	now := time.Unix(100000, 0)
 	db := expirationTestDB(t, &now)

@@ -1175,8 +1175,8 @@ func TestImportFoldVerifyRejectsWrongFold(t *testing.T) {
 	}
 }
 
-// Import-time sidecar folding writes at most 100% of the bytes written by deferring the fold to the first update in the sidecar fixture.
 // Bytes are keys plus values set, as the codec hands them to the store.
+// spec: Import-time sidecar folding writes at most 100% of the bytes written by deferring the fold to the first update in the sidecar fixture.
 func TestPerfImportFoldWritesLess(t *testing.T) {
 	type sample struct{ importBytes, updateBytes, importKeys, updateKeys int }
 	type source struct {

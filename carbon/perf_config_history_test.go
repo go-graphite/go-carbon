@@ -23,7 +23,7 @@ import (
 	"google.golang.org/grpc"
 )
 
-// Without automatic sizing the write cache budgets at most one million points, drains the larger of two ready batches first, and reserves no Bloom filter memory unless requested.
+// spec: Without automatic sizing the write cache budgets at most one million points, drains the larger of two ready batches first, and reserves no Bloom filter memory unless requested.
 func TestPerfLegacyCacheDefaults(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		settings := cfg.Cache
@@ -49,7 +49,7 @@ func TestPerfLegacyCacheDefaults(t *testing.T) {
 	})
 }
 
-// A throughput quota of 12 points per minute allows 24 points in a 2-minute reporting interval.
+// spec: A throughput quota of 12 points per minute allows 24 points in a 2-minute reporting interval.
 func TestPerfThroughputQuotaPerMinute(t *testing.T) {
 	config := NewConfig()
 	config.Whisper.Quotas = persister.WhisperQuotas{{Throughput: 12}}
@@ -59,7 +59,7 @@ func TestPerfThroughputQuotaPerMinute(t *testing.T) {
 	}
 }
 
-// Carbonserver bounds stalled HTTP reads, stalled writes and idle connections to at most one minute each.
+// spec: Carbonserver bounds stalled HTTP reads, stalled writes and idle connections to at most one minute each.
 func TestPerfCarbonserverHTTPTimeouts(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		settings := cfg.Carbonserver
@@ -74,7 +74,7 @@ func TestPerfCarbonserverHTTPTimeouts(t *testing.T) {
 	})
 }
 
-// Carbonserver schedules at most twelve periodic catalog scans per hour and expands a classic find expression into at most 100 brace alternatives.
+// spec: Carbonserver schedules at most twelve periodic catalog scans per hour and expands a classic find expression into at most 100 brace alternatives.
 func TestPerfCarbonserverScanAndGlobLimits(t *testing.T) {
 	const budget = 100
 	dir := t.TempDir()
@@ -122,7 +122,7 @@ func (stream *perfRenderStream) Send(*protov2.FetchResponse) error {
 	return nil
 }
 
-// Repeated classic Carbonserver queries reuse find results, glob expansions and non-streaming renders without retaining streaming-render results unless explicitly requested.
+// spec: Repeated classic Carbonserver queries reuse find results, glob expansions and non-streaming renders without retaining streaming-render results unless explicitly requested.
 func TestPerfCarbonserverQueryCacheDefaults(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		const name = "classic"
@@ -212,7 +212,7 @@ func TestPerfCarbonserverQueryCacheDefaults(t *testing.T) {
 	})
 }
 
-// Cold packing admits work only within a 64 MiB compaction-debt envelope and leaves native tails untouched unless requested.
+// spec: Cold packing admits work only within a 64 MiB compaction-debt envelope and leaves native tails untouched unless requested.
 func TestPerfColdPackDebtAndTailDefaults(t *testing.T) {
 	config := NewConfig()
 	options, err := store.NormalizeColdPack(coldPackOptions(config))
@@ -226,7 +226,7 @@ func TestPerfColdPackDebtAndTailDefaults(t *testing.T) {
 	}
 }
 
-// A predecessor stops retaining plaintext TCP handoff input within twenty seconds of releasing a successor that never takes it.
+// spec: A predecessor stops retaining plaintext TCP handoff input within twenty seconds of releasing a successor that never takes it.
 func TestPerfPlaintextHandoffTimeout(t *testing.T) {
 	path := t.TempDir() + "/tail"
 	synctest.Test(t, func(t *testing.T) {

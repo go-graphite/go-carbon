@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// With 4 streams and 2 donors, native window copy overlaps 2 disjoint groups while their imports are blocked.
+// spec: With 4 streams and 2 donors, native window copy overlaps 2 disjoint groups while their imports are blocked.
 func TestPerfNativeWindowGroupPipeline(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

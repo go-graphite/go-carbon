@@ -8,7 +8,7 @@ import (
 	publicprom "github.com/go-graphite/go-carbon/prom"
 )
 
-// The select wire accepts frames no larger than 256 MiB.
+// spec: The select wire accepts frames no larger than 256 MiB.
 func TestPerfSelectFrameLimit(t *testing.T) {
 	const limit = 256 << 20
 	if MaxSelectFrame != limit {

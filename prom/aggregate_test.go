@@ -109,7 +109,7 @@ func TestAggregateReuseDenseCells(t *testing.T) {
 	}
 }
 
-// Reusing a 256-cell dense aggregate grid takes 0 backing-array allocations after warmup.
+// spec: Reusing a 256-cell dense aggregate grid takes 0 backing-array allocations after warmup.
 func TestPerfAggregateDenseGridAllocs(t *testing.T) {
 	class := aggregateCellBuffer(256)
 	for len(class) > 0 {

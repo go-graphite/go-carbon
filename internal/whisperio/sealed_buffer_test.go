@@ -98,7 +98,7 @@ func TestSealedReadBufferOwnership(t *testing.T) {
 	}
 }
 
-// The sealed-point decoder retains at most 8 idle scratch buffers.
+// spec: The sealed-point decoder retains at most 8 idle scratch buffers.
 func TestPerfSealedPointBufferPoolBound(t *testing.T) {
 	// No parallel tests mutate this package-global pool. Hold more buffers than
 	// its idle bound: acquisition must not block or hand out one owner twice.

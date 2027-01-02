@@ -44,9 +44,9 @@ func (b *metadataDiscovery) Digest(context.Context, string, []string, int64, int
 	panic("discovery must not read points")
 }
 
-// Scoped sync discovery overlaps at least 2 and at most 4 bounded metadata batches.
 // Compare the emitted prefix, ordering and absent-name filtering with the
 // catalog oracle across multiple batches. Empty archives still mean present.
+// spec: Scoped sync discovery overlaps at least 2 and at most 4 bounded metadata batches.
 func TestPerfScopedDiscoveryUsesMetadata(t *testing.T) {
 	t.Parallel()
 	for _, after := range []string{"", "scope.0500"} {

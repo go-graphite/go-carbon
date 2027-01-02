@@ -34,7 +34,7 @@ func checkPerfDefault[Value comparable](t *testing.T, get func(*Config) Value, w
 	}
 }
 
-// Built-in and example Carbonlink configurations allow an idle read to hold a connection for at most 30 seconds.
+// spec: Built-in and example Carbonlink configurations allow an idle read to hold a connection for at most 30 seconds.
 func TestPerfCarbonlinkReadTimeout(t *testing.T) {
 	config := NewConfig()
 	check := func(label string) {
@@ -63,7 +63,7 @@ func withPerfConfigs(t *testing.T, check func(*testing.T, *Config)) {
 	})
 }
 
-// Automatic compaction pacing covers modeled demand without exceeding twice that demand, and begins within an hour of startup.
+// spec: Automatic compaction pacing covers modeled demand without exceeding twice that demand, and begins within an hour of startup.
 func TestPerfAutomaticCompactionRate(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		const demand = 64 << 20
@@ -75,7 +75,7 @@ func TestPerfAutomaticCompactionRate(t *testing.T) {
 	})
 }
 
-// Under continuous point updates, the shared-store WAL schedules between one and four sync opportunities per second.
+// spec: Under continuous point updates, the shared-store WAL schedules between one and four sync opportunities per second.
 func TestPerfStoreSyncInterval(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		interval := cfg.Whisper.StoreSyncInterval.Value()
@@ -85,7 +85,7 @@ func TestPerfStoreSyncInterval(t *testing.T) {
 	})
 }
 
-// Time-bucket relayout protects a 200 GiB free-space reserve, budgets at most 32 GiB each for unreclaimed data and compaction debt, and leaves foreground CPU capacity on a four-thread host.
+// spec: Time-bucket relayout protects a 200 GiB free-space reserve, budgets at most 32 GiB each for unreclaimed data and compaction debt, and leaves foreground CPU capacity on a four-thread host.
 func TestPerfRelayoutPressure(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		settings := cfg.Whisper
@@ -100,7 +100,7 @@ func TestPerfRelayoutPressure(t *testing.T) {
 	})
 }
 
-// Automatic native export admits up to 16 streams while leaving execution threads for ingestion and reserving at least three quarters of detected RAM outside transfer scratch, with a single-stream fallback.
+// spec: Automatic native export admits up to 16 streams while leaving execution threads for ingestion and reserving at least three quarters of detected RAM outside transfer scratch, with a single-stream fallback.
 func TestPerfNativeExportConcurrency(t *testing.T) {
 	old := runtime.GOMAXPROCS(0)
 	defer runtime.GOMAXPROCS(old)
@@ -127,7 +127,7 @@ func TestPerfNativeExportConcurrency(t *testing.T) {
 	})
 }
 
-// Opt-in cold packing budgets at most 1 MiB/s and 2% of one CPU across its workers, reserves at least 1 GiB of free disk, and starts no more than one full sweep per hour.
+// spec: Opt-in cold packing caps workers collectively at 1 MiB/s and 2% of one CPU, reserves at least 1 GiB of free disk, and starts at most one full sweep hourly.
 func TestPerfColdPackDefaults(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		options, err := store.NormalizeColdPack(coldPackOptions(cfg))
@@ -141,7 +141,7 @@ func TestPerfColdPackDefaults(t *testing.T) {
 	})
 }
 
-// Mutex profiling samples at most 100 events per million contentions while still collecting samples.
+// spec: Mutex profiling samples at most 100 events per million contentions while still collecting samples.
 func TestPerfMutexSampling(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		const contentions = 1_000_000
@@ -152,7 +152,7 @@ func TestPerfMutexSampling(t *testing.T) {
 	})
 }
 
-// The example Graphite configuration cancels an ordinary API request stalled in a context-aware handler within 60 seconds.
+// spec: The example Graphite configuration cancels an ordinary API request stalled in a context-aware handler within 60 seconds.
 func TestPerfCarbonserverRequestTimeout(t *testing.T) {
 	cfg := NewConfig()
 	if _, err := toml.DecodeFile("../go-carbon.conf.example", cfg); err != nil {
@@ -183,7 +183,7 @@ func TestPerfCarbonserverRequestTimeout(t *testing.T) {
 	})
 }
 
-// Classic re-anchoring funds at most 250 paced repairs in five seconds apart from the initial burst, and lets an overdue write repair inline within 30 minutes of being deferred.
+// spec: Classic re-anchoring funds at most 250 paced repairs in five seconds apart from the initial burst, and lets an overdue write repair inline within 30 minutes of being deferred.
 func TestPerfReanchorDefaults(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		rate := cfg.Whisper.StoreClassicReanchorRate
@@ -194,7 +194,7 @@ func TestPerfReanchorDefaults(t *testing.T) {
 	})
 }
 
-// Legacy byte-triggered out-of-order maintenance schedules at most 5 compactions per second and amortizes each size-triggered rewrite over at least 64 KiB of sidecar data.
+// spec: Legacy byte-triggered out-of-order maintenance schedules at most 5 compactions per second and amortizes each size-triggered rewrite over at least 64 KiB of sidecar data.
 func TestPerfOOOCompactionDefaults(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		settings := cfg.Whisper
@@ -204,7 +204,7 @@ func TestPerfOOOCompactionDefaults(t *testing.T) {
 	})
 }
 
-// A classic shared-store fetch closes one shared iterator for its read view even when it reads multiple point groups.
+// spec: A classic shared-store fetch closes one shared iterator for its read view even when it reads multiple point groups.
 func TestPerfFetchSharedIteratorDefault(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		const name = "classic.iterator"
@@ -241,7 +241,7 @@ func TestPerfFetchSharedIteratorDefault(t *testing.T) {
 	})
 }
 
-// Ten thousand ordinary tagged updates enqueue at most 100 refreshes, and an immediate update still enqueues its own refresh.
+// spec: Ten thousand ordinary tagged updates enqueue at most 100 refreshes, and an immediate update still enqueues its own refresh.
 func TestPerfTagUpdateInterval(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	t.Cleanup(server.Close)

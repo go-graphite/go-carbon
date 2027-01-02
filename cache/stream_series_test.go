@@ -75,10 +75,9 @@ func TestStreamGenerationExhaustionUsesOrdinaryLookup(t *testing.T) {
 	}
 }
 
-// Resolving a resident stream name takes 0 write-cache shard locks.
-//
 // A resident identity must remain resolvable while ingestion owns the cache
 // lock. This is also a lock-order/liveness check for the independent index.
+// spec: Resolving a resident stream name takes 0 write-cache shard locks.
 func TestPerfStreamSeriesHitDoesNotTakeCacheLock(t *testing.T) {
 	c := New()
 	name := []byte("stream.lock.isolation")

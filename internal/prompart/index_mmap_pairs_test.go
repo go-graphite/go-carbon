@@ -7,7 +7,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// Exact label-pair postings narrow a 5-row Prometheus mapped-index fixture to 3 candidates.
+// spec: Exact label-pair postings narrow a 5-row Prometheus mapped-index fixture to 3 candidates.
 func TestPerfMappedPairCandidates(t *testing.T) {
 	// A second value with the same hash is placed ahead of the true hit.
 	// The production lookup verifies text after the hash lookup.

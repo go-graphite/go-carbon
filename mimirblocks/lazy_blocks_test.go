@@ -155,7 +155,7 @@ func TestLazyBlockFirstUseAndRetry(t *testing.T) {
 	lazyMetric(t, next.Blocks[0], "series0")
 }
 
-// Concurrent first queries to the same uncached Mimir history block share 1 open.
+// spec: Concurrent first queries to the same uncached Mimir history block share 1 open.
 func TestPerfLazyBlockConcurrentQueriesShareOpen(t *testing.T) {
 	head := make(chan struct{}, 4)
 	proceed := make(chan struct{})
@@ -207,7 +207,7 @@ func TestPerfLazyBlockConcurrentQueriesShareOpen(t *testing.T) {
 	}
 }
 
-// Mimir history overlaps block opens during Select without exceeding the fixture's 2 open slots.
+// spec: Mimir history overlaps block opens during Select without exceeding the fixture's 2 open slots.
 func TestPerfVisitOpenBlocksSharesWarmOpenWithinBound(t *testing.T) {
 	started := make(chan string, 4)
 	proceed := make(chan struct{})

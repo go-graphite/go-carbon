@@ -31,7 +31,7 @@ func denseReadModes() []ReadMode {
 	return modes
 }
 
-// Two full 4096-slot dense archive decodes reuse 1 scratch buffer.
+// spec: Two full 4096-slot dense archive decodes reuse 1 scratch buffer.
 func TestPerfDenseDecodeScratchReuse(t *testing.T) {
 	const slots = 4096
 	records := make([]denseRecord, slots)

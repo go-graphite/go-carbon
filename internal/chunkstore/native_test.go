@@ -106,7 +106,7 @@ func TestNativePendingNameAppearsAfterCandidates(t *testing.T) {
 	}
 }
 
-// Native publication releases the writer stripe for 1 imported name before waiting for durability.
+// spec: Native publication releases the writer stripe for 1 imported name before waiting for durability.
 func TestPerfNativeReleaseBeforeSync(t *testing.T) {
 	source, _ := openTestStore(t, "/source", Options{fs: vfs.NewMem(), ExactBlocks: true})
 	defer closeTestStore(t, source)
@@ -333,7 +333,7 @@ func TestNativeReceiptWaitsForPublicationSync(t *testing.T) {
 	}
 }
 
-// Native transfer reservation lets a second reservation allocate IDs before the first WAL sync completes.
+// spec: Native transfer reservation lets a second reservation allocate IDs before the first WAL sync completes.
 func TestPerfNativeReservationsReleaseCreationLockBeforeSync(t *testing.T) {
 	fs := &nativeSyncFS{FS: vfs.NewMem()}
 	target, _ := openTestStore(t, "/target", Options{fs: fs, ExactBlocks: true, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})

@@ -9,7 +9,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// Native combine reservation lets a second reservation allocate IDs before the first WAL sync completes.
+// spec: Native combine reservation lets a second reservation allocate IDs before the first WAL sync completes.
 func TestPerfNativeCombineReservationsReleaseCreationLockBeforeSync(t *testing.T) {
 	fs := &nativeSyncFS{FS: vfs.NewMem()}
 	target, _ := openTestStore(t, "/target", Options{fs: fs, ExactBlocks: true, SyncInterval: time.Hour, CacheSize: 1 << 20, MemTableSize: 1 << 20})

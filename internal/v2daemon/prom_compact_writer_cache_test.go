@@ -250,7 +250,7 @@ func TestPrometheusCompactCatalogRejectsInvalidEvictedInput(t *testing.T) {
 	}
 }
 
-// A warm compact writer restoring a retained base makes 0 remote body reads for that base.
+// spec: A warm compact writer restoring a retained base makes 0 remote body reads for that base.
 func TestPerfPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 	objects, cfg := compactCheckpointTestConfig(t)
 	cfg.WriterSealCacheBytes = 1 << 20
@@ -343,7 +343,7 @@ func TestPerfPrometheusCompactCatalogReusesWriterFiles(t *testing.T) {
 	}
 }
 
-// Managed compaction leaves 0 superseded roots and 0 covered seal-cache bytes even with generation expiry disabled.
+// spec: Managed compaction leaves 0 superseded roots and 0 covered seal-cache bytes even with generation expiry disabled.
 func TestPerfPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t *testing.T) {
 	testPrometheusManagedCompactWriterCacheRetiresReclaimedSeals(t, false)
 }

@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-// Concurrent Buckyd maintenance leaves at least half of a 32-thread host available to foreground work even when every admitted request uses its full worker allowance.
+// spec: Concurrent Buckyd maintenance leaves at least half of a 32-thread host available to foreground work even when every admitted request uses its full worker allowance.
 func TestPerfBuckydMaintenanceConcurrencyConfig(t *testing.T) {
 	t.Parallel()
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {

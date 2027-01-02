@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-// Canonical validation of a dense 128-slot point run makes 0 heap allocations.
+// spec: Canonical validation of a dense 128-slot point run makes 0 heap allocations.
 func TestPerfCanonicalPointRunAllocations(t *testing.T) {
 	if raceDetector {
 		t.Skip("the race detector changes heap allocation counts")

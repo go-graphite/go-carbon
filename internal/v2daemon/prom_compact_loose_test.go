@@ -104,7 +104,7 @@ func compactProofDone(s *journalObjectTestServer) bool {
 	return bytes.Contains(s.snapshot()[compactLooseRegistry].data, []byte(`"ProofDone":true`))
 }
 
-// Retiring 2 compact-covered loose seals reissues only 1 unconfirmed slot delete and does not delete the loose suffix.
+// spec: Retiring 2 compact-covered loose seals reissues only 1 unconfirmed slot delete and does not delete the loose suffix.
 func TestPerfPrometheusCompactLooseSlotFirstAndRecovery(t *testing.T) {
 	testPrometheusCompactLooseSlotFirstAndRecovery(t, false)
 }

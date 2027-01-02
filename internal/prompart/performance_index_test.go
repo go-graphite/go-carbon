@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A 1,023-row Prometheus regex shortlist makes 0 label-value posting seeks.
+// spec: A 1,023-row Prometheus regex shortlist makes 0 label-value posting seeks.
 func TestPerfSmallRegexShortlist(t *testing.T) {
 	index := mappedIndex{}
 	candidate, refined, err := index.refinePairMatcher(t.Context(), []rowRange{{0, 1023}}, labels.MustNewMatcher(labels.MatchRegexp, "pod", "api-.+"))
@@ -29,7 +29,7 @@ func perfIndexWords(words ...uint32) []byte {
 	return out
 }
 
-// A 1,024-row Prometheus regex shortlist resolves 1 prefix posting despite 1,024 unrelated label values.
+// spec: A 1,024-row Prometheus regex shortlist resolves 1 prefix posting despite 1,024 unrelated label values.
 func TestPerfRegexPrefixPosting(t *testing.T) {
 	index := mappedIndex{
 		symbols: []byte("podapi-west"), symbolEnds: perfIndexWords(3, 11),
@@ -48,7 +48,7 @@ func TestPerfRegexPrefixPosting(t *testing.T) {
 	require.Equal(t, []rowRange{{77, 78}}, got)
 }
 
-// A Prometheus mapped row with a known label position performs 0 label-name searches when the position still matches.
+// spec: A Prometheus mapped row with a known label position performs 0 label-name searches when the position still matches.
 func TestPerfMappedLabelPosition(t *testing.T) {
 	index := mappedIndex{symbols: []byte("apodwest"), symbolEnds: perfIndexWords(1, 4, 8)}
 	tuple := imageTuple{data: perfIndexWords(0, 2, 1, 2), count: 2, idBytes: 4}
@@ -83,14 +83,14 @@ func perfImageSections(t *testing.T, rows int) [imageSections][]byte {
 	return sections
 }
 
-// An ungrouped compact Prometheus mapped index stores symbol IDs in 3 bytes each.
+// spec: An ungrouped compact Prometheus mapped index stores symbol IDs in 3 bytes each.
 func TestPerfCompactTupleIDWidth(t *testing.T) {
 	sections := perfImageSections(t, 1)
 	require.Len(t, sections[imageTupleIDs], 4*3)
 	require.Equal(t, perfIndexWords(4*3), sections[imageTupleEnds])
 }
 
-// A 32-row Prometheus packed index group uses at most 384 bytes for runs and chunk bounds with one chunk per row.
+// spec: A 32-row Prometheus packed index group uses at most 384 bytes for runs and chunk bounds with one chunk per row.
 func TestPerfPackedIndexBytes(t *testing.T) {
 	sections := perfImageSections(t, 32)
 	stored := len(sections[imageRuns]) + len(sections[imageChunkEnds]) + len(sections[imageChunkBounds])
@@ -98,7 +98,7 @@ func TestPerfPackedIndexBytes(t *testing.T) {
 	require.LessOrEqual(t, stored, 384)
 }
 
-// A compact Prometheus packed chunk record omits the 32-byte legacy per-chunk digest.
+// spec: A compact Prometheus packed chunk record omits the 32-byte legacy per-chunk digest.
 func TestPerfCompactChunkRecordBytes(t *testing.T) {
 	run, plan := perfPackedChunk(t)
 	data := make([]sample, plan.chunks[0].packedCount)
@@ -131,7 +131,7 @@ func perfPackedChunk(t *testing.T) (sourceRun, sourceChunkPlan) {
 		sourceChunkPlan{window: sourceWindow{0, end}, chunks: []plannedSourceChunk{{0, chunkenc.EncXOR, count, payload}}}
 }
 
-// A verified legacy Prometheus packed chunk returns 64 samples without retaining a reconstructed XOR chunk.
+// spec: A verified legacy Prometheus packed chunk returns 64 samples without retaining a reconstructed XOR chunk.
 func TestPerfLegacyPackedSamples(t *testing.T) {
 	run, plan := perfPackedChunk(t)
 	var source sourceChunkReader
@@ -142,7 +142,7 @@ func TestPerfLegacyPackedSamples(t *testing.T) {
 	require.Nil(t, run.chunks[0].Chunk, "legacy path retained the reconstructed XOR chunk")
 }
 
-// A packed Prometheus scalar source run feeds 64 points through the float visitor without materializing a typed sample row.
+// spec: A packed Prometheus scalar source run feeds 64 points through the float visitor without materializing a typed sample row.
 func TestPerfPackedAggregateVisitor(t *testing.T) {
 	reader := openTestReader(t, perfImportedRowsDir(t, 2, 64), ReaderOptions{BlocksCacheBytes: 1 << 20})
 	plan := selectPlan{window: sourceWindow{0, 63}}

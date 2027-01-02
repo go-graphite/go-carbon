@@ -21,7 +21,7 @@ type targetHealthTransport func(*http.Request) (*http.Response, error)
 
 func (f targetHealthTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// Target ingest admits 0 waiting sync batches at 75% and releases all 16 below 60% fill.
+// spec: Target ingest admits 0 waiting sync batches at 75% and releases all 16 below 60% fill.
 func TestPerfTargetHealthAdmissionHysteresis(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		command, err := parseSyncCommand(syncCLIArgs(t))

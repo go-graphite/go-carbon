@@ -19,7 +19,7 @@ func equalBinaryPoints(a, b *Points) bool {
 	return true
 }
 
-// Writing a 64-point binary record to a warmed buffer makes at most 1 heap allocation.
+// spec: Writing a 64-point binary record to a warmed buffer makes at most 1 heap allocation.
 func TestPerfBinaryWriterScratch(t *testing.T) {
 	series := Points{Metric: "dump.metric", Data: make([]Point, 64)}
 	for index := range series.Data {
@@ -93,7 +93,7 @@ func TestUnmarshalBinaryRejectsIncompleteRecords(t *testing.T) {
 	}
 }
 
-// Replaying a binary record with 2 points into a destination with enough capacity uses the existing backing array.
+// spec: Replaying a binary record with 2 points into a destination with enough capacity uses the existing backing array.
 func TestPerfAppendBinaryPointsReusesDestination(t *testing.T) {
 	source := OnePoint("namespace.空间", math.Inf(-1), math.MinInt64).
 		Add(math.Float64frombits(0x7ff8000000000001), math.MaxInt64)

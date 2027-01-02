@@ -17,7 +17,7 @@ import (
 	assert "github.com/stretchr/testify/require"
 )
 
-// A verified compact replacement retires all 4 objects of an unheld child while preserving its held sibling.
+// spec: A verified compact replacement retires all 4 objects of an unheld child while preserving its held sibling.
 func TestPerfPrometheusCompactChildRetirement(t *testing.T) {
 	testPrometheusCompactChildRetirement(t, false)
 }

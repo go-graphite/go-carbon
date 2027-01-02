@@ -41,7 +41,7 @@ func (b *skipReplayBackend) Digest(ctx context.Context, store string, names []st
 	return b.proofFixture.Digest(ctx, store, names, from, until)
 }
 
-// Terminal union verification rereads 0 of the 7 completed current-round names.
+// spec: Terminal union verification rereads 0 of the 7 completed current-round names.
 func TestPerfTerminalUnionSkipsCompletedReplay(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

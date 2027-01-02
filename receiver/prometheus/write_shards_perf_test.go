@@ -10,7 +10,7 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
-// A 1 MiB Prometheus remote write uses up to 4 decode lanes without exceeding available execution threads, and uses more than one lane when at least two threads are available.
+// spec: A 1 MiB Prometheus remote write uses up to 4 decode lanes without exceeding available execution threads, and uses more than one lane when at least two threads are available.
 func TestPerfWriteDecodeShardBounds(t *testing.T) {
 	now := time.Now()
 	series := prompb.TimeSeries{

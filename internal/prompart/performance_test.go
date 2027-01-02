@@ -9,7 +9,7 @@ import (
 	"github.com/go-graphite/go-carbon/internal/s3store"
 )
 
-// Prometheus compact proof retirement covers 2,000 loose-seal data keys in at most 3 delete pages of at most 1,000 keys, after separate slot and manifest deletes.
+// spec: Prometheus compact proof retirement covers 2,000 loose-seal data keys in at most 3 delete pages of at most 1,000 keys, after separate slot and manifest deletes.
 func TestPerfCompactDeletePageLimit(t *testing.T) {
 	const dataKeys = 2000
 	plan := intakeDeletePlan{
@@ -41,14 +41,14 @@ func TestPerfCompactDeletePageLimit(t *testing.T) {
 	}
 }
 
-// A Prometheus compact proof sweep is bounded by 16,384 transitions and 1 minute.
+// spec: A Prometheus compact proof sweep is bounded by 16,384 transitions and 1 minute.
 func TestPerfCompactSweepBounds(t *testing.T) {
 	if compactSweepSteps != 16_384 || compactSweepTime != time.Minute {
 		t.Fatalf("compact sweep allows %d transitions and %s, want 16384 and 1m", compactSweepSteps, compactSweepTime)
 	}
 }
 
-// A Prometheus compact mirror projects only the first of 3 generations when generation 2 is not finalized.
+// spec: A Prometheus compact mirror projects only the first of 3 generations when generation 2 is not finalized.
 func TestPerfFinalCompactPrefix(t *testing.T) {
 	first := catalogGeneration{First: 1, Last: 2, Manifest: "first"}
 	unfinished := catalogGeneration{First: 3, Last: 4, Manifest: "unfinished"}
@@ -62,7 +62,7 @@ func TestPerfFinalCompactPrefix(t *testing.T) {
 	}
 }
 
-// Prometheus S3 journal batching bounds its collection window at 5 seconds and its configured and default group budgets at 256 MiB.
+// spec: Prometheus S3 journal batching bounds its collection window at 5 seconds and its configured and default group budgets at 256 MiB.
 func TestPerfIntakeJournalGroupBounds(t *testing.T) {
 	config := IntakeJournalConfig{
 		Bucket: "test", Prefix: "journal", Client: s3store.Config{Region: "us-east-1"},
@@ -88,7 +88,7 @@ func TestPerfIntakeJournalGroupBounds(t *testing.T) {
 	}
 }
 
-// A default Prometheus block import stores the multi-chunk scalar fixture in fewer bytes than a legacy import, with identical verified sample counts.
+// spec: A default Prometheus block import stores the multi-chunk scalar fixture in fewer bytes than a legacy import, with identical verified sample counts.
 func TestPerfDefaultCompactSourceData(t *testing.T) {
 	root := t.TempDir()
 	source := importFixture(t)

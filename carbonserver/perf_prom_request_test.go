@@ -10,7 +10,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Prometheus Select reads at most 1 MiB plus 1 byte to reject an oversized request body.
+// spec: Prometheus Select reads at most 1 MiB plus 1 byte to reject an oversized request body.
 func TestPerfPromSelectRequestLimit(t *testing.T) {
 	listener := &CarbonserverListener{}
 	assertLimitedRequestRead(t, promSelectPath, 1<<20, func(w http.ResponseWriter, r *http.Request) {
@@ -18,7 +18,7 @@ func TestPerfPromSelectRequestLimit(t *testing.T) {
 	})
 }
 
-// Namespace hash requests read at most 16 MiB plus 1 byte to reject an oversized namespace list.
+// spec: Namespace hash requests read at most 16 MiB plus 1 byte to reject an oversized namespace list.
 func TestPerfNamespaceHashRequestLimit(t *testing.T) {
 	listener := &CarbonserverListener{metrics: &metricStruct{}, accessLogger: zap.NewNop()}
 	assertLimitedRequestRead(t, "/metrics/namespace-hashes/", 16<<20, listener.namespaceHashesHandler)

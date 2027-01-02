@@ -14,7 +14,7 @@ import (
 	"github.com/prometheus/prometheus/model/labels"
 )
 
-// Range pushdown falls back when rate annotation names would exceed 8 KiB of response headers.
+// spec: Range pushdown falls back when rate annotation names would exceed 8 KiB of response headers.
 func TestPerfRangeAnnotationBudget(t *testing.T) {
 	request := SelectRequest{
 		Tenant: "demo", Start: 1, End: 30, Mode: SelectWindow,

@@ -10,7 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// With 1 captured point for a name refused by creation quota, shutdown writes 0 records for that name to the WAL.
+// spec: With 1 captured point for a name refused by creation quota, shutdown writes 0 records for that name to the WAL.
 func TestPerfCapturedQuotaSkipsWAL(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -33,7 +33,7 @@ func TestPerfCapturedQuotaSkipsWAL(t *testing.T) {
 	}
 }
 
-// A diverted shutdown WAL writes a 64-point record in 1 write with 0 heap allocations after warmup.
+// spec: A diverted shutdown WAL writes a 64-point record in 1 write with 0 heap allocations after warmup.
 func TestPerfBinaryShutdownWAL(t *testing.T) {
 	core := New()
 	defer core.Stop()

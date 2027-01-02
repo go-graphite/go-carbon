@@ -128,7 +128,7 @@ func TestQueueDeadlinesProbeAcrossRegionAndRehash(t *testing.T) {
 	}
 }
 
-// A warm writeout scan skips all 4 regions in one lock visit when their deadlines are still in the future.
+// spec: A warm writeout scan skips all 4 regions in one lock visit when their deadlines are still in the future.
 func TestPerfDeferredWriteoutRegionSkip(t *testing.T) {
 	shard := &Shard{items: *newItemTable(1024)}
 	settings := &cacheSettings{writeoutScanYield: true, writeoutMinPoints: 8, writeoutMaxDelay: time.Hour}

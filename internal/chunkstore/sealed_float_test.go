@@ -226,7 +226,7 @@ func BenchmarkSealedFloatSelectors(b *testing.B) {
 	}
 }
 
-// Enabling exhaustive float selection resets both cold-pack cursors to their initial positions, including block cursor 0.
+// spec: Enabling exhaustive float selection resets both cold-pack cursors to their initial positions, including block cursor 0.
 func TestPerfExhaustiveFloatPolicy(t *testing.T) {
 	if _, err := NormalizeColdPack(ColdPackOptions{FloatExhaustive: true}); err == nil {
 		t.Fatal("exhaustive without float codec accepted")

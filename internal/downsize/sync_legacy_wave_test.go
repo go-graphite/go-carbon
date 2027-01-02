@@ -254,7 +254,7 @@ func TestLegacyWaveCapturedFixtures(t *testing.T) {
 	t.Logf("authenticated %d captured legacy waves and retained every child receipt", tested)
 }
 
-// Membership of resumed legacy waves uses 1 bit per candidate, rounded to a 64-bit word.
+// spec: Membership of resumed legacy waves uses 1 bit per candidate, rounded to a 64-bit word.
 func TestPerfMissingWaveReservations(t *testing.T) {
 	t.Parallel()
 	for _, size := range []int{0, 1, 63, 64, 65, 10000} {

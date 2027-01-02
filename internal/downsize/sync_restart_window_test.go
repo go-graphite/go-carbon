@@ -36,7 +36,7 @@ func (b *restartWindowWatch) Fetch(ctx context.Context, host string, names []str
 	return b.fakeSync.Fetch(ctx, host, names, from, until)
 }
 
-// Restart recovery issues 0 point or digest reads outside its 480-second gap.
+// spec: Restart recovery issues 0 point or digest reads outside its 480-second gap.
 func TestPerfRestartReadsStayInGap(t *testing.T) {
 	t.Parallel()
 	for _, legacy := range []bool{false, true} {

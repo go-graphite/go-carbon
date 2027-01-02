@@ -60,7 +60,7 @@ func (c *s3WaitContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-// Concurrent Prometheus queries for the same verified S3 range share 1 GET.
+// spec: Concurrent Prometheus queries for the same verified S3 range share 1 GET.
 func TestPerfS3RangeMemoConcurrent(t *testing.T) {
 	var gets atomic.Int32
 	started, release := make(chan struct{}), make(chan struct{})

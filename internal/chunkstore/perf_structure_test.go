@@ -35,8 +35,8 @@ func perfCalls(node ast.Node, method string) int {
 	return count
 }
 
-// Visiting sorted native record keys uses 1 binary seek before scanning matching keys.
 // The sorted slice exposes no comparison counter; check the seek at the loop boundary.
+// spec: Visiting sorted native record keys uses 1 binary seek before scanning matching keys.
 func TestPerfNativeRecordPrefixSeek(t *testing.T) {
 	finder := perfProductionFunction(t, "transfer_record.go", "Visit")
 	seeks := 0
@@ -52,8 +52,8 @@ func TestPerfNativeRecordPrefixSeek(t *testing.T) {
 	t.Fatal("no matching-prefix scan")
 }
 
-// Expiration releases its writer stripes before the 1 deferred validation view cleanup.
 // Check the unwind order directly; the read view has no close notification.
+// spec: Expiration releases its writer stripes before the 1 deferred validation view cleanup.
 func TestPerfExpirationUnlocksBeforeViewCleanup(t *testing.T) {
 	remove := perfProductionFunction(t, "expiration.go", "deleteBatchIfUnchanged")
 	viewClose, unlock := 0, 0

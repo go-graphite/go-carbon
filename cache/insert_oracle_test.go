@@ -21,7 +21,7 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// A write-cache item uses 216 bytes of bookkeeping on 64-bit platforms before optional state and points.
+// spec: A write-cache item uses 216 bytes of bookkeeping on 64-bit platforms before optional state and points.
 func TestPerfCacheInsertMetricMemoryBound(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("64-bit layout bound")
@@ -34,7 +34,7 @@ func TestPerfCacheInsertMetricMemoryBound(t *testing.T) {
 	}
 }
 
-// Looking up a resident long name from plaintext bytes makes 0 heap allocations.
+// spec: Looking up a resident long name from plaintext bytes makes 0 heap allocations.
 func TestPerfItemMapBytesLookupLongNameNoAllocation(t *testing.T) {
 	var m itemMap
 	// Include full-hash collisions and equal long prefixes: neither the control

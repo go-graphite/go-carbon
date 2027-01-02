@@ -88,7 +88,7 @@ func requireHistoryMetrics(t *testing.T, reader *HistoryReader, req prom.SelectR
 	}
 }
 
-// A history mount with a 1-second refresh interval publishes no changed inventory before the first tick and publishes it on that tick.
+// spec: A history mount with a 1-second refresh interval publishes no changed inventory before the first tick and publishes it on that tick.
 func TestPerfHistoryRefreshInterval(t *testing.T) {
 	dir := t.TempDir()
 	first := createHistoryBlock(t, dir, 1, "first", 10)

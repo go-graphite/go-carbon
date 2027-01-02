@@ -36,7 +36,7 @@ func newCompactCaptureTestReclaimer(t *testing.T, client s3store.Config) *Intake
 	}
 }
 
-// A retirement proof for 7 checksummed objects uses 7 HEADs and 0 body GETs.
+// spec: A retirement proof for 7 checksummed objects uses 7 HEADs and 0 body GETs.
 func TestPerfCompactProofCaptureRequests(t *testing.T) {
 	store := new(publicationS3)
 	r := newCompactCaptureTestReclaimer(t, store.endpoint(t, true).Client)

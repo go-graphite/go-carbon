@@ -24,7 +24,7 @@ import (
 	"github.com/prometheus/prometheus/tsdb/tombstones"
 )
 
-// Mimir history covers a 270 MiB index section in at most 3 contiguous range GETs of at most 128 MiB each.
+// spec: Mimir history covers a 270 MiB index section in at most 3 contiguous range GETs of at most 128 MiB each.
 func TestPerfIndexSectionRuns(t *testing.T) {
 	const mib = 1 << 20
 	for _, size := range []int64{0, 12, 128 * mib, 270 * mib} {
@@ -213,7 +213,7 @@ func sectionTestObject(t *testing.T, original *remoteObject, cfg S3Config, start
 	return &obj
 }
 
-// Reopening Mimir history with 1 verified index-section sidecar makes 0 additional index GETs to look up the metric name.
+// spec: Reopening Mimir history with 1 verified index-section sidecar makes 0 additional index GETs to look up the metric name.
 func TestPerfIndexSectionsCache(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()

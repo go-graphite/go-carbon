@@ -21,7 +21,7 @@ import (
 	"go.uber.org/zap"
 )
 
-// Privately building the 256-metric shared-directory trie takes at most 5 heap allocations per metric.
+// spec: Privately building the 256-metric shared-directory trie takes at most 5 heap allocations per metric.
 func TestPerfBulkTrieBudget(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	listener.SetTrieIndex(true)
@@ -40,7 +40,7 @@ func TestPerfBulkTrieBudget(t *testing.T) {
 	}
 }
 
-// The initial Whisper walk inserts 1 file into the private trie and stages 0 paths.
+// spec: The initial Whisper walk inserts 1 file into the private trie and stages 0 paths.
 func TestPerfInlineScanInsert(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "metric.wsp"), nil, 0600); err != nil {
@@ -56,7 +56,7 @@ func TestPerfInlineScanInsert(t *testing.T) {
 	}
 }
 
-// The second private trie insertion under a shared 3-component directory resumes below that prefix.
+// spec: The second private trie insertion under a shared 3-component directory resumes below that prefix.
 func TestPerfBulkPrefixReuse(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
 	index.builder = &trieBulkBuilder{}
@@ -70,7 +70,7 @@ func TestPerfBulkPrefixReuse(t *testing.T) {
 	}
 }
 
-// Counting 1 file in the private startup trie takes 0 post-build node walks.
+// spec: Counting 1 file in the private startup trie takes 0 post-build node walks.
 func TestPerfBulkTrieStats(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	listener.SetTrieIndex(true)
@@ -83,7 +83,7 @@ func TestPerfBulkTrieStats(t *testing.T) {
 	}
 }
 
-// Two identical fresh native renders in one storage second use 1 cached result.
+// spec: Two identical fresh native renders in one storage second use 1 cached result.
 func TestPerfNativeReadReuse(t *testing.T) {
 	const now = nativeServingFixtureTime
 	root, _, metrics := nativeServingSeed.copy(t, now, "fixture.mixed.native")
@@ -109,7 +109,7 @@ func TestPerfNativeReadReuse(t *testing.T) {
 	}
 }
 
-// Two native finds against an empty classic trie reuse 1 expanded glob result.
+// spec: Two native finds against an empty classic trie reuse 1 expanded glob result.
 func TestPerfNativeFindReuse(t *testing.T) {
 	root, _, metrics := nativeServingSeed.copy(t, nativeServingFixtureTime, "fixture.mixed.native")
 	owner, reader, err := v2daemon.OpenServing(t.Context(), root)
@@ -133,7 +133,7 @@ func TestPerfNativeFindReuse(t *testing.T) {
 	}
 }
 
-// With real-time indexing enabled, 2 notifications for one metric occupy 1 pending slot.
+// spec: With real-time indexing enabled, 2 notifications for one metric occupy 1 pending slot.
 func TestPerfRealtimeQueue(t *testing.T) {
 	listener := NewCarbonserverListener(nil)
 	queue := listener.SetRealtimeIndex(1)
@@ -147,7 +147,7 @@ func TestPerfRealtimeQueue(t *testing.T) {
 	}
 }
 
-// A cache-resident admission or a throughput denial performs 0 directory lookups.
+// spec: A cache-resident admission or a throughput denial performs 0 directory lookups.
 func TestPerfQuotaEarlyReturn(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
 	if _, err := index.applyQuotas(time.Hour, &Quota{Pattern: "/", Throughput: 1, DroppingPolicy: QDPNew}); err != nil {
@@ -160,7 +160,7 @@ func TestPerfQuotaEarlyReturn(t *testing.T) {
 	}
 }
 
-// Unlimited throughput allows admission with 0 reads from the usage recorder.
+// spec: Unlimited throughput allows admission with 0 reads from the usage recorder.
 func TestPerfUnlimitedQuotaRead(t *testing.T) {
 	for _, limit := range []int64{0, math.MaxInt64} {
 		var quota throughputUsagePerNamespace
@@ -171,7 +171,7 @@ func TestPerfUnlimitedQuotaRead(t *testing.T) {
 	}
 }
 
-// A quota reloaded with throughput set to 0 removes its recorder and contributes 0 to throughput lookup depth.
+// spec: A quota reloaded with throughput set to 0 removes its recorder and contributes 0 to throughput lookup depth.
 func TestPerfDisabledThroughputTracking(t *testing.T) {
 	_, index := routeListener(t)
 	for _, limit := range []int64{1, 0} {
@@ -186,7 +186,7 @@ func TestPerfDisabledThroughputTracking(t *testing.T) {
 	}
 }
 
-// Points rejected by an enforced child quota add 0 points to its parent counter.
+// spec: Points rejected by an enforced child quota add 0 points to its parent counter.
 func TestPerfDroppedThroughput(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
 	if _, err := index.insert("/child/metric.wsp", 0, 0, 0, 0); err != nil {
@@ -206,7 +206,7 @@ func TestPerfDroppedThroughput(t *testing.T) {
 	}
 }
 
-// Rotating throughput usage publishes 1 new recorder without resetting the retired recorder in place.
+// spec: Rotating throughput usage publishes 1 new recorder without resetting the retired recorder in place.
 func TestPerfThroughputWindow(t *testing.T) {
 	quota := newThroughputUsagePerNamespace(0, &Quota{Throughput: 1}, &QuotaUsage{})
 	quota.increase(1, 0)
@@ -219,7 +219,7 @@ func TestPerfThroughputWindow(t *testing.T) {
 	}
 }
 
-// Unlimited throughput accounts for accepted points in their individual stripes without updating the shared usage counter.
+// spec: Unlimited throughput accounts for accepted points in their individual stripes without updating the shared usage counter.
 func TestPerfThroughputStripes(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
 	if _, err := index.applyQuotas(time.Hour, &Quota{Pattern: "/", Throughput: math.MaxInt64}); err != nil {
@@ -245,7 +245,7 @@ func TestPerfThroughputStripes(t *testing.T) {
 	}
 }
 
-// Walking a 24-directory path for quota accounting allocates at most one directory scratch buffer.
+// spec: Walking a 24-directory path for quota accounting allocates at most one directory scratch buffer.
 func TestPerfQuotaDirectoryScratch(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
 	prefix := strings.Repeat("nested/", 24)
@@ -263,14 +263,14 @@ func TestPerfQuotaDirectoryScratch(t *testing.T) {
 	}
 }
 
-// A derivative glob state occupies at most 64 bytes on 64-bit platforms without a per-byte transition table.
+// spec: A derivative glob state occupies at most 64 bytes on 64-bit platforms without a per-byte transition table.
 func TestPerfGlobStateCache(t *testing.T) {
 	if size := reflect.TypeFor[gdstate]().Size(); size > 64 {
 		t.Fatalf("glob state takes %d bytes, want at most 64", size)
 	}
 }
 
-// A compact trie node occupies at most 56 bytes on 64-bit platforms and shares its empty child header before insertion.
+// spec: A compact trie node occupies at most 56 bytes on 64-bit platforms and shares its empty child header before insertion.
 func TestPerfCompactTrieNode(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
 	first := index.makeNode([]byte("first"), emptyTrieNodes, 0)
@@ -280,7 +280,7 @@ func TestPerfCompactTrieNode(t *testing.T) {
 	}
 }
 
-// A trigram scan retains 0 per-file detail records when internal statistics are disabled.
+// spec: A trigram scan retains 0 per-file detail records when internal statistics are disabled.
 func TestPerfTrigramDetails(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "metric.wsp")
@@ -296,7 +296,7 @@ func TestPerfTrigramDetails(t *testing.T) {
 	}
 }
 
-// Starting with the trie disabled publishes 0 saved trie generations.
+// spec: Starting with the trie disabled publishes 0 saved trie generations.
 func TestPerfNoTrieNoWarmup(t *testing.T) {
 	cache, root, _ := snapshotFixture(t)
 	listener := unstartedOverlayListener(t, cache, root)
@@ -308,7 +308,7 @@ func TestPerfNoTrieNoWarmup(t *testing.T) {
 	}
 }
 
-// A saved index publishes 1 readable generation while the startup scan gate is still closed.
+// spec: A saved index publishes 1 readable generation while the startup scan gate is still closed.
 func TestPerfWarmSavedIndex(t *testing.T) {
 	listener := quotaRecoveryListener(t, false)
 	index := listener.CurrentFileIndex()
@@ -320,7 +320,7 @@ func TestPerfWarmSavedIndex(t *testing.T) {
 	}
 }
 
-// Opening a saved Whisper-root generation under the shared store needs 0 filesystem scans.
+// spec: Opening a saved Whisper-root generation under the shared store needs 0 filesystem scans.
 func TestPerfSavedWhisperRoot(t *testing.T) {
 	cache, root, entries := snapshotFixture(t)
 	listener := unstartedOverlayListener(t, cache, root)
@@ -341,7 +341,7 @@ func TestPerfSavedWhisperRoot(t *testing.T) {
 	}
 }
 
-// Adding a verified checkpoint-only name takes 0 mapped membership probes.
+// spec: Adding a verified checkpoint-only name takes 0 mapped membership probes.
 func TestPerfCheckpointOnlyLookup(t *testing.T) {
 	index := newTrie(".wsp", 0, nil)
 	index.snapshot = &indexSnapshot{}
@@ -350,7 +350,7 @@ func TestPerfCheckpointOnlyLookup(t *testing.T) {
 	}
 }
 
-// Enumerating 256 mapped metrics into a preallocated result makes at most 80 heap allocations.
+// spec: Enumerating 256 mapped metrics into a preallocated result makes at most 80 heap allocations.
 func TestPerfSnapshotListBudget(t *testing.T) {
 	names := make([]string, 256)
 	for index := range names {
@@ -369,7 +369,7 @@ func TestPerfSnapshotListBudget(t *testing.T) {
 	}
 }
 
-// Bootstrapping mapped rows from an ordered version 2 catalogue leaves the source unchanged and needs 0 Whisper walks.
+// spec: Bootstrapping mapped rows from an ordered version 2 catalogue leaves the source unchanged and needs 0 Whisper walks.
 func TestPerfSavedCataloguePasses(t *testing.T) {
 	cache, root, entries := snapshotFixture(t)
 	before, err := os.ReadFile(cache)
@@ -392,7 +392,7 @@ func TestPerfSavedCataloguePasses(t *testing.T) {
 	}
 }
 
-// Quota refresh for 64 unconfigured overlay namespaces retains 1 usage total and 1 read total.
+// spec: Quota refresh for 64 unconfigured overlay namespaces retains 1 usage total and 1 read total.
 func TestPerfOverlayQuotaTotals(t *testing.T) {
 	index, _ := snapshotTrieFixture(t)
 	for metric := range 64 {
@@ -407,7 +407,7 @@ func TestPerfOverlayQuotaTotals(t *testing.T) {
 	}
 }
 
-// Reading 1 warmed binary catalogue row can borrow the decoder's path buffer without a heap allocation.
+// spec: Reading 1 warmed binary catalogue row can borrow the decoder's path buffer without a heap allocation.
 func TestPerfBorrowedCataloguePath(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "catalogue")
 	writer, err := NewFileListCache(path, FLCVersion2, 'w')
@@ -445,7 +445,7 @@ func TestPerfBorrowedCataloguePath(t *testing.T) {
 	}
 }
 
-// One mapped metric supplies 1 row hash shared by different namespace selections.
+// spec: One mapped metric supplies 1 row hash shared by different namespace selections.
 func TestPerfNamespaceRowReuse(t *testing.T) {
 	snapshot := namespaceHashesSnapshot(t, []string{"prefix.parent.child.metric"})
 	rows, err := snapshot.namespaceHashes("prefix")
@@ -462,7 +462,7 @@ func TestPerfNamespaceRowReuse(t *testing.T) {
 	}
 }
 
-// A snapshot retains at most 2 assembled namespace lists per prefix.
+// spec: A snapshot retains at most 2 assembled namespace lists per prefix.
 func TestPerfNamespaceListBudget(t *testing.T) {
 	snapshot := namespaceHashesSnapshot(t, []string{"prefix.a.metric", "prefix.b.metric", "prefix.c.metric"})
 	rows, err := snapshot.namespaceHashes("prefix")
@@ -482,7 +482,7 @@ func TestPerfNamespaceListBudget(t *testing.T) {
 	}
 }
 
-// Compressing an overlay uses one gzip member for a small workload and splits a large workload across no more than one member per available compression worker.
+// spec: Compressing an overlay uses one gzip member for a small workload and splits a large workload across no more than one member per available compression worker.
 func TestPerfCompressedCatalogueMembers(t *testing.T) {
 	const workers = 2
 	for _, count := range []int{16_384, 131_072} {
@@ -516,7 +516,7 @@ func TestPerfCompressedCatalogueMembers(t *testing.T) {
 	}
 }
 
-// Checking 2 sibling overlay namespaces with a long shared parent makes at most 75% of the allocations of independent lookups.
+// spec: Checking 2 sibling overlay namespaces with a long shared parent makes at most 75% of the allocations of independent lookups.
 func TestPerfNamespaceLookupBudget(t *testing.T) {
 	parent := strings.Repeat("common.", 16) + "parent"
 	left, right := parent+".left", parent+".right"
@@ -537,7 +537,7 @@ func TestPerfNamespaceLookupBudget(t *testing.T) {
 	}
 }
 
-// Looking up a mapped admission and its directory prefixes makes 0 heap allocations with caller-provided directory scratch.
+// spec: Looking up a mapped admission and its directory prefixes makes 0 heap allocations with caller-provided directory scratch.
 func TestPerfSnapshotPrefixWalk(t *testing.T) {
 	index := newAdmissionTestTrie(t, []string{"common.deep.parent.existing"}, false, nil)
 	scratch := make([]*trieNode, 0, 32)

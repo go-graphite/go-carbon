@@ -29,7 +29,7 @@ func (s *archiveScanCounter) ScanMetricArchive(_ context.Context, scope v2part.S
 	return nil
 }
 
-// A nonempty native archive scan spanning 3 monthly partitions skips the 1 partition older than the requested start.
+// spec: A nonempty native archive scan spanning 3 monthly partitions skips the 1 partition older than the requested start.
 func TestPerfNativeArchivePartitionPruning(t *testing.T) {
 	month := func(month time.Month) int64 {
 		return time.Date(2026, month, 1, 0, 0, 0, 0, time.UTC).Unix()

@@ -18,7 +18,7 @@ import (
 //go:embed sync_cli.go
 var syncCLISource string
 
-// Without overrides, sync requests at most 64 streams, reports progress between once per minute and once every two minutes, and keeps READY work opt-in.
+// spec: Without overrides, sync requests at most 64 streams, reports progress between once per minute and once every two minutes, and keeps READY work opt-in.
 func TestPerfSyncCommandDefaults(t *testing.T) {
 	t.Parallel()
 	cfg := filepath.Join(t.TempDir(), "go-carbon.conf")
@@ -45,7 +45,7 @@ func TestPerfSyncCommandDefaults(t *testing.T) {
 	}
 }
 
-// Resuming with an implicit 2-stream verification budget still gives a donor 8 copy streams when it advertises 8 slots and the target advertises 16.
+// spec: Resuming with an implicit 2-stream verification budget still gives a donor 8 copy streams when it advertises 8 slots and the target advertises 16.
 func TestPerfResumeDonorCopyBudgets(t *testing.T) {
 	t.Parallel()
 	command, err := parseSyncCommand(syncCLIArgs(t, "--jwt-secret", "/test/secret"))

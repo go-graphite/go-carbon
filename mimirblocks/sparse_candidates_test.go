@@ -235,7 +235,7 @@ func TestSparseMatcherCandidates(t *testing.T) {
 	}
 }
 
-// Mimir uses the exact-postings intersection when 2 candidates fit the limit and falls back when the limit is 1.
+// spec: Mimir uses the exact-postings intersection when 2 candidates fit the limit and falls back when the limit is 1.
 func TestPerfBoundedCandidatePostings(t *testing.T) {
 	left := []storage.SeriesRef{1, 3, 5, 6, 9}
 	right := []storage.SeriesRef{2, 3, 4, 6, 8}

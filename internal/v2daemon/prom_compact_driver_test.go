@@ -118,7 +118,7 @@ func TestPrometheusManagedCompactPublicStartup(t *testing.T) {
 	}
 }
 
-// Restart after losing both compact closure receipts reads 0 retained mirror sample or index bodies when checksums match.
+// spec: Restart after losing both compact closure receipts reads 0 retained mirror sample or index bodies when checksums match.
 func TestPerfPrometheusManagedCompactClosureRestart(t *testing.T) {
 	source, mirror, fixture, public := compactDriverFixture(t)
 	closeAndAdvance := func(p *PrometheusStore) {
@@ -341,7 +341,7 @@ func TestPrometheusManagedCompactPublicDriver(t *testing.T) {
 	}
 }
 
-// An opt-in compact mirror copy puts sample objects in Glacier Instant Retrieval and writes 0 metadata objects into that tier.
+// spec: An opt-in compact mirror copy puts sample objects in Glacier Instant Retrieval and writes 0 metadata objects into that tier.
 func TestPerfPrometheusScheduledCompactCopyPreservesTier(t *testing.T) {
 	source, mirror, fixture, _ := compactDriverFixture(t)
 	fixture.CompactDataStorageClass = types.StorageClassGlacierIr

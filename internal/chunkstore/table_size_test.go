@@ -11,7 +11,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// By default, an exact chunk store with a 2–3 GiB memtable targets at most 192 SSTs per memtable of data at levels 0 and 1, with no target larger than one thirty-second of the memtable.
+// spec: Exact chunk stores with 2–3 GiB memtables default to targets of at most 192 SSTs per memtable at L0 and L1 and at most 1/32 of the memtable per SST.
 func TestPerfTableSizeDefaultsAndOverrides(t *testing.T) {
 	for _, size := range []uint64{2 << 30, 3 << 30} {
 		store, err := Open("store", Options{fs: vfs.NewMem(), ExactBlocks: true, MemTableSize: size})

@@ -228,7 +228,7 @@ func TestS3SealLookaheadStartsLaterPartsAndCancels(t *testing.T) {
 	}
 }
 
-// Prometheus S3 seal lookahead keeps prefetch within 128 ranges and 8 MiB.
+// spec: Prometheus S3 seal lookahead keeps prefetch within 128 ranges and 8 MiB.
 func TestPerfS3SealLookaheadBounds(t *testing.T) {
 	if s3LookaheadRanges != 128 || s3LookaheadBytes != 8<<20 {
 		t.Fatalf("seal lookahead allows %d ranges and %d bytes, want 128 ranges and 8 MiB", s3LookaheadRanges, s3LookaheadBytes)

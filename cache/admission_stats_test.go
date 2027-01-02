@@ -10,7 +10,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Between scrapes, 128 single-point appends to one shard publish at most 4 receipt updates, with at most 63 points not yet published.
+// spec: Between scrapes, 128 single-point appends to one shard publish at most 4 receipt updates, with at most 63 points not yet published.
 func TestPerfLiveReceiptPublication(t *testing.T) {
 	core := New()
 	defer core.Stop()

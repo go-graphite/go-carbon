@@ -9,7 +9,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Capture replay charges no extra name bytes for an active metric and covers the headers and name of a missing metric with at most 1 KiB of overhead beyond its name length.
+// spec: Capture replay charges no extra name bytes for active metrics and covers missing metrics' headers and names with at most 1 KiB beyond name length.
 func TestPerfCaptureReplayNamePrice(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -42,7 +42,7 @@ type perfDumpWriter func([]byte) (int, error)
 
 func (write perfDumpWriter) Write(data []byte) (int, error) { return write(data) }
 
-// Both cache dump formats allow 1 concurrent reader of the same shard while writing a record.
+// spec: Both cache dump formats allow 1 concurrent reader of the same shard while writing a record.
 func TestPerfDumpAllowsShardReader(t *testing.T) {
 	core := New()
 	t.Cleanup(core.Stop)
@@ -67,7 +67,7 @@ func TestPerfDumpAllowsShardReader(t *testing.T) {
 	}
 }
 
-// The binary cache dump makes 1 write per metric record for 8 three-point series.
+// spec: The binary cache dump makes 1 write per metric record for 8 three-point series.
 func TestPerfBinaryDumpWrites(t *testing.T) {
 	core := New()
 	t.Cleanup(core.Stop)

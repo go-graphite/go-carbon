@@ -7,7 +7,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Sealing a published scalar head reuses 1 immutable row payload without rebuilding it from the journal batch.
+// spec: Sealing a published scalar head reuses 1 immutable row payload without rebuilding it from the journal batch.
 func TestPerfPublishedFloatSealHeadReuse(t *testing.T) {
 	series := prom.WriteSeries{Name: string(prom.AppendValidatedName(nil, "one", "metric", nil)), Data: []points.Point{{Timestamp: 1, Value: 2}}}
 	batches := map[string][]prom.WriteSeries{"one": {series}}

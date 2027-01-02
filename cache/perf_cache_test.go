@@ -13,7 +13,7 @@ import (
 	"github.com/zeebo/xxh3"
 )
 
-// A two-name point batch admits its first point before acquiring any lock for the second name.
+// spec: A two-name point batch admits its first point before acquiring any lock for the second name.
 func TestPerfPointBatchNoLookupAhead(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -47,7 +47,7 @@ func TestPerfPointBatchNoLookupAhead(t *testing.T) {
 	}
 }
 
-// A resident plaintext name accepts 64 single-point appends with 0 heap allocations in warmed point storage.
+// spec: A resident plaintext name accepts 64 single-point appends with 0 heap allocations in warmed point storage.
 func TestPerfPlainPointWarmAppend(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -69,7 +69,7 @@ func TestPerfPlainPointWarmAppend(t *testing.T) {
 	}
 }
 
-// A realtime Bloom filter sized for 10,000 names admits at most 10 false positives across 10,000 distinct nonmembers in the filter fixture.
+// spec: A realtime Bloom filter sized for 10,000 names admits at most 10 false positives across 10,000 distinct nonmembers in the filter fixture.
 func TestPerfRealtimeBloomFalsePositiveBudget(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -93,7 +93,7 @@ func TestPerfRealtimeBloomFalsePositiveBudget(t *testing.T) {
 	}
 }
 
-// Eight known names preseeded in the realtime filter make 0 catalogue lookups and 0 index notifications on admission.
+// spec: Eight known names preseeded in the realtime filter make 0 catalogue lookups and 0 index notifications on admission.
 func TestPerfRealtimeAdmissionUsesSeededHash(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -113,7 +113,7 @@ func TestPerfRealtimeAdmissionUsesSeededHash(t *testing.T) {
 	}
 }
 
-// The write cache allocates no recent-name maps until cache scanning is enabled.
+// spec: The write cache allocates no recent-name maps until cache scanning is enabled.
 func TestPerfLazyRecentMetricShards(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -130,7 +130,7 @@ func TestPerfLazyRecentMetricShards(t *testing.T) {
 	}
 }
 
-// The cache preserves a configured limit of 8,589,934,609 points without truncation.
+// spec: The cache preserves a configured limit of 8,589,934,609 points without truncation.
 func TestPerfCachePointLimitWidth(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -141,7 +141,7 @@ func TestPerfCachePointLimitWidth(t *testing.T) {
 	}
 }
 
-// Read-mostly cache settings and the hot queue counters are separated by at least 128 bytes.
+// spec: Read-mostly cache settings and the hot queue counters are separated by at least 128 bytes.
 func TestPerfCacheSettingsSeparation(t *testing.T) {
 	var core Cache
 	settings := int(unsafe.Offsetof(core.settings))
@@ -152,7 +152,7 @@ func TestPerfCacheSettingsSeparation(t *testing.T) {
 	}
 }
 
-// Pending recovery can confirm metrics in other partitions while one partition is locked.
+// spec: Pending recovery can confirm metrics in other partitions while one partition is locked.
 func TestPerfRecoveryConfirmationPartitions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var pending pendingRecovery
@@ -199,7 +199,7 @@ func TestPerfRecoveryConfirmationPartitions(t *testing.T) {
 	})
 }
 
-// A second 1,024-metric writeout plan reuses 1 scratch array and retains 0 metric names in it.
+// spec: A second 1,024-metric writeout plan reuses 1 scratch array and retains 0 metric names in it.
 func TestPerfWriteoutScratchReuse(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -216,7 +216,7 @@ func TestPerfWriteoutScratchReuse(t *testing.T) {
 	requireCleanScratch(t, core)
 }
 
-// An empty writeout queue makes 0 additional builds in 99 milliseconds after its first build.
+// spec: An empty writeout queue makes 0 additional builds in 99 milliseconds after its first build.
 func TestPerfEmptyQueueDebounce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		core := New()
@@ -235,7 +235,7 @@ func TestPerfEmptyQueueDebounce(t *testing.T) {
 	})
 }
 
-// Reading cache point, metric and in-flight counts takes 0 locks on a shard held by a writer.
+// spec: Reading cache point, metric and in-flight counts takes 0 locks on a shard held by a writer.
 func TestPerfCacheMetricReadsAvoidShardLocks(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -261,7 +261,7 @@ func TestPerfCacheMetricReadsAvoidShardLocks(t *testing.T) {
 	}
 }
 
-// Appending 1 point through a resident stream identity needs no numeric slot hint when the direct item is bound.
+// spec: Appending 1 point through a resident stream identity needs no numeric slot hint when the direct item is bound.
 func TestPerfStreamPointUsesDirectHint(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -274,7 +274,7 @@ func TestPerfStreamPointUsesDirectHint(t *testing.T) {
 	}
 }
 
-// A 256-second window of writeout deadlines uses 1 counter page and 0 tree nodes.
+// spec: A 256-second window of writeout deadlines uses 1 counter page and 0 tree nodes.
 func TestPerfWriteoutDeadlineCounters(t *testing.T) {
 	var counts timeCounts
 	for second := range int64(256) {
@@ -291,8 +291,8 @@ func TestPerfWriteoutDeadlineCounters(t *testing.T) {
 	}
 }
 
-// With cache batching enabled, an empty-slot miss invalidates 4 deadline summaries without probing beyond that slot.
 // A sentinel beyond the empty slot distinguishes a bounded miss from a full-table search.
+// spec: With cache batching enabled, an empty-slot miss invalidates 4 deadline summaries without probing beyond that slot.
 func TestPerfDeadlineInvalidationStopsAtEmptySlot(t *testing.T) {
 	var items itemMap
 	items.slots = make([]itemSlot, 1024)
@@ -310,7 +310,7 @@ func TestPerfDeadlineInvalidationStopsAtEmptySlot(t *testing.T) {
 	}
 }
 
-// After 1 successful realtime notification, a popped and reinserted name generates 0 duplicate notifications in the filtered channel.
+// spec: After 1 successful realtime notification, a popped and reinserted name generates 0 duplicate notifications in the filtered channel.
 func TestPerfRealtimeFilterDeduplicatesAcrossPop(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -329,7 +329,7 @@ func TestPerfRealtimeFilterDeduplicatesAcrossPop(t *testing.T) {
 	}
 }
 
-// Popping 1 queued metric removes all its point-buffer bytes from published queued storage before confirmation.
+// spec: Popping 1 queued metric removes all its point-buffer bytes from published queued storage before confirmation.
 func TestPerfPointBytesExcludeInFlight(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -348,7 +348,7 @@ func TestPerfPointBytesExcludeInFlight(t *testing.T) {
 	core.Confirm(batch)
 }
 
-// An accepted point diverted to the text recovery log makes 1 sink write without acquiring its cache shard lock.
+// spec: An accepted point diverted to the text recovery log makes 1 sink write without acquiring its cache shard lock.
 func TestPerfTextDiversionBypassesShard(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -381,7 +381,7 @@ func TestPerfTextDiversionBypassesShard(t *testing.T) {
 	}
 }
 
-// A warmed 1,024-name writeout plan allocates at most 8 heap objects rather than one per candidate.
+// spec: A warmed 1,024-name writeout plan allocates at most 8 heap objects rather than one per candidate.
 func TestPerfWriteoutPlanAllocations(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -399,8 +399,8 @@ func TestPerfWriteoutPlanAllocations(t *testing.T) {
 	}
 }
 
-// A warm point reference appends 1 point without probing the item map by name.
 // Hiding the exact-match tag leaves the resident slot and its generation intact.
+// spec: A warm point reference appends 1 point without probing the item map by name.
 func TestPerfPointRefUsesResidentSlot(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -422,7 +422,7 @@ func TestPerfPointRefUsesResidentSlot(t *testing.T) {
 	}
 }
 
-// During startup capture, the first 3 of 4 dispatches choose available batches of at least 384 points over a thin batch.
+// spec: During startup capture, the first 3 of 4 dispatches choose available batches of at least 384 points over a thin batch.
 func TestPerfCapturePrefersRichBatches(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -447,7 +447,7 @@ func TestPerfCapturePrefersRichBatches(t *testing.T) {
 	}
 }
 
-// Reading a queued 64-point batch allocates at most 1 heap object for the decoded points and does not copy the encoded prefix.
+// spec: Reading a queued 64-point batch allocates at most 1 heap object for the decoded points and does not copy the encoded prefix.
 func TestPerfQueuedReadSharesEncodedSnapshot(t *testing.T) {
 	core := New()
 	defer core.Stop()
@@ -465,7 +465,7 @@ func TestPerfQueuedReadSharesEncodedSnapshot(t *testing.T) {
 	}
 }
 
-// Dispatching 4 ready names immediately after a writeout refresh makes 0 extra queue builds.
+// spec: Dispatching 4 ready names immediately after a writeout refresh makes 0 extra queue builds.
 func TestPerfReadyPlanDrainsWithoutRebuild(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		core := New()

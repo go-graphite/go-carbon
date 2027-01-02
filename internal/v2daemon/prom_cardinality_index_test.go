@@ -26,7 +26,7 @@ func (work *cardinalityWorkContext) Err() error {
 	return work.Context.Err()
 }
 
-// A warm live cardinality lookup for 3 of 12,003 series makes at most 32 cancellation checks instead of visiting the whole head.
+// spec: A warm live cardinality lookup for 3 of 12,003 series makes at most 32 cancellation checks instead of visiting the whole head.
 func TestPerfPromCardinalityPostingsSelectRefs(t *testing.T) {
 	const tenant = "postings"
 	now := time.Now().UnixMilli()

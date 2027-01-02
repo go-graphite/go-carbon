@@ -21,7 +21,7 @@ import (
 	"github.com/golang/snappy"
 )
 
-// By default, Buckyd accepts a declared transfer size of 128 MiB but rejects sizes above 160 MiB before reading the body.
+// spec: By default, Buckyd accepts a declared transfer size of 128 MiB but rejects sizes above 160 MiB before reading the body.
 func TestPerfBuckydTransferBodyLimit(t *testing.T) {
 	_, db := testService(t)
 	service, err := New(Config{TmpDir: t.TempDir()}, db)
@@ -45,7 +45,7 @@ func TestPerfBuckydTransferBodyLimit(t *testing.T) {
 	}
 }
 
-// An incomplete Buckyd HTTP request header occupies its connection for at most 10 seconds.
+// spec: An incomplete Buckyd HTTP request header occupies its connection for at most 10 seconds.
 func TestPerfBuckydReadHeaderTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client, peer := net.Pipe()

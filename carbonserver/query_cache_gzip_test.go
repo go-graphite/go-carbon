@@ -226,7 +226,7 @@ func TestQueryCacheGzipServesSameResponses(t *testing.T) {
 	}
 }
 
-// The 600-second compressible render fixture occupies less than 50% of its original payload size in the gzip query cache.
+// spec: The 600-second compressible render fixture occupies less than 50% of its original payload size in the gzip query cache.
 func TestPerfQueryCacheGzipStoresEncodedEntries(t *testing.T) {
 	t.Parallel()
 	listener, server := newQueryCacheTestServer(t, queryCacheTestMetrics, 600, renderSampleMixed)

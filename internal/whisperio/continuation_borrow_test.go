@@ -8,7 +8,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-// Repeated read-only access to a classic group uses 1 point lookup and reuses the decoded block.
+// spec: Repeated read-only access to a classic group uses 1 point lookup and reuses the decoded block.
 func TestPerfClassicGroupBorrowPreservesWriterIsolation(t *testing.T) {
 	for _, references := range []bool{false, true} {
 		t.Run(fmt.Sprintf("references=%v", references), func(t *testing.T) {

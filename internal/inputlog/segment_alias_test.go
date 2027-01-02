@@ -98,7 +98,7 @@ func assertSegmentPointBits(t *testing.T, name string, got, want []points.Point)
 	}
 }
 
-// The input log writes 200 records with independent tags in 1 frame.
+// spec: The input log writes 200 records with independent tags in 1 frame.
 func TestPerfSegmentIndependentTagsShareFrame(t *testing.T) {
 	f, err := os.CreateTemp(t.TempDir(), "segment")
 	if err != nil {

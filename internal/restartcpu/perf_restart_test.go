@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// The restart CPU allowance never drops below a configured 4-core floor, even when fresh history implies a smaller allowance.
+// spec: The restart CPU allowance never drops below a configured 4-core floor, even when fresh history implies a smaller allowance.
 func TestPerfRestartCPUConfiguredFloor(t *testing.T) {
 	host, err := os.Hostname()
 	if err != nil {
@@ -34,7 +34,7 @@ func TestPerfRestartCPUConfiguredFloor(t *testing.T) {
 	}
 }
 
-// Mandatory restart writeout under CPU debt can use its measured floor; optional warming gets 0 grants while debt remains.
+// spec: Mandatory restart writeout under CPU debt can use its measured floor; optional warming gets 0 grants while debt remains.
 func TestPerfRestartCPUWriteoutFloorUnderDebt(t *testing.T) {
 	used := 0.0
 	budget := NewWithCPU(1, func() float64 { return used })

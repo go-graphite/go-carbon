@@ -66,7 +66,7 @@ func TestSetMaxTransfersLive(t *testing.T) {
 	}
 }
 
-// Default Buckyd admission has room for at least 128 I/O-bound transfers and never offers fewer slots than available CPUs.
+// spec: Default Buckyd admission has room for at least 128 I/O-bound transfers and never offers fewer slots than available CPUs.
 func TestPerfMaxTransfersDefault(t *testing.T) {
 	for _, cpus := range []int{1, 8, 32, 64, 128, 192, 384} {
 		if got := maxTransfersFor(cpus); got < max(128, cpus) {

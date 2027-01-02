@@ -135,7 +135,7 @@ func TestRangeBatchDeclinesWithoutPartialRows(t *testing.T) {
 	}
 }
 
-// Evaluating 32 Prometheus sum ranges in one group takes at most 32 heap allocations.
+// spec: Evaluating 32 Prometheus sum ranges in one group takes at most 32 heap allocations.
 func TestPerfGroupedRangeAllocations(t *testing.T) {
 	req := SelectRequest{Start: 0, End: 32, Mode: SelectWindow, EvalStart: 1, EvalEnd: 32,
 		Range: 1, Step: 1, Func: "sum_over_time", Aggregate: AggregateRequest{Op: AggregateSum, Start: 1, End: 32, Step: 1}}

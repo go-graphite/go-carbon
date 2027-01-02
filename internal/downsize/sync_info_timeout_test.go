@@ -13,7 +13,7 @@ import (
 	protov3 "github.com/go-graphite/protocol/carbonapi_v3_pb"
 )
 
-// After 2 legacy request-body timeout responses for 3 metadata names, the retry completes in 5 requests.
+// spec: After 2 legacy request-body timeout responses for 3 metadata names, the retry completes in 5 requests.
 func TestPerfLegacyInfoBodyTimeout(t *testing.T) {
 	t.Parallel()
 	b := newSyncLiveBackend(syncLiveOptions{carbonPort: 8080})

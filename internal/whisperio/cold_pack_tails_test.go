@@ -362,7 +362,7 @@ func TestColdPackTailsProtectBufferedHead(t *testing.T) {
 	}
 }
 
-// An opt-in cold-pack sweep seals 1 stopped 64-point native tail and rewrites 0 blocks on the next sweep.
+// spec: An opt-in cold-pack sweep seals 1 stopped 64-point native tail and rewrites 0 blocks on the next sweep.
 func TestPerfColdPackTailOnce(t *testing.T) {
 	now := time.Unix(1793700000, 0)
 	ctx := context.Background()

@@ -9,7 +9,7 @@ import (
 	store "github.com/go-graphite/go-carbon/internal/chunkstore"
 )
 
-// Stopping background maintenance leaves 1 explicit cold-pack operation available before close.
+// spec: Stopping background maintenance leaves 1 explicit cold-pack operation available before close.
 func TestPerfStopBackgroundThenRunColdPack(t *testing.T) {
 	db, err := openMemoryTestStore(t, filepath.Join(t.TempDir(), "store"), coldOptions(&ContinuationCodec{}))
 	if err != nil {

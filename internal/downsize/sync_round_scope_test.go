@@ -35,7 +35,7 @@ func readRoundRows(t *testing.T, state string, round int) []syncRow {
 	return out
 }
 
-// The second finish-first verification pass checks just the 1 name selected for repair.
+// spec: The second finish-first verification pass checks just the 1 name selected for repair.
 func TestPerfSyncRepairScope(t *testing.T) {
 	t.Parallel()
 	f, o := frontierFixture(t)

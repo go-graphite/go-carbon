@@ -6,7 +6,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Resolving a resident recovery name from borrowed bytes makes 0 heap allocations.
+// spec: Resolving a resident recovery name from borrowed bytes makes 0 heap allocations.
 func TestPerfRecoveryMetricNameOwnsBorrowedBytes(t *testing.T) {
 	c := New()
 	raw := []byte("recovery.owned.name")

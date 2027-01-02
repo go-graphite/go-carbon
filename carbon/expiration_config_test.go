@@ -45,7 +45,7 @@ store-expiration-max-compaction-debt = 10000000
 	}
 }
 
-// Opt-in shared-store expiration schedules at most one sweep per hour, scans at most 100,000 names per second, and budgets at most 100 deletes per second across its workers.
+// spec: Opt-in shared-store expiration schedules at most one sweep per hour, scans at most 100,000 names per second, and budgets at most 100 deletes per second across its workers.
 func TestPerfStoreExpirationConfigDefaults(t *testing.T) {
 	withPerfConfigs(t, func(t *testing.T, cfg *Config) {
 		settings := cfg.Whisper

@@ -9,7 +9,7 @@ import (
 	whisper "github.com/go-graphite/go-whisper"
 )
 
-// The buffered classic snapshot reader probes each physical point group 1 time across adjacent reads within that group.
+// spec: The buffered classic snapshot reader probes each physical point group 1 time across adjacent reads within that group.
 func TestPerfSnapshotReusesDecodedGroup(t *testing.T) {
 	file, want := snapshotGroupFixture(t, false, false, false)
 	view := &snapshotProbeKV{ContinuationIO: file.fs.kv, gets: map[string]int{}, probes: map[string]int{}}
@@ -30,7 +30,7 @@ func TestPerfSnapshotReusesDecodedGroup(t *testing.T) {
 	}
 }
 
-// A dense classic snapshot of 1,024 slots allocates fewer objects than the byte reader across its 8 point groups.
+// spec: A dense classic snapshot of 1,024 slots allocates fewer objects than the byte reader across its 8 point groups.
 func TestPerfClassicSnapshotAllocations(t *testing.T) {
 	kv, want, clock := perfClassicImage(t)
 	measure := func(codec *ContinuationCodec) float64 {
@@ -46,7 +46,7 @@ func TestPerfClassicSnapshotAllocations(t *testing.T) {
 	}
 }
 
-// A released snapshot lease retains at most 16 MiB of point buffers across its archives.
+// spec: A released snapshot lease retains at most 16 MiB of point buffers across its archives.
 func TestPerfSnapshotLeaseResidency(t *testing.T) {
 	const limit = 1 << 20
 	scratch := &snapshotScratch{archives: [][]store.Point{make([]store.Point, limit/2), make([]store.Point, limit/2+1)}}
@@ -56,7 +56,7 @@ func TestPerfSnapshotLeaseResidency(t *testing.T) {
 	}
 }
 
-// A 256-slot classic fetch allocates fewer objects than reconstructing 3,072 bytes of slot data.
+// spec: A 256-slot classic fetch allocates fewer objects than reconstructing 3,072 bytes of slot data.
 func TestPerfClassicFetchAllocations(t *testing.T) {
 	kv, snapshot, clock := perfClassicImage(t)
 	ctx := t.Context()
@@ -102,7 +102,7 @@ func TestPerfClassicFetchAllocations(t *testing.T) {
 	}
 }
 
-// The 50,400-slot classic re-anchor fixture with 30,000 live points writes at most 4 point groups.
+// spec: The 50,400-slot classic re-anchor fixture with 30,000 live points writes at most 4 point groups.
 func TestPerfClassicReanchorMovedGroups(t *testing.T) {
 	retention := store.Retention{Step: 60, Count: 50400}
 	kv, _ := placedClassicImage(t, []store.Retention{retention}, []map[int]store.Point{prodShapedClassicSlots(retention, 20000, 30000)})
@@ -134,7 +134,7 @@ func (view *perfMutationReads) MutationWindows() []store.MutationRange {
 	return []store.MutationRange{{From: 1_700_000_000 - 1024, Until: 1_700_000_000}}
 }
 
-// A classic mutation proof for a single correction in a dense 1,024-slot archive reads fewer than 8 point groups.
+// spec: A classic mutation proof for a single correction in a dense 1,024-slot archive reads fewer than 8 point groups.
 func TestPerfClassicMutationTouchedGroups(t *testing.T) {
 	kv, snapshot, clock := perfClassicImage(t)
 	baseline := &windowCountingIO{mapContinuationIO: kv}

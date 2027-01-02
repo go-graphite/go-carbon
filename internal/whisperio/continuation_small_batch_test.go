@@ -40,7 +40,7 @@ func smallBatchClassicSeed(t testing.TB, method store.AggregationMethod, xff flo
 	return m, kv, base
 }
 
-// Continuation updates of 34 or 54 regular points use at most 8 store writes in the small-batch fixture.
+// spec: Continuation updates of 34 or 54 regular points use at most 8 store writes in the small-batch fixture.
 func TestPerfContinuationSmallBatchCoalescing(t *testing.T) {
 	for _, method := range []store.AggregationMethod{store.Average, store.Sum, store.Min, store.Max, store.Last, store.First} {
 		for _, xff := range []float32{0, .5, 1} {

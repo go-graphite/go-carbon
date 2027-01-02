@@ -109,7 +109,7 @@ func appendTailSeed(t testing.TB, previous int, buckets bool) *appendTailKV {
 	return k
 }
 
-// Appending to a partial continuation group saves 1 store read compared with the legacy path.
+// spec: Appending to a partial continuation group saves 1 store read compared with the legacy path.
 func TestPerfContinuationAppendTailMatchesLegacy(t *testing.T) {
 	t.Parallel()
 	testContinuationAppendTailMatchesLegacy(t, false)

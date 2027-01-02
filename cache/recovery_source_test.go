@@ -6,7 +6,7 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
-// Two recovered points from the same stream reuse 1 queued source hint for the earliest record until writeout.
+// spec: Two recovered points from the same stream reuse 1 queued source hint for the earliest record until writeout.
 func TestPerfRecoverySourceTracksMergedAndInFlightBatches(t *testing.T) {
 	c := New()
 	var stream RecoveryStream

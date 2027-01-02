@@ -149,7 +149,7 @@ func TestSyncLiveCopyForbiddenProbe(t *testing.T) {
 	}
 }
 
-// A truncated 10000-name catalog page retries at the same cursor with a 5000-name cap and reuses that cap.
+// spec: A truncated 10000-name catalog page retries at the same cursor with a 5000-name cap and reuses that cap.
 func TestPerfSyncTruncatedCatalogPage(t *testing.T) {
 	t.Parallel()
 	var limits []string
@@ -176,7 +176,7 @@ func TestPerfSyncTruncatedCatalogPage(t *testing.T) {
 	}
 }
 
-// Both the sync copy probe and fill inherit a 16 MiB byte budget and an 80-second idle timeout.
+// spec: Both the sync copy probe and fill inherit a 16 MiB byte budget and an 80-second idle timeout.
 func TestPerfSyncCopyTransferControls(t *testing.T) {
 	t.Parallel()
 	b := newSyncLiveBackend(syncLiveOptions{copyBytes: 16 << 20, copyIdle: 80 * time.Second})
@@ -283,7 +283,7 @@ func TestSyncIOTimings(t *testing.T) {
 	}
 }
 
-// Failed 7-name metadata requests halve to 3 then 1 and keep the learned limit on the affected store only.
+// spec: Failed 7-name metadata requests halve to 3 then 1 and keep the learned limit on the affected store only.
 func TestPerfSyncInfoAdaptiveBatch(t *testing.T) {
 	t.Parallel()
 	for _, failure := range []error{io.EOF, io.ErrUnexpectedEOF, context.DeadlineExceeded} {

@@ -38,7 +38,7 @@ func TestWriteLimitsReload(t *testing.T) {
 	}
 }
 
-// A tenant write bucket with a 3-item burst rejects 4 items and admits 3 without waiting.
+// spec: A tenant write bucket with a 3-item burst rejects 4 items and admits 3 without waiting.
 func TestPerfTenantWriteBucketBurst(t *testing.T) {
 	now := time.Unix(100, 0)
 	var bucket WriteBucket

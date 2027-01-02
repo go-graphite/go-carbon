@@ -49,13 +49,13 @@ func (backend *perfWindowReads) Fetch(ctx context.Context, host string, names []
 	return backend.fakeSync.Fetch(ctx, host, names, from, until)
 }
 
-// Window verification starts 3 digest reads together for 2 donors and 1 target.
+// spec: Window verification starts 3 digest reads together for 2 donors and 1 target.
 func TestPerfWindowDigestFanout(t *testing.T) {
 	t.Parallel()
 	checkPerfWindowReadFanout(t, true)
 }
 
-// Window verification without digest support starts 3 point reads together for 2 donors and 1 target.
+// spec: Window verification without digest support starts 3 point reads together for 2 donors and 1 target.
 func TestPerfWindowPointFanout(t *testing.T) {
 	t.Parallel()
 	checkPerfWindowReadFanout(t, false)
@@ -92,7 +92,7 @@ func checkPerfWindowReadFanout(t *testing.T, digest bool) {
 	})
 }
 
-// An export cut after 3 of 4 records revalidates the complete prefix together, using 3 requests in all.
+// spec: An export cut after 3 of 4 records revalidates the complete prefix together, using 3 requests in all.
 func TestPerfTruncatedWindowRevalidatesPrefix(t *testing.T) {
 	t.Parallel()
 	const donor = "http://donor"
@@ -150,7 +150,7 @@ func TestPerfTruncatedWindowRevalidatesPrefix(t *testing.T) {
 	}
 }
 
-// A copy producer reports 2 oversized names locally and queues 0 of them for transfer.
+// spec: A copy producer reports 2 oversized names locally and queues 0 of them for transfer.
 func TestPerfOversizedLegacyNamesStayLocal(t *testing.T) {
 	t.Parallel()
 	journal, err := openCopyJournal(filepath.Join(t.TempDir(), "copy"), "test")
@@ -184,7 +184,7 @@ func TestPerfOversizedLegacyNamesStayLocal(t *testing.T) {
 	}
 }
 
-// Window batches on the same donor reuse one validated pin across five minutes and retire the old pin before using it beyond fifteen minutes.
+// spec: Window batches on the same donor reuse one validated pin across five minutes and retire the old pin before using it beyond fifteen minutes.
 func TestPerfWindowPinReuse(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -229,7 +229,7 @@ func TestPerfWindowPinReuse(t *testing.T) {
 	})
 }
 
-// With 1 donor export slot, 0 queued window selections reach the donor.
+// spec: With 1 donor export slot, 0 queued window selections reach the donor.
 func TestPerfNativeWindowSelectionQueue(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -271,7 +271,7 @@ func TestPerfNativeWindowSelectionQueue(t *testing.T) {
 	})
 }
 
-// A donor advertising 24 export slots gets at most 15 concurrent window selections, leaving 1 usable slot for pulls.
+// spec: A donor advertising 24 export slots gets at most 15 concurrent window selections, leaving 1 usable slot for pulls.
 func TestPerfNativeWindowSelectionCapacity(t *testing.T) {
 	t.Parallel()
 	const donor = "http://donor"

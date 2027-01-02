@@ -26,7 +26,7 @@ func TestExactBlockCacheShardsAvoidSmallBudgetCliff(t *testing.T) {
 	}
 }
 
-// An 89 GiB chunk block cache leaves room for a 158 MiB ingest index in each shard at 16–256 execution threads.
+// spec: An 89 GiB chunk block cache leaves room for a 158 MiB ingest index in each shard at 16–256 execution threads.
 func TestPerfLargeBlockCacheShardFitsIngestIndex(t *testing.T) {
 	// A 90 GiB combined cache leaves 89 GiB in the primary cache. The old
 	// 768-way split at 192 CPUs rejected a 158 MiB index on every lookup.

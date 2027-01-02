@@ -28,7 +28,7 @@ func testJournalCollector(t *testing.T, window time.Duration, budget int) *Prome
 	}
 }
 
-// The journal collector batches a burst of 21 requests arriving 10 ms apart into one ordered commit group within half a second.
+// spec: The journal collector batches a burst of 21 requests arriving 10 ms apart into one ordered commit group within half a second.
 func TestPerfPrometheusJournalGroupWindow(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const window = 400 * time.Millisecond

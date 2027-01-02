@@ -17,9 +17,9 @@ func (kv *snapshotProbeIO) Probe(key []byte) ([]byte, error) {
 	return kv.mapContinuationIO.Get(key)
 }
 
-// Each of 5 classic snapshot fetch windows uses at least 1 shared point-group probe.
 // Compare the real classic fetch and digest drivers through the optional Probe
 // interface against the former Get-only IO, including wrap and missing slots.
+// spec: Each of 5 classic snapshot fetch windows uses at least 1 shared point-group probe.
 func TestPerfClassicSnapshotProbesBitExact(t *testing.T) {
 	kv, m, clock := classicFetchFixture(t)
 	probed := &snapshotProbeIO{mapContinuationIO: kv}

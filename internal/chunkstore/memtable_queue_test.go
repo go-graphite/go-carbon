@@ -6,9 +6,9 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// By default, the exact chunk store caps unflushed memtable capacity at 8 GiB to bound the amount of WAL data replayed on restart.
 // Every queued memtable is replayed from the WAL before a restarted store
 // serves, so large memtables get a shallower queue.
+// spec: By default, the exact chunk store caps unflushed memtable capacity at 8 GiB to bound the amount of WAL data replayed on restart.
 func TestPerfMemTableQueueIsBoundedByBytes(t *testing.T) {
 	t.Parallel()
 	const budget = 8 << 30

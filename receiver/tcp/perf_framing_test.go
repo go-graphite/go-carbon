@@ -25,7 +25,7 @@ func (conn *perfStreamSwitchConn) Read(buffer []byte) (int, error) {
 	return conn.Reader.Read(buffer)
 }
 
-// On one open stream, the first 1 point after the capture fence uses the dictionary sink and makes 0 fallback calls.
+// spec: On one open stream, the first 1 point after the capture fence uses the dictionary sink and makes 0 fallback calls.
 func TestPerfStreamSinkAdoptionAfterFence(t *testing.T) {
 	encoder, err := codec.NewEncoder(codec.Options{})
 	if err != nil {
@@ -91,7 +91,7 @@ func (capture *perfCaptureSubmitter) SubmitCapture(_ []byte, _ int, done chan er
 	done <- nil
 }
 
-// Two consecutive flushes of 1 capture partition reuse the same acknowledgement channel.
+// spec: Two consecutive flushes of 1 capture partition reuse the same acknowledgement channel.
 func TestPerfCaptureAcknowledgementReuse(t *testing.T) {
 	capture := &perfCaptureSubmitter{}
 	buffer := captureBuffer{shards: []captureBuffer{{out: capture}}}
@@ -106,7 +106,7 @@ func TestPerfCaptureAcknowledgementReuse(t *testing.T) {
 	}
 }
 
-// A framed TCP message declaring more than 64 MiB is rejected before the receiver reads its body.
+// spec: A framed TCP message declaring more than 64 MiB is rejected before the receiver reads its body.
 func TestPerfFramedMessageBound(t *testing.T) {
 	const budget = 64 << 20
 	options := NewFramingOptions()
@@ -131,7 +131,7 @@ func TestPerfFramedMessageBound(t *testing.T) {
 	}
 }
 
-// TCP stream intake budgets at most 8 MiB of payload and 64 MiB of dictionary per connection, and stops admitting dictionaries at 3 GiB in aggregate.
+// spec: TCP stream intake budgets at most 8 MiB of payload and 64 MiB of dictionary per connection, and stops admitting dictionaries at 3 GiB in aggregate.
 func TestPerfStreamReceiverLimits(t *testing.T) {
 	options := NewOptions()
 	receiver := &TCP{}
@@ -163,7 +163,7 @@ func TestPerfStreamReceiverLimits(t *testing.T) {
 	}
 }
 
-// A 130-row stream run for 1 name reaches the cache in 3 calls with at most 64 points per call.
+// spec: A 130-row stream run for 1 name reaches the cache in 3 calls with at most 64 points per call.
 func TestPerfStreamRunBatchesCacheCalls(t *testing.T) {
 	encoder, err := codec.NewEncoder(codec.Options{MaxRows: 130})
 	if err != nil {

@@ -13,7 +13,7 @@ import (
 	"github.com/cockroachdb/pebble/vfs"
 )
 
-// Automatic native export admission keeps at least one stream available, with a total scratch planning charge of at most 272 GiB and at most one stream per eight execution threads on larger hosts.
+// spec: Automatic native export admission allows at least one stream, charges at most 272 GiB total scratch, and caps concurrency at one stream per eight execution threads on larger hosts.
 func TestPerfAutomaticNativeExportConcurrency(t *testing.T) {
 	const scratchBudget = 272 << 30
 	previous := runtime.GOMAXPROCS(0)

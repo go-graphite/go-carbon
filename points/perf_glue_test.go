@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Plaintext gluing emits 2 chunks for 4 equal lines when each chunk has room for 2 lines.
+// spec: Plaintext gluing emits 2 chunks for 4 equal lines when each chunk has room for 2 lines.
 func TestPerfGlueChunkSize(t *testing.T) {
 	const line = "metric 1 1\n"
 	input := make(chan *Points, 4)

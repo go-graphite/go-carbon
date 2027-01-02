@@ -47,7 +47,7 @@ func perfSelectorPosition(body ast.Node, name string) token.Pos {
 	return first
 }
 
-// Checking the 3 replay cancellation channels never enters a select that locks multiple channels.
+// spec: Checking the 3 replay cancellation channels never enters a select that locks multiple channels.
 func TestPerfCaptureCancellationLockFanout(t *testing.T) {
 	function := perfFunction(t, "startup_spool.go", "waitCaptureUntil")
 	selects := 0
@@ -75,7 +75,7 @@ func TestPerfCaptureCancellationLockFanout(t *testing.T) {
 	}
 }
 
-// With 1 unfinished input tail, background checkpoint recovery stays gated until intake opens and the tail is ready.
+// spec: With 1 unfinished input tail, background checkpoint recovery stays gated until intake opens and the tail is ready.
 func TestPerfCaptureTailGatesCheckpointRecovery(t *testing.T) {
 	function := perfFunction(t, "pending_restore.go", "restoreWithPendingReads")
 	checked := false
@@ -126,7 +126,7 @@ func TestPerfCaptureTailGatesCheckpointRecovery(t *testing.T) {
 	}
 }
 
-// The saved read index warmup is queued before the 1 ordered dump restore call.
+// spec: The saved read index warmup is queued before the 1 ordered dump restore call.
 func TestPerfIndexWarmupOverlapsDump(t *testing.T) {
 	function := perfFunction(t, "app.go", "restoreBeforeReceivers")
 	warm, restore := perfSelectorPosition(function.Body, "WarmupIndex"), perfSelectorPosition(function.Body, "Restore")
@@ -135,7 +135,7 @@ func TestPerfIndexWarmupOverlapsDump(t *testing.T) {
 	}
 }
 
-// Pending recovery queues saved catalog warmup before the 1 wait for checkpoint verification.
+// spec: Pending recovery queues saved catalog warmup before the 1 wait for checkpoint verification.
 func TestPerfPendingCatalogWarmupOverlapsCheckpoint(t *testing.T) {
 	function := perfFunction(t, "pending_restore.go", "restoreWithPendingReads")
 	warm := perfSelectorPosition(function.Body, "WarmupIndexWithPending")
@@ -145,7 +145,7 @@ func TestPerfPendingCatalogWarmupOverlapsCheckpoint(t *testing.T) {
 	}
 }
 
-// With 1 orphaned capture epoch, startup opens its capture receiver before opening storage, even without a handoff claim.
+// spec: With 1 orphaned capture epoch, startup opens its capture receiver before opening storage, even without a handoff claim.
 func TestPerfOrphanCaptureBeforeStorage(t *testing.T) {
 	start := perfFunction(t, "app.go", "StartContext")
 	captureAt, storageAt := perfSelectorPosition(start.Body, "startStartupInput"), perfSelectorPosition(start.Body, "startStorage")
@@ -177,7 +177,7 @@ func TestPerfOrphanCaptureBeforeStorage(t *testing.T) {
 	}
 }
 
-// The shutdown WAL keeps intake open until the 1 cache dump sync completes.
+// spec: The shutdown WAL keeps intake open until the 1 cache dump sync completes.
 func TestPerfShutdownIntakeWaitsForDumpSync(t *testing.T) {
 	function := perfFunction(t, "grace.go", "DumpStop")
 	var waitAt token.Pos
@@ -195,7 +195,7 @@ func TestPerfShutdownIntakeWaitsForDumpSync(t *testing.T) {
 	}
 }
 
-// After 1 saved metric loads into cache, native copy need not wait for that metric to persist.
+// spec: After 1 saved metric loads into cache, native copy need not wait for that metric to persist.
 func TestPerfNativeCopyWaitsForLoadingOnly(t *testing.T) {
 	function := perfFunction(t, "pending_restore.go", "restoreWithPendingReads")
 	loaded := token.NoPos
@@ -218,14 +218,14 @@ func TestPerfNativeCopyWaitsForLoadingOnly(t *testing.T) {
 	}
 }
 
-// Capture capacity conversion saturates at 9,223,372,036,854,775,807 bytes rather than wrapping to a negative budget.
+// spec: Capture capacity conversion saturates at 9,223,372,036,854,775,807 bytes rather than wrapping to a negative budget.
 func TestPerfStartupCapacityConversion(t *testing.T) {
 	if got := startupCapacityBytes(math.MaxUint64); got != math.MaxInt64 {
 		t.Fatalf("startup capacity wraps or loses headroom: %d", got)
 	}
 }
 
-// Startup capture leaves at least two thirds of available memory outside recovery and per-shard buffers, at least three quarters of free disk outside its spool, and bounds append and replay fanout to 64 partitions.
+// spec: Startup capture leaves at least 2/3 of available memory outside recovery and per-shard buffers and 3/4 of free disk outside its spool, limiting append and replay fanout to 64 partitions.
 func TestPerfStartupCaptureCapacity(t *testing.T) {
 	for _, host := range []struct {
 		threads      int
@@ -242,7 +242,7 @@ func TestPerfStartupCaptureCapacity(t *testing.T) {
 	}
 }
 
-// A nonpositive capture convergence margin imposes 0 time limits on continued intake.
+// spec: A nonpositive capture convergence margin imposes 0 time limits on continued intake.
 func TestPerfCaptureDoesNotTimeOutUnderBacklog(t *testing.T) {
 	for _, margin := range []int64{-1, 0} {
 		if limit := captureTimeLimit(1<<20, margin); limit >= 0 {
@@ -251,7 +251,7 @@ func TestPerfCaptureDoesNotTimeOutUnderBacklog(t *testing.T) {
 	}
 }
 
-// The direct capture fence waits at most 251 milliseconds for an unapplied reader frontier.
+// spec: The direct capture fence waits at most 251 milliseconds for an unapplied reader frontier.
 func TestPerfCaptureFenceWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		shard := &startupShard{requests: make(chan startupAppend)}
@@ -273,7 +273,7 @@ func TestPerfCaptureFenceWait(t *testing.T) {
 	})
 }
 
-// An eligible capture must remain caught up for at least 5 seconds before switching to direct journalled input.
+// spec: An eligible capture must remain caught up for at least 5 seconds before switching to direct journalled input.
 func TestPerfCaptureDirectDelay(t *testing.T) {
 	owner := &startupInput{releaseLog: func() error { return nil }}
 	owner.historyReady.Store(true)
@@ -359,13 +359,13 @@ func checkPerfCaptureReplay(t *testing.T, frames, wantCalls int, batched bool) {
 	}
 }
 
-// A 33-frame capture fixture with one repeated metric uses 2 admission checks, 2 cache calls and 2 cursor advances.
+// spec: A 33-frame capture fixture with one repeated metric uses 2 admission checks, 2 cache calls and 2 cursor advances.
 func TestPerfCaptureReplayBatchCalls(t *testing.T) { checkPerfCaptureReplay(t, 33, 2, true) }
 
-// With batch recovery disabled, 3 capture frames advance 3 physical cursors even for one repeated metric.
+// spec: With batch recovery disabled, 3 capture frames advance 3 physical cursors even for one repeated metric.
 func TestPerfCaptureReplayLegacyCursors(t *testing.T) { checkPerfCaptureReplay(t, 3, 3, false) }
 
-// Preparing 8 capture records for one ordinary metric resolves its recovery identity once and performs 0 separate name-price lookups.
+// spec: Preparing 8 capture records for one ordinary metric resolves its recovery identity once and performs 0 separate name-price lookups.
 func TestPerfCaptureReplayResolvesOnce(t *testing.T) {
 	admission := &perfCaptureResolver{core: cache.New()}
 	sink := &startupSink{admission: admission}
@@ -382,7 +382,7 @@ func TestPerfCaptureReplayResolvesOnce(t *testing.T) {
 	}
 }
 
-// Capture append combines 8 records for one ordinary metric into 1 journal frame and 1 replay group.
+// spec: Capture append combines 8 records for one ordinary metric into 1 journal frame and 1 replay group.
 func TestPerfCaptureAppendCoalescesRecords(t *testing.T) {
 	owner, err := openStartupInputWithPolicy(filepath.Join(t.TempDir(), "capture"), startupCapturePolicy{
 		shards: 1, writeBuffer: 2 << 20, segmentBytes: 16 << 20,
@@ -415,7 +415,7 @@ func TestPerfCaptureAppendCoalescesRecords(t *testing.T) {
 	}
 }
 
-// With 2 journal points and a cache limit of 1, startup performs 0 synchronous journal replays during capture.
+// spec: With 2 journal points and a cache limit of 1, startup performs 0 synchronous journal replays during capture.
 func TestPerfJournalCaptureDefersReplay(t *testing.T) {
 	settings := NewConfig()
 	settings.InputLog.Enabled = true
@@ -457,7 +457,7 @@ func TestPerfJournalCaptureDefersReplay(t *testing.T) {
 	}
 }
 
-// Replaying 2 tail metrics on 2 partitions allows either partition to progress while the other is blocked.
+// spec: Replaying 2 tail metrics on 2 partitions allows either partition to progress while the other is blocked.
 func TestPerfReplayTailIndependentPartitions(t *testing.T) {
 	first, second := "first", "second"
 	for xxh3.HashString(first)%2 == xxh3.HashString(second)%2 {
