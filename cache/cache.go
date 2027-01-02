@@ -1083,7 +1083,7 @@ func (c *Cache) addedLocked(shard *Shard, s *cacheSettings, values *item, count 
 			values.indexGeneration = 1
 		}
 	} else if filter := c.newMetricCf.Load(); c.newMetricsChan != nil && filter != nil && values.indexGeneration != filter.generation {
-		hash := helper.HashString(values.Metric)
+		hash := values.hash
 		if filter.Has(hash) {
 			values.indexGeneration = filter.generation
 		} else if (c.metricExists != nil && c.metricExists(values.Metric)) || sendMetricToNewMetricChan(c, values.Metric) {
@@ -1129,11 +1129,10 @@ func (c *Cache) Pop(key string) (p *points.Points, exists bool) {
 	hash := xxh3.HashString(key)
 	shard := c.data[hash&(shardCount-1)]
 	shard.mu.Lock()
-	values := shard.items.getHashed(hash, key)
+	values := shard.items.popHashed(hash, key)
 	exists = values != nil
 	if exists {
 		shard.writeout.add(values, -1)
-		shard.items.removeHashed(hash, key)
 		values.firstArrival = time.Time{}
 		shard.log.untrackItem(values)
 		if values.pending != nil {
@@ -1165,11 +1164,10 @@ func (c *Cache) PopNotConfirmed(key string) (p *points.Points, exists bool) {
 	hash := xxh3.HashString(key)
 	shard := c.data[hash&(shardCount-1)]
 	shard.mu.Lock()
-	values := shard.items.getHashed(hash, key)
+	values := shard.items.popHashed(hash, key)
 	exists = values != nil
 	if exists {
 		shard.writeout.add(values, -1)
-		shard.items.removeHashed(hash, key)
 		shard.notePopped(len(values.compact.buf))
 		s := c.settings.Load().(*cacheSettings)
 		shard.noteWritten(values, s)

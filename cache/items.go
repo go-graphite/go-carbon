@@ -293,35 +293,25 @@ func (m *itemMap) rehashStep() {
 
 func (m *itemMap) remove(name string) { m.removeHashed(xxh3.HashString(name), name) }
 
-func (m *itemMap) removeHashed(hash uint64, name string) {
+func (m *itemMap) removeHashed(hash uint64, name string) { m.popHashed(hash, name) }
+
+func (m *itemMap) popHashed(hash uint64, name string) *item {
+	values, slot := m.getHashedSlot(hash, name)
+	if values == nil {
+		return nil
+	}
+	m.bytes -= values.memoryBytes()
+	m.pointBytes -= int64(cap(values.compact.buf))
+	values.unbindStreamItem()
+	m.slots[slot] = itemSlot{}
+	m.control[slot] = 1
+	m.invalidateDeadline(slot)
+	m.n--
 	if m.rebuilding != nil {
+		m.rebuilding.popHashed(hash, name)
 		m.rehashStep()
 	}
-	if m.rebuilding != nil {
-		m.rebuilding.removeHashed(hash, name)
-	}
-	if len(m.slots) == 0 {
-		return
-	}
-	tag := itemTag(hash)
-	mask := len(m.slots) - 1
-	for i := int(hash>>shardBits) & mask; ; i = (i + 1) & mask {
-		slot := &m.slots[i]
-		if slot.item == nil {
-			if m.control[i] == 0 {
-				return
-			}
-		} else if m.control[i] == tag && slot.item.hash == hash && slot.item.Metric == name {
-			m.bytes -= slot.item.memoryBytes()
-			m.pointBytes -= int64(cap(slot.item.compact.buf))
-			slot.item.unbindStreamItem()
-			*slot = itemSlot{}
-			m.control[i] = 1
-			m.invalidateDeadline(i)
-			m.n--
-			return
-		}
-	}
+	return values
 }
 
 func (m *itemMap) len() int { return m.n }

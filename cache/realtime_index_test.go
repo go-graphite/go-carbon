@@ -9,6 +9,45 @@ import (
 	"github.com/go-graphite/go-carbon/points"
 )
 
+// The realtime Bloom filter uses the insert's routing hash for both membership checks and insertion.
+func TestPerfRealtimeBloomReusesRoutingHash(t *testing.T) {
+	for _, seeded := range []bool{true, false} {
+		t.Run(fmt.Sprintf("seeded=%t", seeded), func(t *testing.T) {
+			core := New()
+			defer core.Stop()
+			core.SetBloomSize(100)
+			ready := make(chan string, 1)
+			core.SetNewMetricsChan(ready)
+			const name = "realtime.routed"
+			routingHash := helper.HashString("realtime.forced-routing-hash")
+			nameHash := helper.HashString(name)
+			filter := core.newMetricCf.Load()
+			if seeded {
+				filter.Add(routingHash)
+			}
+			if filter.Has(nameHash) || filter.Has(routingHash) != seeded {
+				t.Fatal("fixture cannot distinguish the routing and recomputed hashes")
+			}
+
+			metric := RecoveryMetric{name: name, hash: routingHash}
+			core.AddRecoveryMetric(metric, points.OnePoint(name, 1, 1), nil, true)
+			if core.Size() != 1 {
+				t.Fatal("point was not admitted")
+			}
+			if seeded {
+				if len(ready) != 0 {
+					t.Error("Bloom membership missed the seeded routing hash")
+				}
+			} else if len(ready) != 1 {
+				t.Error("Bloom miss did not notify discovery")
+			}
+			if !filter.Has(routingHash) || filter.Has(nameHash) {
+				t.Fatal("Bloom insertion used a recomputed name hash instead of the routing hash")
+			}
+		})
+	}
+}
+
 // A full 1-slot realtime channel never blocks point admission and retries the notification once space returns.
 func TestPerfRealtimeIndexRetriesAfterOverflow(t *testing.T) {
 	c := New()

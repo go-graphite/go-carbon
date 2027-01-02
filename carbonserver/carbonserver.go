@@ -645,6 +645,8 @@ type fileIndex struct {
 	totalSpace  uint64
 }
 
+const DefaultMaxGlobs = 100
+
 func NewCarbonserverListener(cacheGetFunc func(key string) []points.Point) *CarbonserverListener {
 	return &CarbonserverListener{
 		// Config variables
@@ -658,6 +660,7 @@ func NewCarbonserverListener(cacheGetFunc func(key string) []points.Point) *Carb
 		findCache:         newExpireCache(0),
 		globCache:         newExpireCache(0),
 		trigramIndex:      true,
+		maxGlobs:          DefaultMaxGlobs,
 		percentiles:       []int{100, 99, 98, 95, 75, 50},
 		prometheus: prometheus{
 			request:          func(string, int) {},
@@ -2424,7 +2427,7 @@ func (listener *CarbonserverListener) expandGlobBraces(globs []string) ([]string
 				expansion := glob[lbrace+1 : rbrace]
 				parts := strings.Split(expansion, ",")
 				for _, sub := range parts {
-					if len(newglobs) > listener.maxGlobs {
+					if len(newglobs) >= listener.maxGlobs {
 						if listener.failOnMaxGlobs {
 							return nil, errMaxGlobsExhausted
 						}
@@ -2433,7 +2436,7 @@ func (listener *CarbonserverListener) expandGlobBraces(globs []string) ([]string
 					newglobs = append(newglobs, glob[:lbrace]+sub+glob[rbrace+1:])
 				}
 			} else {
-				if len(newglobs) > listener.maxGlobs {
+				if len(newglobs) >= listener.maxGlobs {
 					if listener.failOnMaxGlobs {
 						return nil, errMaxGlobsExhausted
 					}
